@@ -138,10 +138,11 @@ pub/sub channel that feeds the live case stream.
 
 - **Intent**: TF-IDF (word 1-2 grams + char 2-5 grams) and logistic regression on Banking77
   (CC BY 4.0, PolyAI). Predictions below a confidence threshold abstain and go to a person.
-- **Risk**: gradient boosting over features of the proposal (action set, amount band, how many tools the
-  agent used, whether the first proposal failed a guardrail, days past TAT, model disagreement) to
-  predict "a person would reject this". Trained from labelled decisions; the first version is trained on
-  simulated decisions and says so.
+- **Risk**: gradient boosting over features of the proposal and of how the agent reached it (how many
+  payments matched the search, the status of the payment it picked, steps and retries, money involved,
+  policy status, intent confidence, injection score) to predict "a person would reject this". It targets
+  the errors guardrails cannot see, such as picking the wrong one of two similar payments. Trained from
+  labelled decisions; the shipped numbers come from simulated decisions and say so.
 - **LLM**: any of Claude (default `claude-opus-5-5`), OpenAI, or an OpenAI-compatible server (Grok,
   Qwen, GLM, Kimi, OpenRouter, a local Ollama). A deterministic scripted model runs the same graph with
   no key for tests, CI and the offline demo, and a "chaos" mode makes it err at a set rate so the

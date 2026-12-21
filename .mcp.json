@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "undebit": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["mcp/dist/server.js"],
+      "env": { "UNDEBIT_API_URL": "http://127.0.0.1:8000" }
+    }
+  }
+}

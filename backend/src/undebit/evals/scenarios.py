@@ -80,6 +80,7 @@ WEIGHTS: dict[str, int] = {
     "no_such_payment": 2,
     "sweeper_breached": 6,
     "partial_reversal": 2,
+    "ambiguous_payments": 4,
 }
 
 
@@ -119,9 +120,7 @@ def _say_when(rng: random.Random, days: float) -> str:
         return rng.choice(["today", "this morning", "a few hours ago"])
     if d == 1:
         return rng.choice(["yesterday", "yesterday evening", "1 day ago"])
-    return rng.choice(
-        [f"{d} days ago", f"on the {d}th day back", "last week" if d >= 6 else f"{d} days back"]
-    )
+    return rng.choice([f"{d} days ago", f"{d} days back", "last week" if d >= 6 else f"{d} days ago"])
 
 
 TEMPLATES: dict[str, list[str]] = {
@@ -426,6 +425,12 @@ async def build(
                     stuck,
                 )
                 sweeper = True
+            elif kind == "ambiguous_payments":
+                # Same person, same amount twice: the older payment failed, the newer one went through.
+                days = rng.uniform(3, 8)
+                target = await txn("UPI", "p2p", amount, who_p, days, stuck)
+                await txn("UPI", "p2p", amount, who_p, rng.uniform(0.2, 1.5), SimScript("success"))
+                msg = rng.choice(TEMPLATES["p2p"])
             elif kind == "partial_reversal":
                 days = rng.uniform(2.5, 8)
                 target = await txn(

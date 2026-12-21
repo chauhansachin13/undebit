@@ -125,7 +125,13 @@ async def _train_risk_from(sessions, settings: Settings) -> None:
         labels = (await s.scalars(select(Label))).all()
     rows = [lb.features for lb in labels if lb.features]
     wrong = [0 if lb.correct else 1 for lb in labels if lb.features]
-    model = RiskModel.train(rows, wrong)
+    try:
+        model = RiskModel.train(rows, wrong)
+    except ValueError as exc:
+        print(
+            f"Risk model not trained: {exc}. Run with more planted mistakes (--chaos) or collect more reviews."
+        )
+        return
     path = model.save(settings.model_dir)
     print(
         "Risk model:",

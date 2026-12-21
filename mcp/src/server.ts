@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+// Undebit MCP server (stdio). Gives an MCP client (Claude Code, Cursor, ...) the same view of the
+// system an operator has: cases, the rules, autonomy certificates and pending approvals, plus one
+// write action (record a decision), which the client will ask its user to confirm.
+//
+// Env: UNDEBIT_API_URL (default http://127.0.0.1:8000), UNDEBIT_API_TOKEN (if the API needs one),
+//      UNDEBIT_REVIEWER (name recorded on decisions, default "mcp").
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+const API = (process.env.UNDEBIT_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
+const TOKEN = process.env.UNDEBIT_API_TOKEN;
+const REVIEWER = process.env.UNDEBIT_REVIEWER ?? "mcp";
+
+type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
+
+async function call(path: string, init: RequestInit = {}): Promise<ToolResult> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (init.body) headers["Content-Type"] = "application/json";
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  try {
+    const res = await fetch(`${API}${path}`, { ...init, headers, signal: AbortSignal.timeout(60_000) });
+    const text = await res.text();
+    if (!res.ok) return { isError: true, content: [{ type: "text", text: `HTTP ${res.status}: ${text.slice(0, 500)}` }] };
+    return { content: [{ type: "text", text }] };
+  } catch (err) {
+    return { isError: true, content: [{ type: "text", text: `Undebit API not reachable at ${API}: ${(err as Error).message}` }] };
+  }
+}
+
+/** Keep large JSON readable for a model: drop fields it rarely needs. */
+async function slim(path: string, pick: (body: any) => unknown): Promise<ToolResult> {
+  const r = await call(path);
+  if (r.isError) return r;
+  return { content: [{ type: "text", text: JSON.stringify(pick(JSON.parse(r.content[0].text)), null, 1) }] };
+}
+
+const server = new McpServer({ name: "undebit", version: "0.1.0" });
+
+server.registerTool(
+  "list_cases",
+  {
+    title: "List cases",
+    description: "Recent Undebit cases, newest first. Filter by status: AWAITING_APPROVAL, WAITING_ON_RAIL, RESOLVED, ESCALATED.",
+    inputSchema: {
+      status: z.enum(["AWAITING_APPROVAL", "WAITING_ON_RAIL", "RESOLVED", "ESCALATED", "INVESTIGATING", "OPEN"]).optional(),
+      limit: z.number().int().min(1).max(100).default(20),
+    },
+  },
+  async ({ status, limit }) => slim(`/v1/cases?limit=${limit}${status ? `&status=${status}` : ""}`, (b) => b),
+);
+
+server.registerTool(
+  "get_case",
+  {
+    title: "Get a case",
+    description: "One case with its timeline, the agent's proposals (with guardrail findings and the reasons a person is needed), approvals, executions and the payment.",
+    inputSchema: { case_id: z.string().min(5).max(40) },
+  },
+  async ({ case_id }) => slim(`/v1/cases/${encodeURIComponent(case_id)}`, (b) => b),
+);
+
+server.registerTool(
+  "pending_approvals",
+  {
+    title: "Pending approvals",
+    description: "Proposals waiting for a person and random audits of autonomous decisions.",
+    inputSchema: {},
+  },
+  async () =>
+    slim("/v1/approvals?status=PENDING", (b) =>
+      b.approvals.map((a: any) => ({
+        approval_id: a.approval_id,
+        case_id: a.case_id,
+        reference: a.reference,
+        audit: a.audit,
+        actions: a.proposal.actions,
+        reasons: a.reasons,
+        customer_message: a.customer_message,
+      })),
+    ),
+);
+
+server.registerTool(
+  "explain_rule",
+  {
+    title: "Explain an RBI rule",
+    description: "The RBI turn-around-time rule for a payment type (rail: UPI, IMPS, CARD, ATM, AEPS, APBS, NACH, PPI), with the circular's wording, TAT and compensation.",
+    inputSchema: { rail: z.string().optional(), flow: z.string().optional() },
+  },
+  async ({ rail, flow }) =>
+    slim("/v1/policy", (b) => ({
+      citation: b.citation,
+      source_url: b.source_url,
+      compensation_per_day: b.compensation_per_day,
+      rules: b.rules.filter(
+        (r: any) => (!rail || r.rail === rail.toUpperCase()) && (!flow || r.flow === flow.toLowerCase()),
+      ),
+      interpretations: b.interpretations,
+    })),
+);
+
+server.registerTool(
+  "autonomy_status",
+  {
+    title: "Autonomy certificates",
+    description: "For each stratum (kind of case x actions x amount band): labelled decisions, errors, whether the agent may act alone, and how many correct decisions it still needs.",
+    inputSchema: {},
+  },
+  async () => slim("/v1/strata", (b) => b),
+);
+
+server.registerTool(
+  "decide_case",
+  {
+    title: "Record a decision",
+    description: "Approve, reject or take over a case that is waiting for a person. Approving executes the policy's amounts (refund and compensation) in the ledger. A note is required to reject.",
+    inputSchema: {
+      case_id: z.string().min(5).max(40),
+      verdict: z.enum(["approve", "reject", "take_over"]),
+      note: z.string().max(2000).optional(),
+    },
+  },
+  async ({ case_id, verdict, note }) => {
+    if (verdict === "reject" && (!note || note.trim().length < 10)) {
+      return { isError: true, content: [{ type: "text", text: "Give a note of at least 10 characters when rejecting." }] };
+    }
+    return call(`/v1/cases/${encodeURIComponent(case_id)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ verdict, by: `mcp:${REVIEWER}`, note: note ?? null }),
+    });
+  },
+);
+
+await server.connect(new StdioServerTransport());
+console.error(`undebit MCP server on stdio, API ${API}`);

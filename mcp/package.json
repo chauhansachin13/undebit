@@ -1,0 +1,20 @@
+{
+  "name": "undebit-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server that lets Claude Code, Cursor or any MCP client read Undebit cases, rules and autonomy certificates, and record decisions.",
+  "bin": { "undebit-mcp": "dist/server.js" },
+  "scripts": {
+    "build": "tsc",
+    "smoke": "node dist/smoke.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  }
+}

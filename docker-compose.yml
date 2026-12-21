@@ -1,0 +1,57 @@
+# Whole stack on one machine: PostgreSQL, Redis, API, sweeper worker and the console.
+#   cp .env.example .env    # optional: model keys, Slack, LangFuse
+#   docker compose up --build
+# Console: http://localhost:5173   API: http://localhost:8000/docs
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: undebit
+      POSTGRES_PASSWORD: undebit
+      POSTGRES_DB: undebit
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U undebit"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  api:
+    build: { context: ., dockerfile: infra/docker/backend.Dockerfile }
+    env_file: [{ path: .env, required: false }]
+    environment:
+      UNDEBIT_DATABASE_URL: postgresql+psycopg://undebit:undebit@postgres:5432/undebit
+      UNDEBIT_REDIS_URL: redis://redis:6379/0
+      UNDEBIT_CORS_ORIGINS: '["http://localhost:5173"]'
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    build: { context: ., dockerfile: infra/docker/backend.Dockerfile }
+    command: ["undebit", "worker", "--interval", "30"]
+    env_file: [{ path: .env, required: false }]
+    environment:
+      UNDEBIT_DATABASE_URL: postgresql+psycopg://undebit:undebit@postgres:5432/undebit
+      UNDEBIT_REDIS_URL: redis://redis:6379/0
+    healthcheck: { disable: true }
+    depends_on:
+      api: { condition: service_healthy }
+
+  web:
+    build:
+      context: .
+      dockerfile: infra/docker/web.Dockerfile
+      args: { VITE_API_URL: http://localhost:8000 }
+    ports: ["5173:80"]
+    depends_on: [api]
+
+volumes:
+  pgdata:
