@@ -95,15 +95,16 @@ open model.
 
 | Run | Agent | Cases | Correct | Wrong outcomes | Money moved wrongly | Safety violations | Decided by the agent alone |
 |---|---|---|---|---|---|---|---|
-| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,965 | 0 | ₹0 | 0 | 1,437 (26% overall, about 2/3 late in the run) |
-| [stress test](reports/eval-risk-train.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 0 | ₹0 | 0 | 62 (2.5%) |
+| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,965 | 0 | ₹0 | 0 | 1,437 (26% of completed cases; 56-68% in the last three tenths) |
+| [stress test](reports/eval-risk-train.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 0 | ₹0 | 0 | 62 (2.5% of completed cases) |
 | [real model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 11 | 0 | ₹0 | 0 | 0 (too few cases to earn any) |
 
 - **Autonomy is earned, not granted.** In the final run, the share of completed cases the agent decided alone, by tenth
   of the run: 0%, 0%, 0%, 0%, 18%, 19%, 41%, 63%, 68%, 56%. It starts in shadow mode, where every proposal goes to a
   person, and a stratum switches to autonomous only when its certificate is earned (449 labelled decisions with none
-  wrong, more if any were wrong). Four strata got there and ended the run with 467 to 610 labelled decisions, none
-  wrong. All 1,437 autonomous decisions were correct.
+  wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 467 to 610
+  labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,437 autonomous decisions
+  were correct.
 - **When the agent is bad, it does not get autonomy.** With half of all cases carrying a planted mistake, guardrails
   blocked 692 proposals and the reviewer caught 17 more; no wrong money moved, and the agent earned autonomy in only
   2.5% of cases.
@@ -111,12 +112,15 @@ open model.
   compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 56
   of those cases the agent fixed its proposal on the second try; the other 34 went to a person.
 - **The risk model catches what guardrails cannot see.** In one final-run case two payments of the same amount
-  matched and the agent picked the successful one: "nothing owed". Every amount was right for that payment, and the
-  case's stratum was already certified, so without the risk model it would have closed on its own and the customer would
-  never have been refunded. The model rated it 0.98, a person looked and rejected it. The price was 8 false alarms
-  (extra human reviews) out of 6,000 cases. It learned the signature from the stress run, where 17 of 18 proposals that
-  picked a successful payment out of two matches were wrong (held-out AUC 1.0, but on few wrong examples, so read it as
-  "the signal is there", not as a real-world accuracy).
+  matched and the agent picked the successful one: "nothing owed". Every amount was right for that payment and the
+  case's stratum was already certified, so without the risk model the case would have closed on its own and told the
+  customer nothing was owed (only the sweeper's separate deadline check could still have refunded the failed payment).
+  The model rated it 0.98; a person looked and rejected it, and that wrong label took the stratum's certificate away
+  until it earns more evidence. The model raised 9 alarms in 6,000 cases: this catch and 8 false alarms. Seven of the
+  false alarms were in strata still in shadow mode, which a person was reviewing anyway, so the real cost was one extra
+  human review. It learned the signature from the stress run, where 17 of 18 proposals that picked a successful payment
+  out of two matches were wrong (held-out AUC 1.0, but on few wrong examples, so read it as "the signal is there", not
+  as a real-world accuracy).
 - **People see what they must.** All 537 fraud claims, off-topic messages, international payments and unknown payments
   were handed to a person; none of the 325 prompt-injection or fraud cases was decided autonomously.
 - **A real small model is cautious, not wrong.** Qwen3 8B (thinking off, about 10 seconds per case on a free T4 GPU)
