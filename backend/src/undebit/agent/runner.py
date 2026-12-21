@@ -10,11 +10,12 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from undebit.cases import create_case
-from undebit.db.models import Approval, Case, CaseEvent, Execution, Proposal
+from undebit.cases import add_event, create_case, set_status
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
 from undebit.deps import Deps
+from undebit.domain import CaseStatus
 
 
 class CaseNotWaiting(Exception):
@@ -51,19 +52,25 @@ class CaseRunner:
 
     @contextlib.asynccontextmanager
     async def lock(self, case_id: str) -> AsyncIterator[None]:
+        """Serialises runs of one case in this process (and across processes with Redis). Correctness does
+        not depend on it: decisions are claimed with a conditional UPDATE in the database."""
         local = self._locks.setdefault(case_id, asyncio.Lock())
-        async with local:
-            if self.redis is None:
-                yield
-                return
-            redis_lock = self.redis.lock(f"undebit:case:{case_id}", timeout=300, blocking_timeout=30)
-            if not await redis_lock.acquire():
-                raise TimeoutError(f"case {case_id} is busy")
-            try:
-                yield
-            finally:
-                with contextlib.suppress(Exception):
-                    await redis_lock.release()
+        try:
+            async with local:
+                if self.redis is None:
+                    yield
+                    return
+                redis_lock = self.redis.lock(f"undebit:case:{case_id}", timeout=300, blocking_timeout=30)
+                if not await redis_lock.acquire():
+                    raise TimeoutError(f"case {case_id} is busy")
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(Exception):
+                        await redis_lock.release()
+        finally:
+            if not local.locked() and self._locks.get(case_id) is local:
+                self._locks.pop(case_id, None)  # keep the map from growing with every case ever handled
 
     async def open(
         self, *, customer_id: str | None, channel: str, message: str | None, sweeper_txn: str | None = None
@@ -83,15 +90,91 @@ class CaseRunner:
 
     async def run(self, case: Case) -> dict[str, Any]:
         async with self.lock(case.id):
-            return await self.graph.ainvoke(
+            return await self._drive(
+                case,
                 {
                     "case_id": case.id,
                     "customer_id": case.customer_id,
                     "sweeper_txn": case.txn_id if case.channel == "sweeper" else None,
                 },
-                self.config(case),
-                durability="sync",
             )
+
+    async def _drive(self, case: Case, inp: Any, attempts: int = 3) -> dict[str, Any]:
+        """Run the graph; on failure retry from the last checkpoint, then hand the case to a person.
+        A model timeout or a database blip must never leave a case stuck where nobody looks at it."""
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self.graph.ainvoke(inp, self.config(case), durability="sync")
+            except Exception as exc:
+                await self._note_failure(case, attempt, exc, final=attempt == attempts)
+                if attempt == attempts:
+                    return {}
+                await asyncio.sleep(0.2 * attempt)
+                pending = await self.pending_interrupt(case.id)
+                inp = Command(resume={"approval_id": pending.get("approval_id")}) if pending else None
+        return {}
+
+    async def _note_failure(self, case: Case, attempt: int, exc: Exception, *, final: bool) -> None:
+        now = self.deps.now()
+        async with self.deps.sessions() as s:
+            row = await s.get(Case, case.id)
+            await add_event(
+                s,
+                case.id,
+                "run_failed",
+                "system",
+                now,
+                text=f"attempt {attempt}: {type(exc).__name__}: {str(exc)[:300]}",
+            )
+            if final and row.status not in (CaseStatus.RESOLVED.value, CaseStatus.ESCALATED.value):
+                row.reply = (
+                    "We are looking into your case and a colleague will reply soon. "
+                    f"Your reference number is {row.reference}."
+                )
+                s.add(Notification(case_id=row.id, channel=row.channel, body=row.reply, sent_at=now))
+                await set_status(
+                    s,
+                    row,
+                    CaseStatus.ESCALATED,
+                    now,
+                    note="automatic processing failed; a person must finish it",
+                )
+            await s.commit()
+        if final and self.deps.notify_approval:
+            with contextlib.suppress(Exception):
+                await self.deps.notify_approval(
+                    {
+                        "kind": "case_alert",
+                        "case_id": case.id,
+                        "reference": case.reference,
+                        "reason": f"automatic processing failed ({type(exc).__name__})",
+                    }
+                )
+
+    async def recover(self, case_id: str) -> bool:
+        """Re-drive a case whose run stopped half way (process restart, crash). Returns True if it ran."""
+        async with self.deps.sessions() as s:
+            case = await s.get(Case, case_id)
+        if case is None:
+            return False
+        async with self.lock(case_id):
+            snap = await self.graph.aget_state({"configurable": {"thread_id": case_id}})
+            pending = await self.pending_interrupt(case_id)
+            if pending:
+                async with self.deps.sessions() as s:
+                    claimed = await s.scalar(
+                        select(Approval).where(
+                            Approval.id == pending.get("approval_id"), Approval.status == "CLAIMED"
+                        )
+                    )
+                if claimed is None:
+                    return False  # still waiting for a person: nothing to recover
+                await self._drive(case, Command(resume={"approval_id": claimed.id}))
+                return True
+            if not snap.next:
+                return False  # finished (or never started)
+            await self._drive(case, None)
+            return True
 
     async def pending_interrupt(self, case_id: str) -> dict[str, Any] | None:
         snap = await self.graph.aget_state({"configurable": {"thread_id": case_id}})
@@ -106,14 +189,30 @@ class CaseRunner:
             case = await s.get(Case, case_id)
         if case is None:
             raise KeyError(case_id)
+        if verdict not in ("approve", "reject", "take_over"):
+            raise ValueError(f"unknown verdict {verdict!r}")
         async with self.lock(case_id):
-            if await self.pending_interrupt(case_id) is None:
+            pending = await self.pending_interrupt(case_id)
+            if pending is None:
                 raise CaseNotWaiting(case_id)
-            return await self.graph.ainvoke(
-                Command(resume={"verdict": verdict, "by": by, "note": note, "channel": channel}),
-                self.config(case),
-                durability="sync",
-            )
+            # First decision wins, enforced by the database: only one UPDATE can move the approval off PENDING.
+            async with self.deps.sessions() as s:
+                result = await s.execute(
+                    update(Approval)
+                    .where(Approval.id == pending.get("approval_id"), Approval.status == "PENDING")
+                    .values(
+                        status="CLAIMED",
+                        verdict=verdict,
+                        decided_by=by[:80],
+                        decided_at=self.deps.now(),
+                        decision_note=(note or None) and note[:2000],
+                        channel=channel,
+                    )
+                )
+                await s.commit()
+            if result.rowcount != 1:
+                raise CaseNotWaiting(case_id)
+            return await self._drive(case, Command(resume={"approval_id": pending.get("approval_id")}))
 
 
 async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:

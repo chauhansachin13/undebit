@@ -12,7 +12,7 @@ from .test_e2e import intent_model, make  # noqa: F401  (fixture re-export)
 pytestmark = pytest.mark.db
 
 
-async def test_sweeper_opens_cases_for_breached_payments_and_closes_waiting_ones(db, intent_model):  # noqa: F811
+async def test_sweeper_opens_cases_for_breached_payments_and_closes_waiting_ones(db, intent_model):
     deps, runner = make(db, intent_model)
     weights = dict.fromkeys(scenarios.WEIGHTS, 0)
     weights.update(upi_p2p_within_tat=1, upi_p2m_breached=1)

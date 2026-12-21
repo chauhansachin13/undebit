@@ -17,8 +17,8 @@ _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 
 
 def new_reference(at: datetime) -> str:
-    """Human-friendly ODR reference, e.g. UDB-261221-7F3K9Q."""
-    return f"UDB-{at.astimezone(IST):%y%m%d}-" + "".join(secrets.choice(_ALPHABET) for _ in range(6))
+    """Human-friendly ODR reference, e.g. UDB-261221-7F3K9QX2 (32^8 per day, so references cannot be guessed)."""
+    return f"UDB-{at.astimezone(IST):%y%m%d}-" + "".join(secrets.choice(_ALPHABET) for _ in range(8))
 
 
 async def create_case(

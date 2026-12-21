@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from undebit.autonomy.certify import anytime_upper_bound, certified, should_revoke
@@ -53,10 +54,13 @@ async def record_label(
             created_at=at,
         )
     )
-    row = await session.get(Stratum, key, with_for_update=True)
-    if row is None:
-        row = Stratum(key=key, n=0, k=0, certified=False, revoked=False)
-        session.add(row)
+    # Create the row if it is missing without racing another first label (two approvals of a new stratum at once).
+    await session.execute(
+        pg_insert(Stratum)
+        .values(key=key, n=0, k=0, certified=False, revoked=False)
+        .on_conflict_do_nothing(index_elements=["key"])
+    )
+    row = await session.get(Stratum, key, with_for_update=True, populate_existing=True)
     was_certified = row.certified
     row.n += 1
     row.k += 0 if correct else 1

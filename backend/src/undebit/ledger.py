@@ -175,6 +175,8 @@ async def apply_rail_reversal(
 ) -> Journal:
     """The network returned `amount`. Whatever the customer is still owed goes to the customer; the rest
     repays a refund we already fronted (so a late reversal never pays the customer twice)."""
+    # Lock the payment first, so a refund being executed at the same moment cannot also be counted as outstanding.
+    await session.execute(select(Transaction.id).where(Transaction.id == txn.id).with_for_update())
     facts = await money_facts(session, txn.id)
     to_customer = min(amount, facts.outstanding)
     to_receivable = amount - to_customer
@@ -250,12 +252,12 @@ async def money_facts(session: AsyncSession, txn_id: str) -> MoneyFacts:
             .order_by(Journal.created_at, Journal.id)
         )
     ).all()
-    debited = returned = comp = 0
+    # Two passes: the debit total first, so a reversal stamped at (or before) the debit's time is still counted right.
+    debited = sum(debit for kind, _, debit, _ in rows if kind == "CUSTOMER_DEBIT")
+    returned = comp = 0
     full_at: datetime | None = None
-    for kind, at, debit, credit in rows:
-        if kind == "CUSTOMER_DEBIT":
-            debited += debit
-        elif kind in ("RAIL_REVERSAL", "REFUND"):
+    for kind, at, _debit, credit in rows:
+        if kind in ("RAIL_REVERSAL", "REFUND"):
             returned += credit
             if debited and returned >= debited and full_at is None:
                 full_at = at

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { post, type CaseDetail, type Metrics, type Sample } from "../api";
+import { post, type CustomerView, type Metrics, type Sample } from "../api";
 
 export default function Simulator({ metrics }: { metrics: Metrics | null }) {
   const [samples, setSamples] = useState<Sample[]>([]);
@@ -120,7 +120,7 @@ export default function Simulator({ metrics }: { metrics: Metrics | null }) {
                         disabled={busy}
                         onClick={() =>
                           run(
-                            () => post<CaseDetail>("/v1/cases?wait=true", { customer_id: s.customer_id, message: s.message }),
+                            () => post<CustomerView>("/v1/cases?wait=true", { customer_id: s.customer_id, message: s.message }),
                             (c) => {
                               navigate(`/cases/${c.id}`);
                               return `Opened ${c.reference}.`;

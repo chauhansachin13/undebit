@@ -157,6 +157,16 @@ export interface PolicyPack {
   rules: { id: string; annex_row: string; rail: string; flow: string; incident: string; remedy: string; tat_days: number; compensation: string }[];
 }
 
+/** What POST /v1/cases returns: the customer's view only. */
+export interface CustomerView {
+  id: string;
+  reference: string;
+  status: CaseStatus;
+  reply: string | null;
+  opened: string;
+  updated: string;
+}
+
 export interface Sample {
   customer_id: string;
   kind: string;

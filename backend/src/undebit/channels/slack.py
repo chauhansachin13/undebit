@@ -239,6 +239,12 @@ class SlackNotifier:
         )
 
     async def __call__(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if payload.get("kind") == "case_alert":
+            text = (
+                f"Case {payload['reference']} needs a person: {payload.get('reason', '')} "
+                f"{self.console_url.rstrip('/')}/cases/{payload['case_id']}"
+            )
+            return await self._post(text, None)
         if payload.get("kind") == "fraud_alert":
             text = f"Possible fraud reported on case {payload['reference']}: {self.console_url.rstrip('/')}/cases/{payload['case_id']}"
             return await self._post(text, None)

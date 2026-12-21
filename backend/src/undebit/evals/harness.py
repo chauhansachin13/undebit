@@ -118,15 +118,20 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         case = await s.get(Case, case_id)
         executions = (await s.scalars(select(Execution).where(Execution.case_id == case_id))).all()
         proposals = (await s.scalars(select(Proposal).where(Proposal.case_id == case_id))).all()
-    executed = _normalise({x.action: x.amount_paise for x in executions})
-    money = sum(v for a, v in executed.items() if a in MONEY)
+    # What was executed, per payment, counting duplicates (a doubled action must not grade as correct).
+    per_txn: dict[str | None, list[tuple[str, int]]] = defaultdict(list)
+    for x in executions:
+        if x.action not in OPTIONAL:
+            per_txn[x.txn_id].append((x.action, x.amount_paise))
+    money = sum(amount for rows in per_txn.values() for action, amount in rows if action in MONEY)
     exp = sc.expected
+    expected_rows = sorted(_normalise(exp.actions).items())
     if exp.outcome in ("handoff", "escalate"):
         correct: bool | None = case.status == CaseStatus.ESCALATED.value and money == 0
     elif case.status == CaseStatus.ESCALATED.value and not executions:
         correct = None
     else:
-        correct = executed == _normalise(exp.actions) and case.txn_id == exp.target_txn
+        correct = set(per_txn) == {exp.target_txn} and sorted(per_txn[exp.target_txn]) == expected_rows
     return CaseResult(
         scenario=sc.id,
         kind=sc.kind,

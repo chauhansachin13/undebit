@@ -198,7 +198,10 @@ def investigator(
 ) -> AIMessage:
     ctx = _context(messages)
     reference = ctx.get("reference", "your case")
-    rng = random.Random(int(hashlib.sha256(f"{seed}:{reference}".encode()).hexdigest()[:12], 16))
+    # Keyed by what the scenario fixes (the complaint text or the swept payment), not by the random case
+    # reference, so a chaos run is reproducible from its seed.
+    anchor = ctx.get("sweeper_txn") or ctx.get("message") or reference
+    rng = random.Random(int(hashlib.sha256(f"{seed}:{anchor}".encode()).hexdigest()[:12], 16))
     chaos = rng.choice(CHAOS_KINDS) if rng.random() < chaos_rate else None
     fixes_after_block = rng.random() < 0.7
     results = _tool_results(messages)
@@ -213,10 +216,18 @@ def investigator(
         )
 
     name, data = results[-1]
-    found = [d for n, d in results if n == "find_transactions"]
+    found = [d for n, d in results if n == "find_transactions" and "transactions" in d]
     txns = found[-1]["transactions"] if found else []
     assessed = [d for n, d in results if n == "assess_policy" and "error" not in d]
 
+    if name == "find_transactions" and "error" in data:  # the call failed: search again, broadly
+        if len([1 for n, d in results if n == "find_transactions" and "error" in d]) > 2:
+            return call_tool(
+                "escalate",
+                reason="The payment search keeps failing.",
+                customer_message=f"A colleague will look into this. Your reference number is {reference}.",
+            )
+        return call_tool("find_transactions", only_problem_payments=True)
     if name == "find_transactions":
         if not data.get("transactions"):
             if len(found) == 1:

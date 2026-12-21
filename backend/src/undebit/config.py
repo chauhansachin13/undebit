@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     api_token: str | None = None  # if set, ops endpoints need "Authorization: Bearer <token>"
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
     customer_rate_limit_per_hour: int = 20
+    track_rate_limit_per_hour: int = 120
+    channel_token: str | None = None  # if set, POST /v1/cases needs X-Channel-Token (the bank's app backend)
 
     # Paths
     data_dir: Path = Path(__file__).resolve().parents[3] / "data"

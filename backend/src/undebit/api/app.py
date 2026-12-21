@@ -31,7 +31,7 @@ from undebit.config import Settings, get_settings
 from undebit.db.models import Approval, Case, Customer, Journal, LedgerEntry, Stratum, Transaction
 from undebit.domain import IST, CaseStatus, rupees
 from undebit.evals import scenarios as scenario_gen
-from undebit.worker.sweeper import sweep_once
+from undebit.worker.sweeper import sweep_with_lock
 
 
 class NewCase(BaseModel):
@@ -68,6 +68,7 @@ def create_app(
     background: set[asyncio.Task[Any]] = set()
     memory_limits: dict[str, int] = {}
     memory_idem: dict[str, str] = {}
+    memory_idem_owner: dict[str, int] = {}
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
@@ -103,14 +104,58 @@ def create_app(
             raise HTTPException(401, "operations endpoints need a bearer token")
 
     async def rate_limited(app: App, customer_id: str) -> bool:
-        bucket = f"undebit:rl:{customer_id}:{int(time.time() // 3600)}"
+        return await limited(app, f"undebit:rl:{customer_id}", settings.customer_rate_limit_per_hour)
+
+    def customer_view(case: Case) -> dict[str, Any]:
+        """What the customer channel gets back: status and our reply, nothing internal."""
+        return {
+            "id": case.id,
+            "reference": case.reference,
+            "status": case.status,
+            "reply": case.reply,
+            "opened": case.created_at.isoformat(),
+            "updated": case.updated_at.isoformat(),
+        }
+
+    async def channel_auth(x_channel_token: str | None = Header(None)) -> None:
+        # The customer channel is the bank's app backend, which has already authenticated the customer.
+        if settings.channel_token and x_channel_token != settings.channel_token:
+            raise HTTPException(401, "the customer channel needs X-Channel-Token")
+
+    async def reserve_idempotency(app: App, key: str) -> str | None:
+        """Atomically reserve key. Returns the existing case id if another request already holds it."""
+        if app.redis is not None:
+            if await app.redis.set(key, "pending", nx=True, ex=86400):
+                return None
+            for _ in range(50):  # the first request may still be creating its case
+                value = await app.redis.get(key)
+                if value and value != "pending":
+                    return value
+                await asyncio.sleep(0.1)
+            raise HTTPException(409, "the same request is still being processed")
+        existing = memory_idem.setdefault(key, "pending")
+        if existing == "pending" and memory_idem_owner.setdefault(key, id(asyncio.current_task())) == id(
+            asyncio.current_task()
+        ):
+            return None
+        for _ in range(50):
+            value = memory_idem.get(key)
+            if value and value != "pending":
+                return value
+            await asyncio.sleep(0.1)
+        raise HTTPException(409, "the same request is still being processed")
+
+    async def limited(app: App, bucket: str, per_hour: int) -> bool:
+        bucket = f"{bucket}:{int(time.time() // 3600)}"
         if app.redis is not None:
             count = await app.redis.incr(bucket)
             if count == 1:
                 await app.redis.expire(bucket, 3600)
         else:
+            if len(memory_limits) > 100_000:
+                memory_limits.clear()  # crude bound for the in-memory fallback
             memory_limits[bucket] = count = memory_limits.get(bucket, 0) + 1
-        return count > settings.customer_rate_limit_per_hour
+        return count > per_hour
 
     def spawn(coro) -> None:
         task = asyncio.create_task(coro)
@@ -138,31 +183,45 @@ def create_app(
         }
 
     # ------------------------------------------------------------------------------ customer side
-    @api.post("/v1/cases", status_code=202)
+    @api.post("/v1/cases", status_code=202, dependencies=[Depends(channel_auth)])
     async def open_case(
         body: NewCase,
         app: App = Depends(core),
         wait: bool = False,
         idempotency_key: str | None = Header(None),
     ) -> dict[str, Any]:
-        if idempotency_key:
-            key = f"undebit:idem:{body.customer_id}:{idempotency_key[:100]}"
-            existing = await app.redis.get(key) if app.redis is not None else memory_idem.get(key)
+        key = f"undebit:idem:{body.customer_id}:{idempotency_key[:100]}" if idempotency_key else None
+        if key:
+            existing = await reserve_idempotency(app, key)
             if existing:
-                return await case_view(app.deps, existing)
-        async with app.sessions() as s:
-            if await s.get(Customer, body.customer_id) is None:
-                raise HTTPException(404, "unknown customer")
-        if await rate_limited(app, body.customer_id):
-            raise HTTPException(429, "too many complaints from this customer in the last hour")
-        from undebit.cases import create_case
+                async with app.sessions() as s:
+                    return customer_view(await s.get(Case, existing))
+        try:
+            async with app.sessions() as s:
+                if await s.get(Customer, body.customer_id) is None:
+                    raise HTTPException(404, "unknown customer")
+            if await rate_limited(app, body.customer_id):
+                raise HTTPException(429, "too many complaints from this customer in the last hour")
+            from undebit.cases import create_case
 
-        async with app.sessions() as s:
-            case = await create_case(
-                s, customer_id=body.customer_id, channel=body.channel, message=body.message, at=app.deps.now()
-            )
-            await s.commit()
-        if idempotency_key:
+            async with app.sessions() as s:
+                case = await create_case(
+                    s,
+                    customer_id=body.customer_id,
+                    channel=body.channel,
+                    message=body.message,
+                    at=app.deps.now(),
+                )
+                await s.commit()
+        except BaseException:
+            if key:  # release the reservation so a corrected retry can go through
+                if app.redis is not None:
+                    await app.redis.delete(key)
+                else:
+                    memory_idem.pop(key, None)
+                    memory_idem_owner.pop(key, None)
+            raise
+        if key:
             if app.redis is not None:
                 await app.redis.set(key, case.id, ex=86400)
             else:
@@ -171,11 +230,15 @@ def create_app(
             await app.runner.run(case)
         else:
             spawn(app.runner.run(case))
-        return await case_view(app.deps, case.id)
+        async with app.sessions() as s:
+            return customer_view(await s.get(Case, case.id))
 
     @api.get("/v1/track/{reference}")
-    async def track(reference: str, app: App = Depends(core)) -> dict[str, Any]:
-        """What a customer sees: status and our latest reply, nothing internal."""
+    async def track(reference: str, request: Request, app: App = Depends(core)) -> dict[str, Any]:
+        """What a customer sees: status and our latest reply, nothing internal. Rate-limited per client."""
+        client = request.client.host if request.client else "unknown"
+        if await limited(app, f"undebit:track:{client}", settings.track_rate_limit_per_hour):
+            raise HTTPException(429, "too many lookups; try again later")
         async with app.sessions() as s:
             case = await s.scalar(select(Case).where(Case.reference == reference.strip().upper()))
         if case is None:
@@ -436,7 +499,10 @@ def create_app(
 
     @api.post("/v1/sweeper/run", dependencies=[Depends(ops)])
     async def sweeper(app: App = Depends(core)) -> dict[str, Any]:
-        return await sweep_once(app.deps, app.runner)
+        result = await sweep_with_lock(app.deps, app.runner, app.redis)
+        if result is None:
+            raise HTTPException(409, "another sweeper is running")
+        return result
 
     @api.get("/v1/cases-waiting", dependencies=[Depends(ops)])
     async def waiting(app: App = Depends(core)) -> dict[str, Any]:

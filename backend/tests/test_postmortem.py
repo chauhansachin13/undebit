@@ -72,7 +72,7 @@ async def test_paths(tool, path, allowed):
 
 
 @pytest.mark.db
-async def test_failures_are_collected_from_blocked_proposals(db, pg_url, intent_model):  # noqa: F811
+async def test_failures_are_collected_from_blocked_proposals(db, pg_url, intent_model):
     deps, runner = make(db, intent_model, chaos=1.0)
     scs = await scenarios.build(deps, 12, seed=3)
     for sc in scs:

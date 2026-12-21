@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, time, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -17,16 +18,31 @@ from sqlalchemy import select
 from undebit import ledger
 from undebit.db.models import RailEvent, Transaction
 from undebit.deps import Deps
-from undebit.domain import IST, TxnStatus, rupees, to_paise
+from undebit.domain import IST, TxnStatus, rupees
 
 SUBMIT_TOOLS = ("propose_resolution", "escalate")
+MAX_RUPEES = 10_00_00_000  # Rs 10 crore: anything larger is not a retail payment
+
+
+def rupees_to_paise(value: float | int) -> int:
+    """Rupees from a model's JSON number to integer paise, without float drift and without exponent tricks."""
+    d = Decimal(str(value))
+    if not d.is_finite() or d < 0 or d > MAX_RUPEES:
+        raise ValueError(f"amount out of range: {value!r}")
+    return int((d * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 class FindTransactions(BaseModel):
     """Search the customer's payments. All filters are optional. Returns up to 10 matches, newest first.
     Start broad (amount only) and narrow down if there are many matches."""
 
-    amount_rupees: float | None = Field(None, description="Amount the customer mentioned, in rupees.")
+    amount_rupees: float | None = Field(
+        None,
+        ge=0,
+        le=MAX_RUPEES,
+        allow_inf_nan=False,
+        description="Amount the customer mentioned, in rupees.",
+    )
     on_or_after: str | None = Field(None, description="Earliest payment date, YYYY-MM-DD (India time).")
     on_or_before: str | None = Field(None, description="Latest payment date, YYYY-MM-DD (India time).")
     counterparty: str | None = Field(None, description="Part of the merchant's or person's name.")
@@ -65,7 +81,13 @@ class ActionItem(BaseModel):
         "RAISE_BENEFICIARY_DISPUTE",
         "CLOSE_NO_ACTION",
     ]
-    amount_rupees: float = Field(0, description="Rupees for REVERSE_DEBIT and PAY_COMPENSATION; 0 otherwise.")
+    amount_rupees: float = Field(
+        0,
+        ge=0,
+        le=MAX_RUPEES,
+        allow_inf_nan=False,
+        description="Rupees for REVERSE_DEBIT and PAY_COMPENSATION; 0 otherwise.",
+    )
 
 
 class ProposeResolution(BaseModel):
@@ -164,7 +186,7 @@ async def find_transactions(deps: Deps, customer_id: str | None, args: FindTrans
     async with deps.sessions() as s:
         q = select(Transaction).where(Transaction.customer_id == customer_id)
         if args.amount_rupees is not None:
-            q = q.where(Transaction.amount_paise == to_paise(str(args.amount_rupees)))
+            q = q.where(Transaction.amount_paise == rupees_to_paise(args.amount_rupees))
         start, end = _date(args.on_or_after), _date(args.on_or_before)
         if start:
             q = q.where(Transaction.initiated_at >= datetime.combine(start, time.min, IST))
@@ -288,5 +310,8 @@ async def run_read_tool(
         return json.dumps(
             {"error": "Invalid arguments", "details": exc.errors(include_url=False)}, default=str
         ), True
-    result = await fn(deps, customer_id, args)  # type: ignore[operator]
+    try:
+        result = await fn(deps, customer_id, args)  # type: ignore[operator]
+    except Exception as exc:  # a tool failure goes back to the model as an error, it does not strand the case
+        return json.dumps({"error": f"{name} failed: {type(exc).__name__}: {str(exc)[:200]}"}), True
     return json.dumps(result, default=str), "error" in result

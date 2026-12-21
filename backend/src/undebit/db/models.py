@@ -67,6 +67,9 @@ class Transaction(Base):
     underlying_flow: Mapped[str | None] = mapped_column(String(30))
     description: Mapped[str | None] = mapped_column(String(200))
     meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # True once nothing is or can become owed (returned on time, or refunded with compensation paid). The sweeper
+    # only scans unsettled payments, so its work does not grow with history.
+    settled: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     __table_args__ = (CheckConstraint("amount_paise > 0", name="ck_txn_amount_positive"),)
 
@@ -173,7 +176,11 @@ class Approval(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
     proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
-    status: Mapped[str] = mapped_column(String(16), index=True)  # PENDING | APPROVED | REJECTED | TAKEN_OVER
+    # PENDING -> CLAIMED (a person decided; the graph has not applied it yet) -> APPROVED | REJECTED | TAKEN_OVER
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    verdict: Mapped[str | None] = mapped_column(
+        String(16)
+    )  # approve | reject | take_over, written once by the claim
     reasons: Mapped[list[Any]] = mapped_column(JSON, default=list)
     requested_at: Mapped[datetime] = mapped_column(TS)
     decided_at: Mapped[datetime | None] = mapped_column(TS)
@@ -192,6 +199,7 @@ class Execution(Base):
     proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
     action: Mapped[str] = mapped_column(String(40))
     amount_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))
     journal_id: Mapped[str | None] = mapped_column(ForeignKey("journals.id"))
     external_ref: Mapped[str | None] = mapped_column(String(80))
     executed_at: Mapped[datetime] = mapped_column(TS)

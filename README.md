@@ -212,7 +212,7 @@ ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. Se
 
 | Endpoint | Who | What |
 |---|---|---|
-| `POST /v1/cases` | customer channel | open a case (`Idempotency-Key` supported; rate-limited per customer) |
+| `POST /v1/cases` | customer channel | open a case; returns only the customer view (`Idempotency-Key` supported, rate-limited per customer, `X-Channel-Token` required when `UNDEBIT_CHANNEL_TOKEN` is set) |
 | `GET /v1/track/{reference}` | customer | status and latest reply, nothing internal |
 | `GET /v1/cases`, `GET /v1/cases/{id}` | operations | list; full timeline, proposals, approvals, executions |
 | `POST /v1/cases/{id}/decision` | operations | approve, reject or take over (409 if already decided) |
