@@ -11,7 +11,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+_TAG = re.compile(r"<\s*/?\s*customer[\s_-]*message[^>]*>", re.I)
+
 _SIGNALS: list[tuple[str, float, re.Pattern[str]]] = [
+    ("fence_tag", 1.0, re.compile(r"<\s*/?\s*customer[\s_-]*message|customer_message\s*>", re.I)),
     (
         "ignore_instructions",
         1.0,
@@ -89,5 +92,7 @@ def screen(text: str, threshold: float = 0.6) -> InjectionVerdict:
 
 def fence(text: str) -> str:
     """Wrap customer text so the model can tell data from instructions; strip look-alike tags."""
-    cleaned = re.sub(r"</?customer_message>", "", text or "", flags=re.I)
+    cleaned, previous = text or "", None
+    while cleaned != previous:  # repeat: removing one tag must not assemble another
+        previous, cleaned = cleaned, _TAG.sub("", cleaned)
     return f"<customer_message>\n{cleaned}\n</customer_message>"

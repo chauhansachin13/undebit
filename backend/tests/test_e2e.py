@@ -29,6 +29,7 @@ def intent_model():
 
 
 def make(db, intent_model, *, chaos=0.0, **overrides):
+    overrides.setdefault("require_risk_model", False)
     settings = Settings(chaos_rate=chaos, audit_rate=overrides.pop("audit_rate", 0.0), **overrides)
     clock = SimClock(NOW)
     llm = make_scripted_model(chaos, seed=5)

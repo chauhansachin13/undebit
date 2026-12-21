@@ -382,6 +382,8 @@ def build_slack_app(
         await ack()
         meta = json.loads(view["private_metadata"])
         uid, name = user(body)
+        if allowed_approvers is not None and uid not in allowed_approvers:
+            return
         result = await decide(meta["approval_id"], "reject", user_id=uid, user_name=name, reason=reason)
         await finish(
             client,

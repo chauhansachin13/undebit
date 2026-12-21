@@ -9,6 +9,7 @@ the policy amounts, never the proposal's.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from undebit.domain import MONEY_ACTIONS, ActionType, rupees, to_paise
@@ -17,9 +18,18 @@ from undebit.policy import Assessment, RecommendedAction
 
 HARD_CEILING_PAISE = 1_00_000_00  # no automated money movement above Rs 1 lakh, ever
 
+_NUM = r"(\d[\d,]*(?:\.\d{1,2})?)"
 _AMOUNT = re.compile(
-    r"(?:₹|\bRs\.?|\bINR)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|inr\b)", re.I
+    rf"(?:₹|\brs\.?|\binr|\brupees?)\s*{_NUM}"  # ₹2,400 / Rs. 2400 / INR 2400 / rupees 2400
+    rf"|{_NUM}\s*(?:rupees?\b|rs\b|inr\b|/-)",  # 2400 rupees / 2400 Rs / 2400/-
+    re.I,
 )
+_INVISIBLE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+
+
+def normalise(text: str) -> str:
+    """Fold look-alike characters and remove invisible ones, so amounts cannot hide from the check."""
+    return re.sub(r"\s+", " ", _INVISIBLE.sub("", unicodedata.normalize("NFKC", text or "")))
 
 
 @dataclass(frozen=True)
@@ -60,7 +70,7 @@ class GuardrailResult:
 
 def amounts_in(text: str) -> list[int]:
     found = []
-    for m in _AMOUNT.finditer(text or ""):
+    for m in _AMOUNT.finditer(normalise(text)):
         raw = m.group(1) or m.group(2)
         try:
             found.append(to_paise(raw))
@@ -140,6 +150,13 @@ def check_proposal(
                 )
         elif a.amount_paise not in (0, expected):
             block("amount_on_non_money_action", f"{a.action.value} must not carry an amount.")
+
+    money_total = sum(a.amount_paise for a in proposal.actions if a.action in MONEY_ACTIONS)
+    if money_total > ceiling_paise:
+        block(
+            "over_ceiling",
+            f"{rupees(money_total)} in total is above the automation ceiling of {rupees(ceiling_paise)}.",
+        )
 
     for rec in assessment.recommended:
         if rec.action in MONEY_ACTIONS and rec.action not in types:

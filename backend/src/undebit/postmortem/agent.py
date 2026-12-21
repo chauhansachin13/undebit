@@ -116,7 +116,7 @@ def _deny(reason: str) -> dict[str, Any]:
 
 async def guard_bash(input_data: dict[str, Any], tool_use_id: str | None, context: Any) -> dict[str, Any]:
     cmd = str(input_data.get("tool_input", {}).get("command", "")).strip()
-    if SHELL_CONTROL.search(cmd) or not TEST_COMMAND.match(cmd):
+    if SHELL_CONTROL.search(cmd) or ".." in cmd or not TEST_COMMAND.match(cmd):
         return _deny("Only `python -m pytest [paths/options]` may run, with no shell operators.")
     return {}
 

@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LlmProvider = Literal["auto", "anthropic", "openai", "openai_compatible", "scripted"]
@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     autonomy_max_amount_paise: int = 10_000_00
     audit_rate: float = 0.10
     risk_threshold: float = 0.25
+    # Without a trained risk model nothing runs autonomously (fail closed). Evals without one switch this off.
+    require_risk_model: bool = True
+    slack_approvers: list[str] = []  # Slack user IDs allowed to decide; the buttons are off when empty
+    forwarded_allow_ips: str = "127.0.0.1"  # set to the load balancer's range so client IPs are real
     intent_min_confidence: float = 0.55
     max_replans: int = 1
     kill_switch: bool = False
@@ -67,6 +71,13 @@ class Settings(BaseSettings):
 
     # Simulation
     sim_clock: bool = True  # use the simulated clock stored in the database (demos, evals)
+
+    @field_validator("autonomy_max_amount_paise")
+    @classmethod
+    def _within_hard_ceiling(cls, v: int) -> int:
+        if v > 1_00_000_00:
+            raise ValueError("autonomy_max_amount_paise cannot exceed the Rs 1 lakh hard ceiling")
+        return v
 
     def resolved_llm_provider(self) -> str:
         if self.llm_provider != "auto":

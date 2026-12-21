@@ -455,6 +455,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     stratum=stratum_state or strata.StratumState(key="escalation"),
                     risk_score=risk_score,
                     kill_switch=settings.kill_switch,
+                    risk_required=settings.require_risk_model,
                 ),
                 max_amount_paise=settings.autonomy_max_amount_paise,
                 risk_threshold=settings.risk_threshold,
@@ -725,6 +726,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             case = await s.get(Case, state["case_id"], with_for_update=True)
             txn_id = state.get("txn_id") or case.txn_id
             txn = await s.get(Transaction, txn_id, with_for_update=True) if txn_id else None
+            if txn is not None:
+                await deps.rail.live_status(s, txn)  # the network may have reversed it since the decision
             fresh = deps.policy.assess(await ledger.facts_for(s, txn), now) if txn is not None else None
 
             # Time-of-use check: amounts always come from the rule pack at the moment of payment.

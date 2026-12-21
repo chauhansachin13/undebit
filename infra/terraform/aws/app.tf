@@ -62,9 +62,11 @@ locals {
   backend_image = "${aws_ecr_repository.repo["backend"].repository_url}:${var.image_tag}"
   web_image     = "${aws_ecr_repository.repo["web"].repository_url}:${var.image_tag}"
   common_env = [for k, v in merge({
-    UNDEBIT_ENV       = "prod"
-    UNDEBIT_REDIS_URL = local.redis_url
-    UNDEBIT_SIM_CLOCK = "true" # the bundled network is the simulator; set false with a real rail adapter
+    UNDEBIT_ENV                 = "prod"
+    UNDEBIT_REDIS_URL           = local.redis_url
+    UNDEBIT_SIM_CLOCK           = "true" # the bundled network is the simulator; set false with a real rail adapter
+    UNDEBIT_FORWARDED_ALLOW_IPS = "*"    # only the load balancer can reach the tasks (security group)
+    UNDEBIT_SLACK_APPROVERS     = jsonencode(var.slack_approvers)
   }, var.llm_env) : { name = k, value = v }]
   common_secrets = [for k, s in aws_secretsmanager_secret.app : { name = k, valueFrom = s.arn }]
   log_config = {

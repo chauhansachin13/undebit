@@ -31,6 +31,7 @@ class GateInput:
     stratum: StratumState
     risk_score: float | None = None
     kill_switch: bool = False
+    risk_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ def decide(
         reasons.append(
             f"{rupees(inp.money_total_paise)} is above the autonomy limit of {rupees(max_amount_paise)}"
         )
+    if inp.risk_score is None and inp.risk_required and not inp.escalate_only:
+        reasons.append("no risk model is loaded, so nothing runs without a person")
     if inp.risk_score is not None and inp.risk_score > risk_threshold:
         reasons.append(f"the risk model rates this {inp.risk_score:.2f} (limit {risk_threshold:.2f})")
     if not inp.escalate_only:

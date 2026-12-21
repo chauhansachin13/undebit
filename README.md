@@ -179,7 +179,8 @@ The agent is model-agnostic; the guardrails and the gate do not depend on it.
 ### Slack approvals
 
 Create the app from `infra/slack/manifest.yaml` (Socket Mode, so no public URL), then set `UNDEBIT_SLACK_BOT_TOKEN`,
-`UNDEBIT_SLACK_APP_TOKEN` and `UNDEBIT_SLACK_CHANNEL`. Each approval request shows the customer's words, the proposed
+`UNDEBIT_SLACK_APP_TOKEN`, `UNDEBIT_SLACK_CHANNEL` and `UNDEBIT_SLACK_APPROVERS` (the Slack user IDs allowed to decide;
+the buttons stay off until it is set). Each approval request shows the customer's words, the proposed
 actions and amounts, the drafted reply, the guardrail findings and every reason a person is needed, with Approve,
 Reject (asks for a reason) and Take over. The first click wins; later clicks are told who decided. Autonomous decisions
 picked for audit arrive with Correct and Wrong buttons.
@@ -248,6 +249,28 @@ data/            Banking77 (PolyAI, CC BY 4.0) and the Indian-phrasing rows
 ```
 
 ## What broke, and what I learned
+
+An independent review of the finished code found defects that every test had passed over. The confirmed ones are
+fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. The most instructive:
+
+- **A failed approval could be replayed as a different one.** If applying an approval failed half way (two approvers
+  labelling a brand-new stratum at the same moment raced on its first row), LangGraph kept the consumed "approve" as a
+  pending resume value, so a later "reject" could replay it and pay out. Decisions are now claimed with a conditional
+  `UPDATE ... WHERE status = 'PENDING'` before the graph resumes, and the graph reads the verdict from that row, never from
+  the resume payload. The first decision wins even across processes without Redis.
+- **One exception stranded a case forever.** A model timeout inside a step left the case "investigating" with no reply,
+  and the sweeper then skipped that payment for good. Runs now retry from their checkpoint, then hand the case to a person
+  with a holding reply; the sweeper also re-drives cases that stopped half way.
+- **The sweeper would have gone blind.** It scanned the 2,000 oldest problem payments, which never leave that set, so
+  after enough history it stopped finding new breaches. Payments are now marked settled once nothing more can be owed,
+  and the sweeper pages through only unsettled ones. It also ignored NACH debits after a revoked mandate, and re-opened
+  payments a person had rejected.
+- **Approvals went stale at midnight.** Compensation grows by Rs 100 every day, so an approval given after midnight no
+  longer matched and nothing was paid. Execution now pays today's compensation when that is the only change, and asks a
+  person again when anything else changed (for example the network returned the money in the meantime).
+- **The approver could see one thing and approve another.** When the agent failed review twice, the approver was shown
+  its rejected amounts while Approve executed the rule pack's fix. The fix is now a separate proposal, shown exactly as it
+  will be executed, and it earns the agent no credit towards autonomy.
 
 - **Re-checking a confidence bound after every label is not safe.** The first certification design re-checked a
   Clopper-Pearson bound after each decision. A simulation showed it would certify a stratum whose true error rate equals

@@ -183,8 +183,17 @@ class CaseRunner:
         return None
 
     async def resume(
-        self, case_id: str, *, verdict: str, by: str, note: str | None = None, channel: str = "console"
+        self,
+        case_id: str,
+        *,
+        verdict: str,
+        by: str,
+        note: str | None = None,
+        channel: str = "console",
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
+        """Apply a person's decision. `approval_id` is the request they saw: if a newer request has replaced
+        it (the facts changed and a person is being asked again), their click does not count for the new one."""
         async with self.deps.sessions() as s:
             case = await s.get(Case, case_id)
         if case is None:
@@ -193,7 +202,7 @@ class CaseRunner:
             raise ValueError(f"unknown verdict {verdict!r}")
         async with self.lock(case_id):
             pending = await self.pending_interrupt(case_id)
-            if pending is None:
+            if pending is None or (approval_id is not None and pending.get("approval_id") != approval_id):
                 raise CaseNotWaiting(case_id)
             # First decision wins, enforced by the database: only one UPDATE can move the approval off PENDING.
             async with self.deps.sessions() as s:

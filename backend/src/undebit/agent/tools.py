@@ -257,7 +257,11 @@ async def assess(deps: Deps, customer_id: str | None, txn_id: str):
         txn = await _owned_txn(s, deps, customer_id, txn_id)
         if txn is None:
             return None, None
+        # Refresh from the network here, in code: whether money is owed must never depend on the model
+        # having remembered to call check_rail_status.
+        await deps.rail.live_status(s, txn)
         facts = await ledger.facts_for(s, txn)
+        await s.commit()
     return txn, deps.policy.assess(facts, deps.now())
 
 

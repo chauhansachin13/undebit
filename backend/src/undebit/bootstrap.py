@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import random
 import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -154,7 +155,12 @@ class App:
             return DecisionResult(False, approval.status, approval.decided_by or "someone")
         try:
             await self.runner.resume(
-                approval.case_id, verdict=verdict, by=f"slack:{user_name}", note=reason, channel="slack"
+                approval.case_id,
+                verdict=verdict,
+                by=f"slack:{user_name}:{user_id}",
+                note=reason,
+                channel="slack",
+                approval_id=approval_id,
             )
         except CaseNotWaiting:
             async with self.sessions() as s:
@@ -213,6 +219,10 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
         load_or_train, settings.data_dir / "banking77", settings.model_dir, settings.intent_min_confidence
     )
     risk = RiskModel.load_latest(settings.model_dir)
+    if risk is None and settings.require_risk_model:
+        log.warning(
+            "risk_model.missing", effect="every decision needs a person until `undebit train-risk` has run"
+        )
 
     notifier = None
     slack_client = build_web_client(settings.slack_bot_token) if settings.slack_bot_token else None
@@ -226,6 +236,7 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
 
     deps = Deps(
         settings=settings,
+        rng=random.SystemRandom(),  # which autonomous decisions get audited must not be predictable
         sessions=sessions,
         clock=clock,
         rail=SimRail(clock),
@@ -264,9 +275,15 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
         pool=pool,
     )
 
-    if with_slack and slack_client is not None and settings.slack_app_token:
+    if with_slack and slack_client is not None and settings.slack_app_token and not settings.slack_approvers:
+        log.error(
+            "slack.no_approvers",
+            hint="set UNDEBIT_SLACK_APPROVERS to Slack user IDs; buttons stay off until then",
+        )
+    if with_slack and slack_client is not None and settings.slack_app_token and settings.slack_approvers:
         bolt = build_slack_app(
             decide=app.decide,
+            allowed_approvers=frozenset(settings.slack_approvers),
             audit=app.audit,
             load_payload=lambda aid: approval_payload(deps, aid),
             console_url=settings.console_url,

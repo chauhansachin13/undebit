@@ -34,6 +34,12 @@ variable "anthropic_api_key" {
   sensitive   = true
 }
 
+variable "slack_approvers" {
+  description = "Slack user IDs allowed to approve, reject or audit. The buttons stay off while this is empty."
+  type        = list(string)
+  default     = []
+}
+
 variable "slack_bot_token" {
   type      = string
   default   = ""

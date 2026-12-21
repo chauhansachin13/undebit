@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -35,13 +37,14 @@ from undebit.worker.sweeper import sweep_with_lock
 
 
 class NewCase(BaseModel):
-    customer_id: str = Field(min_length=1, max_length=40)
-    message: str = Field(min_length=3, max_length=4000)
+    customer_id: str = Field(min_length=1, max_length=40, pattern=r"^[\w.-]+$")
+    message: str = Field(min_length=3, max_length=4000, pattern=r"^[^\x00]*$")
     channel: Literal["chat", "email", "api"] = "chat"
 
 
 class DecisionIn(BaseModel):
     verdict: Literal["approve", "reject", "take_over"]
+    approval_id: str | None = Field(None, max_length=40, description="The request the person looked at")
     by: str = Field(min_length=1, max_length=80)
     note: str | None = Field(None, max_length=2000)
 
@@ -61,6 +64,10 @@ class SeedIn(BaseModel):
     seed: int = 7
 
 
+def _same(given: str | None, expected: str) -> bool:
+    return hmac.compare_digest((given or "").encode(), expected.encode())
+
+
 def create_app(
     settings: Settings | None = None, *, checkpointer: str = "postgres", with_slack: bool = True
 ) -> FastAPI:
@@ -69,6 +76,11 @@ def create_app(
     memory_limits: dict[str, int] = {}
     memory_idem: dict[str, str] = {}
     memory_idem_owner: dict[str, int] = {}
+
+    if settings.env != "dev" and not settings.channel_token:
+        raise RuntimeError(
+            "UNDEBIT_CHANNEL_TOKEN must be set outside dev: the customer endpoint would be open to anyone"
+        )
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
@@ -100,7 +112,7 @@ def create_app(
         return request.app.state.core
 
     async def ops(authorization: str | None = Header(None)) -> None:
-        if settings.api_token and authorization != f"Bearer {settings.api_token}":
+        if settings.api_token and not _same(authorization, f"Bearer {settings.api_token}"):
             raise HTTPException(401, "operations endpoints need a bearer token")
 
     async def rate_limited(app: App, customer_id: str) -> bool:
@@ -119,7 +131,7 @@ def create_app(
 
     async def channel_auth(x_channel_token: str | None = Header(None)) -> None:
         # The customer channel is the bank's app backend, which has already authenticated the customer.
-        if settings.channel_token and x_channel_token != settings.channel_token:
+        if settings.channel_token and not _same(x_channel_token, settings.channel_token):
             raise HTTPException(401, "the customer channel needs X-Channel-Token")
 
     async def reserve_idempotency(app: App, key: str) -> str | None:
@@ -164,9 +176,11 @@ def create_app(
 
     # ------------------------------------------------------------------------------ health
     @api.get("/health")
-    async def health(app: App = Depends(core)) -> dict[str, Any]:
+    async def health(app: App = Depends(core), authorization: str | None = Header(None)) -> dict[str, Any]:
         async with app.sessions() as s:
             await s.execute(select(1))
+        if settings.api_token and not _same(authorization, f"Bearer {settings.api_token}"):
+            return {"ok": True}  # details are for operators
         return {
             "ok": True,
             "version": __version__,
@@ -236,6 +250,8 @@ def create_app(
     @api.get("/v1/track/{reference}")
     async def track(reference: str, request: Request, app: App = Depends(core)) -> dict[str, Any]:
         """What a customer sees: status and our latest reply, nothing internal. Rate-limited per client."""
+        if not re.fullmatch(r"[A-Za-z0-9-]{6,40}", reference or ""):
+            raise HTTPException(404, "no case with this reference")
         client = request.client.host if request.client else "unknown"
         if await limited(app, f"undebit:track:{client}", settings.track_rate_limit_per_hour):
             raise HTTPException(429, "too many lookups; try again later")
@@ -254,7 +270,10 @@ def create_app(
     # ------------------------------------------------------------------------------ operations
     @api.get("/v1/cases", dependencies=[Depends(ops)])
     async def list_cases(
-        app: App = Depends(core), status: str | None = None, limit: int = Query(50, le=500), offset: int = 0
+        app: App = Depends(core),
+        status: str | None = None,
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         async with app.sessions() as s:
             q = select(Case).order_by(Case.created_at.desc(), Case.id).limit(limit).offset(offset)
@@ -303,7 +322,12 @@ def create_app(
     async def decide(case_id: str, body: DecisionIn, app: App = Depends(core)) -> dict[str, Any]:
         try:
             await app.runner.resume(
-                case_id, verdict=body.verdict, by=body.by, note=body.note, channel="console"
+                case_id,
+                verdict=body.verdict,
+                by=body.by,
+                note=body.note,
+                channel="console",
+                approval_id=body.approval_id,
             )
         except KeyError as exc:
             raise HTTPException(404, "no such case") from exc
@@ -413,7 +437,7 @@ def create_app(
         }
 
     @api.get("/v1/customers", dependencies=[Depends(ops)])
-    async def customers(app: App = Depends(core), limit: int = Query(50, le=500)) -> dict[str, Any]:
+    async def customers(app: App = Depends(core), limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
         async with app.sessions() as s:
             rows = (await s.scalars(select(Customer).order_by(Customer.id).limit(limit))).all()
         return {"customers": [{"id": c.id, "name": c.name} for c in rows]}

@@ -14,6 +14,7 @@ def settings_for(pg_url: str, **kw) -> Settings:
         database_url=pg_url.replace("postgresql://", "postgresql+psycopg://", 1),
         redis_url=None,
         llm_provider="scripted",
+        require_risk_model=False,
         sim_clock=True,
         **kw,
     )

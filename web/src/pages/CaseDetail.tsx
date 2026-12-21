@@ -36,7 +36,12 @@ export default function CaseDetail() {
     }
     setBusy(true);
     try {
-      const d = await post<Detail>(`/v1/cases/${id}/decision`, { verdict, by: reviewer, note: note || null });
+      const d = await post<Detail>(`/v1/cases/${id}/decision`, {
+        verdict,
+        by: reviewer,
+        note: note || null,
+        approval_id: pending?.id ?? null, // the request on screen; a newer one is not decided by this click
+      });
       setCase(d);
       setNote("");
       setToast(verdict === "approve" ? "Approved and executed" : verdict === "reject" ? "Rejected" : "You own this case now");

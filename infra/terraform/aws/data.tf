@@ -8,6 +8,11 @@ resource "random_password" "api_token" {
   special = false
 }
 
+resource "random_password" "channel_token" {
+  length  = 40
+  special = false
+}
+
 resource "aws_db_subnet_group" "main" {
   name       = var.name
   subnet_ids = aws_subnet.private[*].id
@@ -54,6 +59,7 @@ locals {
   secret_values = {
     UNDEBIT_DATABASE_URL    = local.database_url
     UNDEBIT_API_TOKEN       = random_password.api_token.result
+    UNDEBIT_CHANNEL_TOKEN   = random_password.channel_token.result
     ANTHROPIC_API_KEY       = var.anthropic_api_key
     UNDEBIT_SLACK_BOT_TOKEN = var.slack_bot_token
     UNDEBIT_SLACK_APP_TOKEN = var.slack_app_token

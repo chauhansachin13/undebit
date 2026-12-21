@@ -55,6 +55,7 @@ async def _eval(args: argparse.Namespace) -> int:
         "audit_rate": args.audit_rate,
         "autonomy_epsilon": args.eps,
         "sim_clock": True,
+        "require_risk_model": bool(args.use_risk),  # without --use-risk the run measures the gate without one
     }
     if args.provider:
         overrides["llm_provider"] = args.provider
@@ -234,7 +235,13 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
 
         uvicorn.run(
-            "undebit.api.app:create_app", factory=True, host=args.host, port=args.port, log_level="info"
+            "undebit.api.app:create_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            log_level="info",
+            proxy_headers=True,
+            forwarded_allow_ips=get_settings().forwarded_allow_ips,
         )
         return 0
     if args.cmd == "worker":
