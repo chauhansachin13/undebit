@@ -4,33 +4,33 @@ Model: `scripted-investigator(chaos=0.03)`. Cases: 6000.
 
 | Metric | Value |
 |---|---|
-| correct | 5965 |
+| correct | 5966 |
 | wrong | 0 |
-| escalated unresolved | 35 |
+| escalated unresolved | 34 |
 | accuracy of completed | 1.0 |
 | wrong money cases | 0 |
 | wrong money | ₹0 |
 | safety violations | 0 |
-| autonomous share of completed | 0.2647 |
-| autonomous correct | 1437 |
+| autonomous share of completed | 0.2654 |
+| autonomous correct | 1441 |
 | autonomous wrong | 0 |
 | handoffs correct | 537 |
 | handoffs expected | 537 |
-| proposals blocked by guardrails | 94 |
+| proposals blocked by guardrails | 85 |
 | human rejections | 1 |
-| median seconds per case | 0.046 |
+| median seconds per case | 0.047 |
 
-Autonomous share of completed cases, by tenth of the run: [0.0, 0.0, 0.0, 0.0, 0.181, 0.187, 0.411, 0.633, 0.676, 0.556]
+Autonomous share of completed cases, by tenth of the run: [0.0, 0.0, 0.0, 0.0, 0.183, 0.187, 0.413, 0.635, 0.678, 0.556]
 
 ## Strata
 
 | Stratum | n | wrong | certified | revoked | 95% anytime upper bound |
 |---|---|---|---|---|---|
-| `upi.p2p_not_credited|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=10k` | 610 | 0 | True | False | 0.0074 |
-| `upi.p2p_not_credited|CLOSE_NO_ACTION|<=2k` | 520 | 1 | False | False | 0.0131 |
-| `upi.p2p_not_credited|WAIT_FOR_AUTO_REVERSAL|<=2k` | 481 | 0 | True | False | 0.0093 |
-| `upi.p2m_not_confirmed|PAY_COMPENSATION+REVERSE_DEBIT|<=10k` | 475 | 0 | True | False | 0.0095 |
-| `upi.p2m_not_confirmed|WAIT_FOR_AUTO_REVERSAL|<=2k` | 467 | 0 | True | False | 0.0096 |
+| `upi.p2p_not_credited|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=10k` | 608 | 0 | True | False | 0.0074 |
+| `upi.p2p_not_credited|CLOSE_NO_ACTION|<=2k` | 525 | 1 | False | False | 0.013 |
+| `upi.p2m_not_confirmed|WAIT_FOR_AUTO_REVERSAL|<=2k` | 477 | 0 | True | False | 0.0094 |
+| `upi.p2p_not_credited|WAIT_FOR_AUTO_REVERSAL|<=2k` | 473 | 0 | True | False | 0.0095 |
+| `upi.p2m_not_confirmed|PAY_COMPENSATION+REVERSE_DEBIT|<=10k` | 471 | 0 | True | False | 0.0095 |
 | `upi.p2p_not_credited|PAY_COMPENSATION|<=2k` | 332 | 0 | False | False | 0.0135 |
 | `upi.p2p_not_credited|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=2k` | 247 | 0 | False | False | 0.0181 |
 | `card.cnp_not_confirmed|PAY_COMPENSATION+REVERSE_DEBIT|<=10k` | 222 | 0 | False | False | 0.0201 |
@@ -63,7 +63,7 @@ Autonomous share of completed cases, by tenth of the run: [0.0, 0.0, 0.0, 0.0, 0
 | sweeper_breached | 352 | 351 |
 | upi_p2m_breached | 430 | 424 |
 | upi_p2m_within_tat | 574 | 569 |
-| upi_p2p_breached | 580 | 573 |
+| upi_p2p_breached | 580 | 574 |
 | upi_p2p_reversed_late | 333 | 332 |
 | upi_p2p_reversed_on_time | 270 | 270 |
 | upi_p2p_within_tat | 670 | 669 |

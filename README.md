@@ -95,22 +95,22 @@ open model.
 
 | Run | Agent | Cases | Correct | Wrong outcomes | Money moved wrongly | Safety violations | Decided by the agent alone |
 |---|---|---|---|---|---|---|---|
-| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,965 | 0 | ₹0 | 0 | 1,437 (26% of completed cases; 56-68% in the last three tenths) |
+| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,966 | 0 | ₹0 | 0 | 1,441 (26.5% of completed cases; 56-68% in the last three tenths) |
 | [stress test](reports/eval-risk-train.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 0 | ₹0 | 0 | 62 (2.5% of completed cases) |
-| [real model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 11 | 0 | ₹0 | 0 | 0 (too few cases to earn any) |
+| [real model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 13 | 0 | ₹0 | 0 | 0 (too few cases to earn any) |
 
 - **Autonomy is earned, not granted.** In the final run, the share of completed cases the agent decided alone, by tenth
   of the run: 0%, 0%, 0%, 0%, 18%, 19%, 41%, 63%, 68%, 56%. It starts in shadow mode, where every proposal goes to a
   person, and a stratum switches to autonomous only when its certificate is earned (449 labelled decisions with none
-  wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 467 to 610
-  labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,437 autonomous decisions
+  wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 471 to 608
+  labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,441 autonomous decisions
   were correct.
 - **When the agent is bad, it does not get autonomy.** With half of all cases carrying a planted mistake, guardrails
   blocked 692 proposals and the reviewer caught 17 more; no wrong money moved, and the agent earned autonomy in only
   2.5% of cases.
-- **Guardrails do the heavy lifting.** 94 bad proposals were blocked in the final run (a tenfold amount, forgotten
-  compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 56
-  of those cases the agent fixed its proposal on the second try; the other 34 went to a person.
+- **Guardrails do the heavy lifting.** 85 bad proposals were blocked in the final run (a tenfold amount, forgotten
+  compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 52
+  of those cases the agent fixed its proposal on the second try; the other 33 went to a person.
 - **The risk model catches what guardrails cannot see.** In one final-run case two payments of the same amount
   matched and the agent picked the successful one: "nothing owed". Every amount was right for that payment and the
   case's stratum was already certified, so without the risk model the case would have closed on its own and told the
@@ -123,12 +123,12 @@ open model.
   as a real-world accuracy).
 - **People see what they must.** All 537 fraud claims, off-topic messages, international payments and unknown payments
   were handed to a person; none of the 325 prompt-injection or fraud cases was decided autonomously.
-- **A real small model is cautious, not wrong.** Qwen3 8B (thinking off, about 10 seconds per case on a free T4 GPU)
-  got 11 of 20 right: 9 resolutions, every one approved as correct (including both "two similar payments" cases), and
-  both fraud hand-offs. It handed the other 9 to a person (among them the payments that had actually succeeded, the
-  wallet top-up, the revoked mandate, the wrong-amount claim and the injection attempt). It never proposed a wrong amount and moved no money
-  wrongly. Run [`evals/colab/live_eval.ipynb`](evals/colab/live_eval.ipynb) to reproduce it; a larger model, or Claude
-  (`undebit eval --provider anthropic`), should resolve more of these. The guardrails and the gate turn a weaker model
+- **A real small model is cautious, not wrong.** Qwen3 8B (thinking off, about 10 seconds per case on a T4 GPU, which
+  free Colab offers) got 13 of 20 right: 11 resolutions, every one approved as correct (including both "two similar
+  payments" cases and the injection attempt), and both fraud hand-offs. It handed the other 7 to a person (among them
+  the two payments that had actually succeeded, the revoked mandate and the wrong-amount claim). No proposal was
+  blocked or rejected, and no money moved wrongly. Run [`evals/colab/live_eval.ipynb`](evals/colab/live_eval.ipynb) to
+  reproduce it, or `undebit eval --provider anthropic` to try Claude. The guardrails and the gate turn a weaker model
   into a cost (more human reviews), not a risk.
 - **Intent model** (TF-IDF + logistic regression, trains in about 8 seconds): 97.5% route accuracy on the Banking77 test
   set (3,080 messages), 99.0% when it answers and abstains on the least certain 3%. On 20 held-out Indian-phrasing
@@ -285,6 +285,10 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
   approval it was meant for could decide a newer one (the API now requires it), and that a promise written in words
   slipped past the reply check (autonomous replies are now written by code). Tests:
   `backend/tests/test_second_review.py`.
+- **A case reference was read as money.** Re-running the stress test after those fixes gave one correct case fewer.
+  The evaluation is seeded, so the difference had to have a cause: the reply check read the random case reference
+  `UDB-261221-RS9LH8JZ` as "Rs 9" and blocked a correct reply. Amounts are now never read out of identifiers, and the
+  rerun matched the earlier run case for case.
 - **Approvals went stale at midnight.** Compensation grows by Rs 100 every day, so an approval given after midnight no
   longer matched and nothing was paid. Execution now pays today's compensation when that is the only change, and asks a
   person again when anything else changed (for example the network returned the money in the meantime).
