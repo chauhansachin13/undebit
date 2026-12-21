@@ -1,0 +1,77 @@
+"""Settings, read from environment variables prefixed UNDEBIT_ (and a .env file if present)."""
+
+from __future__ import annotations
+
+import os
+from functools import cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LlmProvider = Literal["auto", "anthropic", "openai", "openai_compatible", "scripted"]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="UNDEBIT_", env_file=".env", extra="ignore")
+
+    env: str = "dev"
+    database_url: str = "postgresql+psycopg://localhost/undebit"
+    redis_url: str | None = "redis://localhost:6379/0"
+
+    # LLM
+    llm_provider: LlmProvider = "auto"
+    llm_model: str | None = None
+    llm_preset: str | None = None  # openai_compatible presets: ollama, openrouter, xai, dashscope, zhipu, moonshot
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    llm_timeout_s: float = 120.0
+    chaos_rate: float = Field(0.0, ge=0.0, le=1.0, description="scripted model only: share of proposals with a planted mistake")
+    chaos_seed: int = 7
+
+    # Autonomy and guardrails
+    autonomy_epsilon: float = 0.01
+    autonomy_alpha: float = 0.05
+    autonomy_max_amount_paise: int = 10_000_00
+    audit_rate: float = 0.10
+    risk_threshold: float = 0.25
+    intent_min_confidence: float = 0.55
+    max_replans: int = 1
+    kill_switch: bool = False
+
+    # Human approval channels
+    slack_bot_token: str | None = None
+    slack_app_token: str | None = None
+    slack_channel: str | None = None
+    slack_webhook_url: str | None = None
+    console_url: str = "http://localhost:5173"
+
+    # API
+    api_token: str | None = None  # if set, ops endpoints need "Authorization: Bearer <token>"
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    customer_rate_limit_per_hour: int = 20
+
+    # Paths
+    data_dir: Path = Path(__file__).resolve().parents[3] / "data"
+    model_dir: Path = Path(os.environ.get("UNDEBIT_MODEL_DIR", Path.home() / ".cache" / "undebit" / "models"))
+
+    # Simulation
+    sim_clock: bool = True  # use the simulated clock stored in the database (demos, evals)
+
+    def resolved_llm_provider(self) -> str:
+        if self.llm_provider != "auto":
+            return self.llm_provider
+        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+            return "anthropic"
+        if os.environ.get("OPENAI_API_KEY"):
+            return "openai"
+        if self.llm_base_url or self.llm_preset:
+            return "openai_compatible"
+        return "scripted"
+
+
+@cache
+def get_settings() -> Settings:
+    return Settings()

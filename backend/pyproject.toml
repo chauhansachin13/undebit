@@ -1,0 +1,82 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "undebit"
+version = "0.1.0"
+description = "Guardrailed AI agent that resolves failed and stuck digital payments under RBI turn-around-time rules, with certified autonomy and human approval in Slack."
+readme = "../README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168",
+    "uvicorn[standard]>=0.58",
+    "sse-starlette>=4.0",
+    "sqlalchemy[asyncio]>=2.1",
+    "psycopg[binary,pool]>=3.3",
+    "redis>=8.2",
+    "pydantic>=2.14",
+    "pydantic-settings>=2.16",
+    "pyyaml>=6",
+    "structlog>=26.1",
+    "httpx>=0.28",
+    "langgraph>=1.3.5",
+    "langgraph-checkpoint-postgres>=3.3",
+    "langchain-core>=1.9.5",
+    "langchain-anthropic>=1.9.1",
+    "langchain-openai>=1.8.11",
+    "langfuse>=5.3",
+    "scikit-learn>=1.10",
+    "numpy>=2.5",
+    "scipy>=1.18",
+    "joblib>=1.6",
+    "slack-bolt>=1.31",
+    "slack-sdk>=3.53",
+    "aiohttp>=3.14",
+]
+
+[project.optional-dependencies]
+postmortem = ["claude-agent-sdk>=0.2.200"]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.5",
+    "hypothesis>=6.170",
+    "ruff>=0.17",
+    "mypy>=2.5",
+    "types-PyYAML",
+]
+
+[project.scripts]
+undebit = "undebit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+undebit = ["policy/packs/*.yaml", "agent/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+markers = [
+    "db: needs PostgreSQL (UNDEBIT_TEST_DATABASE_URL or a local server)",
+    "slow: takes more than a few seconds",
+]
+filterwarnings = ["ignore::DeprecationWarning:langchain_core.*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

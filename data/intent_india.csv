@@ -1,0 +1,89 @@
+text,category
+I sent money through UPI to my brother but it is not credited to him and my account is debited,upi_transfer_debited_not_credited
+UPI transfer failed but the amount got deducted from my bank account,upi_transfer_debited_not_credited
+money debited from my account but receiver did not get it,upi_transfer_debited_not_credited
+I did an IMPS transfer yesterday and the beneficiary has not received the money,upi_transfer_debited_not_credited
+amount cut from my account but transaction shows failed,upi_transfer_debited_not_credited
+sent Rs 3000 to a friend on UPI and it says failed but balance is reduced,upi_transfer_debited_not_credited
+my UPI payment to my landlord failed but money is gone from my account,upi_transfer_debited_not_credited
+transaction failed but rupees deducted please return my money,upi_transfer_debited_not_credited
+i transferred 5000 via upi it shows debited but my mother has not received,upi_transfer_debited_not_credited
+the person I paid says nothing came but my bank shows the debit,upi_transfer_debited_not_credited
+fund transfer unsuccessful and still my account is debited,upi_transfer_debited_not_credited
+upi money sent to wrong status failed amount debited when will it come back,upi_transfer_debited_not_credited
+IMPS failed amount not reversed yet,upi_transfer_debited_not_credited
+debited but not credited to the beneficiary account,upi_transfer_debited_not_credited
+I paid the electricity bill via UPI the payment failed but money was deducted,merchant_payment_debited_not_confirmed
+paid at the shop using QR code the shopkeeper did not get it but my account is debited,merchant_payment_debited_not_confirmed
+mobile recharge failed but amount deducted from bank,merchant_payment_debited_not_confirmed
+online order payment failed but money got cut from my account,merchant_payment_debited_not_confirmed
+paid for train ticket booking failed but amount debited,merchant_payment_debited_not_confirmed
+card payment on the website failed but my card was charged,merchant_payment_debited_not_confirmed
+the merchant says payment not received but i was debited,merchant_payment_debited_not_confirmed
+DTH recharge unsuccessful and money deducted,merchant_payment_debited_not_confirmed
+paid gas bill through the app shows failed but bank balance reduced,merchant_payment_debited_not_confirmed
+swiped my card at the store the slip was not printed but money was taken,merchant_payment_debited_not_confirmed
+food delivery payment failed but my account got debited,merchant_payment_debited_not_confirmed
+the bill payment is showing failed and amount is deducted from my savings account,merchant_payment_debited_not_confirmed
+paid to a merchant using UPI the order was not placed but money debited,merchant_payment_debited_not_confirmed
+insurance premium payment failed but amount taken from account,merchant_payment_debited_not_confirmed
+ATM did not dispense cash but my account was debited,atm_cash_not_dispensed
+cash not received from the ATM but amount deducted,atm_cash_not_dispensed
+I tried withdrawing 10000 from the ATM no cash came out but the debit message came,atm_cash_not_dispensed
+the ATM machine got stuck and did not give money but my balance is less,atm_cash_not_dispensed
+withdrawal failed at the atm still my account shows the deduction,atm_cash_not_dispensed
+the atm gave less cash than I asked for and full amount was debited,atm_cash_not_dispensed
+no money came out of the atm and i got an sms that money was withdrawn,atm_cash_not_dispensed
+micro atm at the shop did not give cash but amount debited,atm_cash_not_dispensed
+atm transaction declined but amount debited from my account,atm_cash_not_dispensed
+cash withdrawal failed but account debited two days ago,atm_cash_not_dispensed
+I added money to my wallet from the bank but the wallet balance did not increase,wallet_load_debited_not_credited
+wallet top up failed but bank account debited,wallet_load_debited_not_credited
+money deducted from bank for wallet recharge but not added to wallet,wallet_load_debited_not_credited
+tried to load my prepaid card it failed but money was taken,wallet_load_debited_not_credited
+add money to wallet transaction failed and amount not returned,wallet_load_debited_not_credited
+the wallet shows zero but my bank says the load amount was debited,wallet_load_debited_not_credited
+payment from wallet to merchant failed but wallet balance reduced,wallet_load_debited_not_credited
+sent money from my wallet to a friend's wallet it failed but my balance is cut,wallet_load_debited_not_credited
+wallet load pending for two days and amount debited,wallet_load_debited_not_credited
+prepaid wallet not credited after payment from bank,wallet_load_debited_not_credited
+I cancelled the NACH mandate but the EMI was still debited,mandate_debit_after_cancellation
+auto debit happened even after I revoked the mandate,mandate_debit_after_cancellation
+my bank deducted the SIP amount after I cancelled the auto pay,mandate_debit_after_cancellation
+mandate was cancelled last month but they debited the loan EMI again,mandate_debit_after_cancellation
+standing instruction cancelled but money still deducted,mandate_debit_after_cancellation
+autopay revoked but the subscription amount was debited,mandate_debit_after_cancellation
+ECS debit after I stopped the mandate please refund,mandate_debit_after_cancellation
+I gave a letter to stop the auto debit but it was debited anyway,mandate_debit_after_cancellation
+nach debit even after mandate cancellation confirmation,mandate_debit_after_cancellation
+the insurance auto debit was cancelled but still taken from my account,mandate_debit_after_cancellation
+my transaction is pending for 3 days what should I do,payment_stuck_pending
+UPI payment showing pending since yesterday,payment_stuck_pending
+transaction status is still processing and money is debited,payment_stuck_pending
+payment stuck in pending state for a long time,payment_stuck_pending
+the app says transaction under process for 2 days,payment_stuck_pending
+my payment is neither success nor failed it is pending,payment_stuck_pending
+transfer is still in progress after many hours,payment_stuck_pending
+status awaited for my transaction amount already deducted,payment_stuck_pending
+the payment has been pending since last week,payment_stuck_pending
+deemed approved status what does it mean my money is stuck,payment_stuck_pending
+my failed transaction was reversed late will I get compensation,compensation_for_delayed_reversal
+refund came after 6 days I want the 100 rupees per day penalty,compensation_for_delayed_reversal
+RBI rule says compensation for delay where is my compensation,compensation_for_delayed_reversal
+reversal was delayed beyond the time limit please pay me compensation,compensation_for_delayed_reversal
+I got my money back very late is there any compensation,compensation_for_delayed_reversal
+bank did not pay the penalty for late reversal of failed upi transaction,compensation_for_delayed_reversal
+my money came back after a week who pays for the delay,compensation_for_delayed_reversal
+claim compensation for failed atm transaction reversed late,compensation_for_delayed_reversal
+TAT crossed for my failed transaction pay me the daily compensation,compensation_for_delayed_reversal
+the reversal took 8 days I want 100 per day as per RBI,compensation_for_delayed_reversal
+someone did a UPI transaction from my account that I did not do,unauthorised_debit
+there is a debit in my account that I never made,unauthorised_debit
+I got an otp and money was taken I did not share it fraud,unauthorised_debit
+unknown upi payment from my account please block,unauthorised_debit
+my account was hacked and money transferred without my permission,unauthorised_debit
+a fraudster took money from my account through a payment link,unauthorised_debit
+I did not authorise this transaction please investigate,unauthorised_debit
+money stolen from my account through upi collect request scam,unauthorised_debit
+unauthorised transaction on my debit card,unauthorised_debit
+someone used my UPI pin and took money,unauthorised_debit

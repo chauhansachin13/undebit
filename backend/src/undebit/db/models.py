@@ -1,0 +1,247 @@
+"""Database schema (SQLAlchemy 2 typed ORM). Money is integer paise; timestamps are timezone-aware."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {dict[str, Any]: JSON, list[Any]: JSON}
+
+
+TS = DateTime(timezone=True)
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    phone: Mapped[str | None] = mapped_column(String(20))
+    vpa: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(TS)
+
+
+class Account(Base):
+    """Chart of accounts. Customer accounts are liabilities: balance = credits - debits."""
+
+    __tablename__ = "accounts"
+    id: Mapped[str] = mapped_column(String(60), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30))  # customer | suspense | settlement | receivable | expense
+    customer_id: Mapped[str | None] = mapped_column(ForeignKey("customers.id"))
+    name: Mapped[str] = mapped_column(String(120))
+
+
+class Transaction(Base):
+    __tablename__ = "transactions"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id"), index=True)
+    rail: Mapped[str] = mapped_column(String(10))
+    flow: Mapped[str] = mapped_column(String(30))
+    amount_paise: Mapped[int] = mapped_column(BigInteger)
+    counterparty: Mapped[str] = mapped_column(String(120))
+    counterparty_ref: Mapped[str | None] = mapped_column(String(120))
+    utr: Mapped[str] = mapped_column(String(22), unique=True)
+    initiated_at: Mapped[datetime] = mapped_column(TS, index=True)
+    status: Mapped[str] = mapped_column(String(24))
+    status_updated_at: Mapped[datetime] = mapped_column(TS)
+    domestic: Mapped[bool] = mapped_column(Boolean, default=True)
+    mandate_revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    underlying_rail: Mapped[str | None] = mapped_column(String(10))
+    underlying_flow: Mapped[str | None] = mapped_column(String(30))
+    description: Mapped[str | None] = mapped_column(String(200))
+    meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    __table_args__ = (CheckConstraint("amount_paise > 0", name="ck_txn_amount_positive"),)
+
+
+class RailEvent(Base):
+    __tablename__ = "rail_events"
+    id: Mapped[str] = mapped_column(String(60), primary_key=True)
+    txn_id: Mapped[str] = mapped_column(ForeignKey("transactions.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30))  # DEBIT | CREDIT_BENEFICIARY | REVERSAL | STATUS
+    amount_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    at: Mapped[datetime] = mapped_column(TS)
+    detail: Mapped[str | None] = mapped_column(String(200))
+
+
+class Journal(Base):
+    """One balanced posting. The idempotency key makes every money movement safe to retry."""
+
+    __tablename__ = "journals"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True)
+    kind: Mapped[str] = mapped_column(String(30))  # CUSTOMER_DEBIT | RAIL_REVERSAL | REFUND | COMPENSATION | RECOVERY
+    txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"), index=True)
+    case_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    memo: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(TS)
+    entries: Mapped[list[LedgerEntry]] = relationship(back_populates="journal", cascade="all, delete-orphan")
+
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger_entries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    journal_id: Mapped[str] = mapped_column(ForeignKey("journals.id"), index=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id"), index=True)
+    debit_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    credit_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    journal: Mapped[Journal] = relationship(back_populates="entries")
+
+    __table_args__ = (
+        CheckConstraint("debit_paise >= 0 AND credit_paise >= 0", name="ck_entry_non_negative"),
+        CheckConstraint("(debit_paise = 0) <> (credit_paise = 0)", name="ck_entry_one_side"),
+    )
+
+
+class Case(Base):
+    __tablename__ = "cases"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    reference: Mapped[str] = mapped_column(String(30), unique=True)
+    customer_id: Mapped[str | None] = mapped_column(ForeignKey("customers.id"), index=True)
+    txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"), index=True)
+    channel: Mapped[str] = mapped_column(String(20))  # chat | email | api | sweeper
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    route: Mapped[str | None] = mapped_column(String(30))
+    intent: Mapped[str | None] = mapped_column(String(60))
+    intent_confidence: Mapped[float | None] = mapped_column(Float)
+    message: Mapped[str | None] = mapped_column(Text)
+    decision: Mapped[str | None] = mapped_column(String(10))
+    stratum: Mapped[str | None] = mapped_column(String(160))
+    summary: Mapped[str | None] = mapped_column(Text)
+    reply: Mapped[str | None] = mapped_column(Text)
+    flags: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(TS, index=True)
+    updated_at: Mapped[datetime] = mapped_column(TS)
+    resolved_at: Mapped[datetime | None] = mapped_column(TS)
+    trace_id: Mapped[str | None] = mapped_column(String(40))
+
+
+class CaseEvent(Base):
+    """Append-only audit trail for a case."""
+
+    __tablename__ = "case_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    at: Mapped[datetime] = mapped_column(TS)
+    kind: Mapped[str] = mapped_column(String(40))
+    actor: Mapped[str] = mapped_column(String(80))
+    text: Mapped[str | None] = mapped_column(Text)
+    data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+
+class Proposal(Base):
+    __tablename__ = "proposals"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    source: Mapped[str] = mapped_column(String(20))  # llm | human
+    actions: Mapped[list[Any]] = mapped_column(JSON)
+    customer_message: Mapped[str | None] = mapped_column(Text)
+    rationale: Mapped[str | None] = mapped_column(Text)
+    guardrail_ok: Mapped[bool | None] = mapped_column(Boolean)
+    findings: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    risk_score: Mapped[float | None] = mapped_column(Float)
+    decision: Mapped[str | None] = mapped_column(String(10))
+    gate_reasons: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    stratum: Mapped[str | None] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(TS)
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    status: Mapped[str] = mapped_column(String(16), index=True)  # PENDING | APPROVED | REJECTED | TAKEN_OVER
+    reasons: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    requested_at: Mapped[datetime] = mapped_column(TS)
+    decided_at: Mapped[datetime | None] = mapped_column(TS)
+    decided_by: Mapped[str | None] = mapped_column(String(80))
+    decision_note: Mapped[str | None] = mapped_column(Text)
+    channel: Mapped[str | None] = mapped_column(String(20))
+    slack_channel: Mapped[str | None] = mapped_column(String(40))
+    slack_ts: Mapped[str | None] = mapped_column(String(40))
+    audit: Mapped[bool] = mapped_column(Boolean, default=False)  # post-hoc audit of an autonomous decision
+
+
+class Execution(Base):
+    __tablename__ = "executions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    action: Mapped[str] = mapped_column(String(40))
+    amount_paise: Mapped[int] = mapped_column(BigInteger, default=0)
+    journal_id: Mapped[str | None] = mapped_column(ForeignKey("journals.id"))
+    external_ref: Mapped[str | None] = mapped_column(String(80))
+    executed_at: Mapped[datetime] = mapped_column(TS)
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True)
+
+
+class Stratum(Base):
+    __tablename__ = "strata"
+    key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, default=0)
+    k: Mapped[int] = mapped_column(Integer, default=0)
+    certified: Mapped[bool] = mapped_column(Boolean, default=False)
+    certified_at: Mapped[datetime | None] = mapped_column(TS)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+    revoke_reason: Mapped[str | None] = mapped_column(String(200))
+    upper_bound: Mapped[float | None] = mapped_column(Float)
+    updated_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class Label(Base):
+    """Was a decision right? Feeds the strata counters and the risk model."""
+
+    __tablename__ = "labels"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    stratum: Mapped[str] = mapped_column(String(160), index=True)
+    correct: Mapped[bool] = mapped_column(Boolean)
+    source: Mapped[str] = mapped_column(String(20))  # human_review | audit | eval | reconciliation
+    note: Mapped[str | None] = mapped_column(Text)
+    features: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(TS)
+
+    __table_args__ = (UniqueConstraint("proposal_id", "source", name="uq_label_once_per_source"),)
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    channel: Mapped[str] = mapped_column(String(20))
+    body: Mapped[str] = mapped_column(Text)
+    sent_at: Mapped[datetime] = mapped_column(TS)
+
+
+class SimState(Base):
+    """Simulated clock for demos and evals (one row)."""
+
+    __tablename__ = "sim_state"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    now: Mapped[datetime] = mapped_column(TS)
+
+
+Index("ix_cases_status_created", Case.status, Case.created_at)
+Index("ix_txn_customer_time", Transaction.customer_id, Transaction.initiated_at)

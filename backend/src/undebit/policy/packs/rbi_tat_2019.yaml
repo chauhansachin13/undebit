@@ -1,0 +1,188 @@
+# Rule pack: RBI turn-around time (TAT) and compensation for failed transactions.
+#
+# Source: Reserve Bank of India circular RBI/2019-20/67, DPSS.CO.PD No.629/02.01.014/2019-20,
+# 20 September 2019, effective 15 October 2019. Annex transcribed row by row from
+# https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0 (checked 2026-12-21; the page is
+# listed under RBI Master Directions and was last updated 2026-12-19).
+#
+# Quoted text is the circular's wording. Everything under `engine:` is how Undebit applies it.
+
+pack: rbi_tat_2019
+title: Harmonisation of Turn Around Time (TAT) and customer compensation for failed transactions using authorised Payment Systems
+citation: RBI/2019-20/67 DPSS.CO.PD No.629/02.01.014/2019-20 dated September 20, 2019
+source_url: https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0
+effective_from: 2019-10-15
+currency: INR
+compensation_per_day_paise: 10000  # Rs 100 per day of delay
+timezone: Asia/Kolkata
+
+general_instructions:
+  - "The prescribed TAT is the outer limit for resolution of failed transactions."
+  - "Wherever financial compensation is involved, the same shall be effected to the customer's account suo moto, without waiting for a complaint or claim from the customer."
+  - "T is the day of transaction and refers to the calendar date."
+  - "R is the day on which the reversal is concluded and the funds are received by the issuer / originator."
+  - "Domestic transactions i.e., those where both the originator and beneficiary are within India are covered under this framework."
+  - "Customers who do not get the benefit of redress of the failure as defined in the TAT, can register a complaint with the Reserve Bank - Integrated Ombudsman Scheme, 2021."
+
+interpretations:
+  - id: credit_push_compensation_to_remitter
+    text: >-
+      For credit-push transfers (UPI P2P, IMPS, card-to-card, NACH credit) the annex rows do not say who
+      receives the Rs 100 per day. General instruction 1 links the penalty to the beneficiary when a credit
+      is delayed and to the originator when the reversal is delayed. Undebit resolves the remitter's
+      complaint about a delayed reversal, so it credits the remitter. Change `compensation_to` per rule
+      if your reading differs.
+  - id: within_tat_waits_for_rail
+    text: >-
+      Inside the TAT the rail is expected to reverse on its own, so Undebit tells the customer the
+      deadline instead of refunding early (an early refund plus the rail's reversal would pay twice).
+      After the deadline Undebit reverses the outstanding debit itself and pays compensation.
+
+rules:
+  - id: atm.cash_not_dispensed
+    annex_row: "1(a)"
+    match: {rail: ATM, flow: cash_withdrawal}
+    incident: "Customer's account debited but cash not dispensed."
+    remedy: "Pro-active reversal (R) of failed transaction within a maximum of T + 5 days."
+    compensation: "Rs 100/- per day of delay beyond T + 5 days, to the credit of the account holder."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: false
+
+  - id: card.c2c_not_credited
+    annex_row: "2(a)"
+    match: {rail: CARD, flow: card_to_card}
+    incident: "Card to card transfer: Card account debited but the beneficiary card account not credited."
+    remedy: "Transaction to be reversed (R) latest within T + 1 day, if credit is not effected to the beneficiary account."
+    compensation: "Rs 100/- per day of delay beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: card.pos_not_confirmed
+    annex_row: "2(b)"
+    match: {rail: CARD, flow: pos}
+    incident: "Point of Sale (PoS) (Card Present) including Cash at PoS: Account debited but confirmation not received at merchant location i.e., charge-slip not generated."
+    remedy: "Auto-reversal within T + 5 days."
+    compensation: "Rs 100/- per day of delay beyond T + 5 days."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: false
+
+  - id: card.cnp_not_confirmed
+    annex_row: "2(c)"
+    match: {rail: CARD, flow: ecommerce}
+    incident: "Card Not Present (CNP) (e-commerce): Account debited but confirmation not received at merchant's system."
+    remedy: "Auto-reversal within T + 5 days."
+    compensation: "Rs 100/- per day of delay beyond T + 5 days."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: false
+
+  - id: imps.beneficiary_not_credited
+    annex_row: "3(a)"
+    match: {rail: IMPS, flow: p2p}
+    incident: "Account debited but the beneficiary account is not credited."
+    remedy: "If unable to credit to beneficiary account, auto reversal (R) by the Beneficiary bank latest on T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: upi.p2p_not_credited
+    annex_row: "4(a)"
+    match: {rail: UPI, flow: p2p}
+    incident: "Account debited but the beneficiary account is not credited (transfer of funds)."
+    remedy: "If unable to credit the beneficiary account, auto reversal (R) by the Beneficiary bank latest on T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: upi.p2m_not_confirmed
+    annex_row: "4(b)"
+    match: {rail: UPI, flow: p2m}
+    incident: "Account debited but transaction confirmation not received at merchant location (payment to merchant)."
+    remedy: "Auto-reversal within T + 5 days."
+    compensation: "Rs 100/- per day if delay is beyond T + 5 days."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: false
+
+  - id: aeps.merchant_not_confirmed
+    annex_row: "5(a)"
+    match: {rail: AEPS, flow: merchant}
+    incident: "Account debited but transaction confirmation not received at merchant location."
+    remedy: "Acquirer to initiate \"Credit Adjustment\" within T + 5 days."
+    compensation: "Rs 100/- per day if delay is beyond T + 5 days."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: false
+
+  - id: aeps.beneficiary_not_credited
+    annex_row: "5(b)"
+    match: {rail: AEPS, flow: transfer}
+    incident: "Account debited but beneficiary account not credited."
+    remedy: "Acquirer to initiate \"Credit Adjustment\" within T + 5 days."
+    compensation: "Rs 100/- per day if delay is beyond T + 5 days."
+    tat_days: 5
+    compensation_to: remitter
+    credit_push: true
+
+  - id: apbs.beneficiary_not_credited
+    annex_row: "6(a)"
+    match: {rail: APBS, flow: benefit_credit}
+    incident: "Delay in crediting beneficiary's account."
+    remedy: "Beneficiary bank to reverse the transaction within T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: nach.beneficiary_not_credited
+    annex_row: "7(a)"
+    match: {rail: NACH, flow: credit}
+    incident: "Delay in crediting beneficiary's account or reversal of amount."
+    remedy: "Beneficiary bank to reverse the uncredited transaction within T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: nach.debit_after_mandate_revoked
+    annex_row: "7(b)"
+    match: {rail: NACH, flow: mandate_debit, mandate_revoked: true}
+    incident: "Account debited despite revocation of debit mandate with the bank by the customer."
+    remedy: "Customer's bank will be responsible for such debit. Resolution to be completed within T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: false
+    applies_when_successful: true  # the debit went through; it should not have
+
+  - id: ppi.onus_not_credited
+    annex_row: "8(b)"
+    match: {rail: PPI, flow: onus_p2p}
+    incident: "On-Us transaction: Beneficiary's PPI not credited."
+    remedy: "Reversal effected in Remitter's account within T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: true
+
+  - id: ppi.onus_merchant_not_confirmed
+    annex_row: "8(b)"
+    match: {rail: PPI, flow: onus_p2m}
+    incident: "On-Us transaction: PPI debited but transaction confirmation not received at merchant location."
+    remedy: "Reversal effected in Remitter's account within T + 1 day."
+    compensation: "Rs 100/- per day if delay is beyond T + 1 day."
+    tat_days: 1
+    compensation_to: remitter
+    credit_push: false
+
+  - id: ppi.offus
+    annex_row: "8(a)"
+    match: {rail: PPI, flow: offus}
+    incident: "Off-Us transaction."
+    remedy: "The transaction will ride on UPI, card network, IMPS, etc., as the case may be. The TAT and compensation rule of respective system shall apply."
+    delegate: true  # evaluate with the underlying rail and flow recorded on the transaction

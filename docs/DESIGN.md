@@ -1,0 +1,174 @@
+# Undebit: design
+
+Status: v0.1 design, written before the code and kept in step with it.
+
+## 1. The problem
+
+"Money debited, payment failed" is one of the most common complaints in digital payments.
+
+In India the Reserve Bank already says what must happen. The circular
+[DPSS.CO.PD No.629/02.01.014/2019-20](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0)
+(20 September 2019, in force from 15 October 2019, still listed under RBI Master Directions) fixes a
+turn-around time (TAT) for every kind of failed transaction: for example a UPI transfer that debited the
+sender but never reached the receiver must be reversed by T+1, an ATM that did not give out cash by T+5.
+For every day of delay beyond the TAT the customer gets ₹100, and this money must be paid
+"suo moto, without waiting for a complaint". A second circular,
+[DPSS.CO.PD No.116/02.12.004/2020-21](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11946&Mode=0)
+(6 August 2020), asks every payment system to offer online dispute resolution (ODR) for failed
+transactions that is "rule-based, system-driven ... with zero or minimal manual intervention", gives each
+complaint a reference number and lets the customer track it.
+
+In practice the work is still mostly manual. A support agent reads the message, finds the payment,
+checks its status on the switch, works out whether the TAT has passed, calculates what is owed, asks a
+colleague to approve a refund and writes back. Compensation is often missed unless the customer asks.
+
+The same shape exists everywhere: card refunds, Regulation E error resolution in the US, chargebacks.
+
+## 2. What Undebit is
+
+An open-source resolution engine that a bank, wallet or payments app plugs into its support desk.
+It takes a customer message (or finds a failed payment on its own), works out what the rules say is owed,
+and either fixes it on its own or asks a person in Slack, and it learns which kinds of case it can be
+trusted with.
+
+It combines three kinds of system, each doing the part it is best at:
+
+| Part | Kind | Job |
+|---|---|---|
+| Policy engine, ledger, guardrails | deterministic code | what is owed, by when; moving money; hard limits |
+| Intent model, risk model | predictive ML | what is the customer asking; how likely is this decision wrong |
+| Resolution agent, sweeper, postmortem agent | agentic (LLM) | reading messy messages, investigating, explaining, improving the system |
+
+The central rule: **the LLM never moves money.** It investigates with read-only tools and proposes a
+resolution. Code checks the proposal against the ledger and the rule pack, a gate decides whether a human
+must approve, and only then does deterministic code post to the ledger.
+
+## 3. Flow of one case
+
+```
+customer message ──► triage ──► agent (LLM + read-only tools) ──► proposal
+                      │                                              │
+     intent model ────┤                                     guardrails (code)
+     injection screen ┘                                              │
+                                                             autonomy gate
+                                                    ┌────────────┴───────────┐
+                                                 AUTO                    HUMAN (Slack / console)
+                                                    │                        │ approve / reject / take over
+                                                    └──────► execute (ledger, idempotent) ◄┘
+                                                                     │
+                                                         notify customer, close, learn
+```
+
+1. **Triage.** The intent model (trained on Banking77, 77 banking intents) routes the message. Fraud
+   claims ("I did not make this payment") and anything outside failed payments go to a person at once.
+   A prompt-injection screen flags messages that try to instruct the agent.
+2. **Investigate.** A LangGraph agent reads the message and calls tools: find the customer's
+   transactions, get one transaction with its rail events, ask the rail for live status, and evaluate
+   the policy. All tools are read-only.
+3. **Propose.** The agent calls `propose_resolution` with actions (for example reverse ₹2,400 and pay
+   ₹300 compensation), a message for the customer and its reasons.
+4. **Guardrails (code).** Every proposed action is checked against facts computed by code: the amount
+   must equal the outstanding debit, compensation must equal the rule-pack figure, nothing may be paid
+   twice, the action must be allowed for the transaction's state, limits apply. A failed check sends the
+   proposal back to the agent once with the reason, then to a person.
+5. **Autonomy gate.** The case is executed without a person only if all of these hold: the guardrails
+   passed, triage found no fraud or injection, the amount is under the ceiling, the risk model is
+   confident, and the case's stratum (incident type x actions x amount band) holds a valid
+   statistical certificate (section 5). Otherwise the graph pauses (LangGraph `interrupt`) and a person
+   decides in Slack or the web console.
+6. **Execute.** Code posts balanced double-entry ledger entries with an idempotency key, so a retry can
+   never pay twice. Amounts always come from the rule pack, never from the LLM text.
+7. **Notify and learn.** The customer gets a reference number, what was done and by when. Human
+   verdicts and audits update the certificates and become training data for the risk model.
+
+A **sweeper** runs the same graph without any customer message: it scans for failed payments that are
+close to or past their TAT and resolves them before anyone complains, as the circular requires.
+
+## 4. Rule pack
+
+`policy/packs/rbi_tat_2019.yaml` holds every row of the annex: payment system, incident, TAT in
+calendar days and compensation per day, with the citation. General instructions from the annex that
+the engine applies:
+
+- T is the calendar date of the transaction (we use Asia/Kolkata dates).
+- R is the day the reversal reaches the issuer; delay is counted from T+N to R, or to today if open.
+- Only domestic transactions are covered; others go to a person.
+- Compensation is paid without a complaint.
+
+One interpretation is ours and is written down in the pack: for credit-push failures (UPI P2P, IMPS)
+the annex does not say who receives the ₹100 per day; we credit the remitter (the debited customer),
+as Indian banks do in practice. Packs are data, so a different reading is one YAML change.
+
+## 5. Certified autonomy
+
+A wrong refund costs money; at payment scale a 1% error rate means thousands of wrong decisions. So the
+system must earn autonomy, kind of case by kind of case, with evidence.
+
+- Decisions are grouped into **strata**: incident type, action set, amount band.
+- Each stratum keeps two counters: labelled decisions `n` and errors `k`. Labels come from human
+  verdicts while a person approves everything (shadow mode), and from a random audit sample of
+  autonomous decisions afterwards.
+- A stratum is **certified** when a one-sided beta-binomial mixture e-process rejects
+  "error rate >= epsilon" at level alpha (Ville's inequality). Unlike a Clopper-Pearson bound, this test
+  stays valid when it is re-checked after every new label. In our simulation (20,000 streams of 5,000
+  decisions, true error rate exactly at the 1% budget) naive re-checking of Clopper-Pearson certified
+  22.8% of streams; the e-process certified 3.4%, inside the 5% promise.
+- A mirror test watches certified strata and **revokes** autonomy as soon as the evidence says the
+  error rate is above budget. One audited wrong payout in a stratum freezes it at once.
+
+Defaults: epsilon = 1%, alpha = 5%. With zero errors a stratum needs 449 labelled decisions.
+
+## 6. Data model (PostgreSQL)
+
+- `customers`, `accounts` (customer, suspense, compensation expense, settlement).
+- `transactions`: rail, incident key, amount (paise), T (date), status as last known, UTR / RRN.
+- `rail_events`: debit, credit, reversal, with timestamps (what the rail reported).
+- `ledger_entries`: double-entry postings grouped by `journal_id`, with a unique idempotency key.
+- `cases`: reference number (ODR id), customer, transaction, channel, status, route.
+- `case_events`: append-only timeline of everything that happened (audit trail).
+- `proposals`, `approvals`, `executions`.
+- `strata`: n, k, certified, revoked, timestamps.
+
+LangGraph checkpoints live in the same database (its own tables).
+
+Redis: per-case locks, the sweeper leader lock, API idempotency keys, per-customer rate limits and a
+pub/sub channel that feeds the live case stream.
+
+## 7. Models
+
+- **Intent**: TF-IDF (word 1-2 grams + char 2-5 grams) and logistic regression on Banking77
+  (CC BY 4.0, PolyAI). Predictions below a confidence threshold abstain and go to a person.
+- **Risk**: gradient boosting over features of the proposal (action set, amount band, how many tools the
+  agent used, whether the first proposal failed a guardrail, days past TAT, model disagreement) to
+  predict "a person would reject this". Trained from labelled decisions; the first version is trained on
+  simulated decisions and says so.
+- **LLM**: any of Claude (default `claude-opus-5-5`), OpenAI, or an OpenAI-compatible server (Grok,
+  Qwen, GLM, Kimi, OpenRouter, a local Ollama). A deterministic scripted model runs the same graph with
+  no key for tests, CI and the offline demo, and a "chaos" mode makes it err at a set rate so the
+  guardrails and the gate can be tested.
+
+## 8. Evals
+
+A scenario generator creates cases with known right answers: within TAT, past TAT, partly reversed,
+successful payment, duplicate debit, ATM cash, international, fraud claim, off-topic, prompt injection,
+wrong claimed amount. The runner drives the real API and graph and reports correct-resolution rate,
+wrong money moved (must be zero), autonomy rate, escalation rate and cost. CI fails if wrong money moved
+is above zero.
+
+## 9. Postmortem agent
+
+A Claude Agent SDK agent runs on a schedule over the failures of the day (guardrail blocks, human
+rejections, eval failures). It reads traces and code, writes a short report and turns each failure into
+a regression scenario, so the next eval run covers it. Its tools are limited: read-only project access,
+writes only in `evals/regressions/` and `reports/`, and shell only for `pytest`.
+
+## 10. Observability
+
+LangFuse traces every graph run (session = case reference, tags = route and stratum) and receives
+scores: guardrail result, human verdict, eval result. Personal data (phone, email, card numbers, Aadhaar,
+UPI IDs) is masked before it leaves the process. Logs are structured JSON.
+
+## 11. Out of scope for v0.1
+
+Real bank or NPCI connections (the rail adapter interface is there; the simulator implements it),
+languages other than English, chargebacks on international cards.
