@@ -6,6 +6,11 @@ default.**
 
 [![ci](https://github.com/chauhansachin13/undebit/actions/workflows/ci.yml/badge.svg)](https://github.com/chauhansachin13/undebit/actions/workflows/ci.yml)
 
+**Try it:** [undebit.indiasouthcentral.cloudapp.azure.com](https://undebit.indiasouthcentral.cloudapp.azure.com), a public
+sandbox on Azure. It starts from the 6,000-case run in [Results](#results), lets anyone file complaints, approve or
+reject proposals, move the simulated clock and run the sweeper, and resets every night. Payments and the clock are
+simulated and the model is the scripted stand-in, so nothing real happens.
+
 Undebit is a resolution engine that a bank, wallet or payments app plugs into its support desk. A customer writes
 "₹2,400 debited for my UPI transfer but my friend never got it". Undebit finds the payment, asks the network for its
 live status, works out exactly what the RBI rules say is owed (refund by T+1, then ₹100 for every day of delay),
@@ -222,6 +227,10 @@ loaded. It needs `ANTHROPIC_API_KEY`; `--dry-run` shows what it would review.
 `infra/terraform/aws` creates ECS Fargate services (API, sweeper, console) behind a load balancer, RDS PostgreSQL,
 ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. See its README.
 
+`infra/azure` runs the public sandbox: one small Azure VM with Docker Compose (Caddy for HTTPS and the console, the
+API with the sweeper inside it, PostgreSQL), only ports 80 and 443 open, a per-visitor action budget, and a nightly
+reset. `infra/azure/deploy.sh create`, then `seed <database>`; see its README.
+
 ## API
 
 | Endpoint | Who | What |
@@ -236,7 +245,9 @@ ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. Se
 | `GET /v1/policy` | anyone | the rule pack with citations |
 | `POST /v1/sim/seed`, `/v1/sim/advance`, `/v1/sweeper/run` | operations | simulator controls |
 
-Operations endpoints need `Authorization: Bearer $UNDEBIT_API_TOKEN` when the token is set.
+Operations endpoints need `Authorization: Bearer $UNDEBIT_API_TOKEN` when the token is set. With
+`UNDEBIT_SANDBOX=true` (the public demo) the customer endpoint needs no channel token and every visitor gets a budget
+of state-changing actions per hour.
 
 ## Project layout
 
@@ -256,7 +267,7 @@ backend/src/undebit/
   postmortem/    Claude Agent SDK postmortem agent
 web/             operations console (React, TypeScript)
 mcp/             MCP server (TypeScript)
-infra/           Dockerfiles, Slack manifest, LangFuse notes, AWS Terraform
+infra/           Dockerfiles, Slack manifest, LangFuse notes, AWS Terraform, Azure sandbox
 docs/DESIGN.md   the design, written before the code
 data/            Banking77 (PolyAI, CC BY 4.0) and the Indian-phrasing rows
 ```

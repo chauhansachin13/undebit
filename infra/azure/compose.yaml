@@ -4,9 +4,15 @@
 #   docker compose up -d --build
 name: undebit
 
+# Rotated, compressed container logs (the default json-file driver grows without limit on a 64 GB disk).
+x-logging: &logging
+  driver: local
+  options: { max-size: 10m, max-file: "3" }
+
 services:
   postgres:
     image: postgres:16-alpine
+    logging: *logging
     restart: unless-stopped
     environment:
       POSTGRES_USER: undebit
@@ -26,6 +32,7 @@ services:
     # into /opt/undebit-models on the VM, mounted read-only.
     build: { context: ../.., dockerfile: infra/docker/backend.Dockerfile, args: { TRAIN_INTENT: "0" } }
     image: undebit-backend:live
+    logging: *logging
     restart: unless-stopped
     environment:
       UNDEBIT_ENV: sandbox
@@ -48,6 +55,7 @@ services:
   caddy:
     build: { context: ../.., dockerfile: infra/azure/console.Dockerfile }
     image: undebit-console:live
+    logging: *logging
     restart: unless-stopped
     environment:
       UNDEBIT_SITE: ${UNDEBIT_SITE}
