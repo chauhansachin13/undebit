@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None
     llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     llm_timeout_s: float = 120.0
+    # OpenAI-compatible servers only: e.g. "none" turns Qwen3 thinking off on Ollama, "low" makes it short.
+    llm_reasoning_effort: str | None = None
     chaos_rate: float = Field(
         0.0, ge=0.0, le=1.0, description="scripted model only: share of proposals with a planted mistake"
     )

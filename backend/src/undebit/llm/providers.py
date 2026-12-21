@@ -78,6 +78,7 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
     if not name:
         raise ValueError(f"set UNDEBIT_LLM_MODEL for preset {settings.llm_preset!r}")
     api_key = settings.llm_api_key or (os.environ.get(preset.key_env) if preset else None) or "not-needed"
+    extra = {"reasoning_effort": settings.llm_reasoning_effort} if settings.llm_reasoning_effort else {}
     model = ChatOpenAI(
         model=name,
         base_url=base_url,
@@ -85,5 +86,6 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
         timeout=settings.llm_timeout_s,
         max_retries=2,
         use_responses_api=False,  # OpenAI-compatible servers speak Chat Completions
+        **extra,
     )
     return model, f"{settings.llm_preset or 'openai_compatible'}:{name}"
