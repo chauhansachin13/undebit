@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, post, subscribe, type CaseDetail as Detail } from "../api";
 import { actionName, rupees, statusName, statusTone, when } from "../format";
+import StratumLabel from "../Stratum";
 
 export default function CaseDetail() {
   const { id } = useParams();
@@ -74,7 +75,9 @@ export default function CaseDetail() {
           </p>
           <h1>
             {c.channel === "sweeper" ? "Failed payment found by the sweeper" : "Customer complaint"}{" "}
-            <span className={`chip ${statusTone(c.status)}`}>{statusName(c.status)}</span>
+            <span className={`chip ${statusTone(c.status)}`}>{statusName(c.status)}</span>{" "}
+            {c.decision === "AUTO" && <span className="chip good">Resolved by the agent alone</span>}
+            {c.decision === "HUMAN" && c.status !== "AWAITING_APPROVAL" && <span className="chip">Decided by a person</span>}
           </h1>
         </div>
       </div>
@@ -95,7 +98,9 @@ export default function CaseDetail() {
               {c.stratum && (
                 <>
                   <dt>Stratum</dt>
-                  <dd className="mono">{c.stratum}</dd>
+                  <dd>
+                    <StratumLabel value={c.stratum} />
+                  </dd>
                 </>
               )}
             </dl>

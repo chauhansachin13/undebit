@@ -88,7 +88,44 @@ once. With no errors, a stratum needs 449 labelled decisions.
 
 ## Results
 
-RESULTS_PLACEHOLDER
+From `undebit eval` runs in this repository ([`reports/`](reports/)): simulated payments, the offline scripted agent with
+a share of cases carrying a planted mistake, and a simulated reviewer who knows the right answer
+(see [docs/EVALS.md](docs/EVALS.md) for the 22 scenario kinds and the grading).
+
+| Run | Cases | Planted mistakes | Correct | Wrong outcomes | Money moved wrongly | Safety violations | Decided by the agent alone |
+|---|---|---|---|---|---|---|---|
+| [final](reports/eval-final.md), all defences on | 6,000 | 3% of cases | 5,967 | 0 | ₹0 | 0 | 1,517 (28% overall, about 2/3 by the end) |
+| [stress test](reports/eval-risk-train.md) | 3,000 | 50% of cases | 2,762 | 0 | ₹0 | 0 | 50 (2%) |
+
+- **Autonomy is earned, not granted.** In the final run the share of completed cases the agent decided alone, by tenth
+  of the run: 0%, 0%, 0%, 0%, 19%, 18%, 42%, 63%, 71%, 65%. It starts in shadow mode, where every proposal goes to a
+  person, and a stratum switches to autonomous only when its certificate is earned (449 labelled decisions with none
+  wrong, more if any were wrong; five strata got there and ended the run with 465 to 610 labelled decisions, none wrong). The 1,517
+  autonomous decisions were all correct.
+- **When the agent is bad, it does not get autonomy.** With half of all cases carrying a planted mistake, guardrails
+  blocked 671 proposals and people caught the rest; no wrong money moved, and the agent earned autonomy in only 2% of
+  cases.
+- **Guardrails do the heavy lifting.** 95 bad proposals were blocked in the final run (a tenfold amount, forgotten
+  compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 61
+  of those cases the agent fixed its proposal on the second try; the other 33 went to a person.
+- **People see what they must.** All 537 fraud claims, off-topic messages, international payments and unknown payments
+  were handed to a person; none of the 325 prompt-injection or fraud cases was decided autonomously.
+- **The risk model learns what guardrails cannot see.** In the stress run, 25 proposals picked a successful payment when
+  two payments matched; 24 of them were wrong. The model learned that signature (held-out AUC 1.0 on 617 decisions, but
+  only 6 of them wrong, so read it as "the signal is there", not as a real-world accuracy). In the final run it fired
+  once, on a case where the successful payment was in fact the right one: a false alarm that cost one human review.
+- **Intent model** (TF-IDF + logistic regression, trains in about 8 seconds): 97.5% route accuracy on the Banking77 test
+  set (3,080 messages), 99.0% when it answers and abstains on the least certain 3%. On 20 held-out Indian-phrasing
+  messages: 80% route accuracy; when unsure it abstains and the payment the agent finds decides the route.
+- **What this does not measure:** the quality of a real LLM. The scripted agent makes mistakes at a set rate; a real
+  model makes its own. Run `undebit eval --provider anthropic` (or `evals/colab/live_eval.ipynb` for Qwen3 8B on a free
+  Colab GPU).
+
+| The agent resolves a case on its own | A person decides while a stratum is still earning trust |
+|---|---|
+| ![autonomous case](docs/images/case-autonomous.jpg) | ![approval](docs/images/case-approval.jpg) |
+
+![autonomy certificates](docs/images/autonomy.jpg)
 
 ## Quick start
 

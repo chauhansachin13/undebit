@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type StratumRow } from "../api";
+import StratumLabel from "../Stratum";
 
 interface StrataResponse {
   epsilon: number;
@@ -40,15 +41,17 @@ export default function Autonomy() {
                 <th>Stratum</th>
                 <th className="num">Labelled</th>
                 <th className="num">Wrong</th>
-                <th className="num">Error rate is below (95%)</th>
+                <th className="num" title="95% anytime-valid upper bound on the error rate">Error below</th>
                 <th>Status</th>
-                <th className="num">Correct decisions still needed</th>
+                <th className="num" title="Correct decisions still needed for a certificate">Still needed</th>
               </tr>
             </thead>
             <tbody>
               {data.strata.map((s) => (
                 <tr key={s.stratum}>
-                  <td className="mono">{s.stratum}</td>
+                  <td>
+                    <StratumLabel value={s.stratum} />
+                  </td>
                   <td className="num">{s.n}</td>
                   <td className="num">{s.wrong}</td>
                   <td className="num">{s.upper_bound == null ? "-" : `${(s.upper_bound * 100).toFixed(2)}%`}</td>
