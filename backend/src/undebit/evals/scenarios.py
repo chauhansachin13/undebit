@@ -239,6 +239,7 @@ async def build(
             kind = forced[i] if forced else rng.choices(kinds, weights=[weights[k] for k in kinds])[0]
             cid = await _customer(s, rng, idx, now - timedelta(days=400))
             counter = 0
+            created: list[Transaction] = []
 
             async def txn(
                 rail_name: str,
@@ -250,11 +251,12 @@ async def build(
                 *,
                 _idx: int = idx,
                 _cid: str = cid,
+                _created: list[Transaction] = created,
                 **kw,
             ) -> Transaction:
                 nonlocal counter
                 counter += 1
-                return await rail.create_txn(
+                t = await rail.create_txn(
                     s,
                     txn_id=f"txn_{_idx:05d}_{counter}",
                     customer_id=_cid,
@@ -266,6 +268,8 @@ async def build(
                     script=script,
                     **kw,
                 )
+                _created.append(t)
+                return t
 
             # background: a few ordinary successful payments
             for _ in range(rng.randint(1, 3)):
@@ -442,7 +446,8 @@ async def build(
                 )
             if messages and i < len(messages) and messages[i] and not sweeper:
                 msg = messages[i]
-            await rail.sync(s, now)
+            for t in created:  # play out only this scenario's payments up to now
+                await rail._apply(s, t, now)
 
             if exp_override is not None:
                 expected = exp_override

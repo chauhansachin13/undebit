@@ -34,3 +34,6 @@ infra/terraform/**/*.tfvars
 var/
 reports/*.json
 .DS_Store
+
+# Local editor/assistant config
+.claude/

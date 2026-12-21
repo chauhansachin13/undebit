@@ -1,0 +1,89 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { api, subscribe, type ApprovalPayload } from "../api";
+import { actionName, rupees, when } from "../format";
+
+export default function Approvals() {
+  const [items, setItems] = useState<ApprovalPayload[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    api<{ approvals: ApprovalPayload[] }>("/v1/approvals?status=PENDING")
+      .then((r) => setItems(r.approvals))
+      .catch((e: Error) => setError(e.message));
+  }, []);
+
+  useEffect(() => {
+    load();
+    return subscribe(() => load());
+  }, [load]);
+
+  const decisions = items.filter((a) => !a.audit);
+  const audits = items.filter((a) => a.audit);
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1>Approvals</h1>
+          <p>Proposals waiting for a person, and random audits of decisions the agent made on its own. The same list is posted in Slack.</p>
+        </div>
+      </div>
+      {error && <div className="banner bad">{error}</div>}
+      <Section title={`Waiting for a decision (${decisions.length})`} items={decisions} />
+      <div style={{ height: 16 }} />
+      <Section title={`Audits (${audits.length})`} items={audits} />
+    </div>
+  );
+}
+
+function Section({ title, items }: { title: string; items: ApprovalPayload[] }) {
+  return (
+    <div className="card" style={{ padding: 0 }}>
+      <h2 style={{ padding: "14px 16px 0" }}>{title}</h2>
+      {items.length === 0 ? (
+        <div className="empty">Nothing here.</div>
+      ) : (
+        <table>
+          <thead>
+            <tr>
+              <th>Case</th>
+              <th>Proposed</th>
+              <th>Why a person</th>
+              <th>Asked</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((a) => (
+              <tr key={a.approval_id}>
+                <td>
+                  <Link to={`/cases/${a.case_id}`} className="mono">
+                    {a.reference}
+                  </Link>
+                  <div className="muted clip" style={{ maxWidth: 260 }}>
+                    {a.customer_message}
+                  </div>
+                </td>
+                <td>
+                  {a.proposal.actions.map((x) => (
+                    <div key={x.action}>
+                      {actionName(x.action)} {x.amount_paise ? <strong>{rupees(x.amount_paise)}</strong> : null}
+                    </div>
+                  ))}
+                </td>
+                <td>
+                  <ul className="list">
+                    {a.reasons.slice(0, 3).map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </td>
+                <td className="muted">{when(a.requested_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}

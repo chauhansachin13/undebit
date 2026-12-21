@@ -1,0 +1,249 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import { api, post, subscribe, type CaseDetail as Detail } from "../api";
+import { actionName, rupees, statusName, statusTone, when } from "../format";
+
+export default function CaseDetail() {
+  const { id } = useParams();
+  const [c, setCase] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const reviewer = localStorage.getItem("undebit.reviewer") || "ops.console";
+
+  const load = useCallback(() => {
+    api<Detail>(`/v1/cases/${id}`)
+      .then((d) => {
+        setCase(d);
+        setError(null);
+      })
+      .catch((e: Error) => setError(e.message));
+  }, [id]);
+
+  useEffect(() => {
+    load();
+    return subscribe((e) => {
+      if (e.case_id === id) load();
+    });
+  }, [id, load]);
+
+  async function decide(verdict: "approve" | "reject" | "take_over") {
+    if (verdict === "reject" && note.trim().length < 10) {
+      setError("Please write what is wrong (at least 10 characters) before rejecting.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const d = await post<Detail>(`/v1/cases/${id}/decision`, { verdict, by: reviewer, note: note || null });
+      setCase(d);
+      setNote("");
+      setToast(verdict === "approve" ? "Approved and executed" : verdict === "reject" ? "Rejected" : "You own this case now");
+      window.setTimeout(() => setToast(null), 2500);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function audit(approvalId: string, correct: boolean) {
+    setBusy(true);
+    try {
+      await post(`/v1/approvals/${approvalId}/audit`, { correct, by: reviewer, note: note || null });
+      load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!c) return <div className="page">{error ? <div className="banner bad">{error}</div> : <p className="muted">Loading…</p>}</div>;
+
+  const pending = c.approvals.find((a) => a.status === "PENDING" && !a.audit);
+  const pendingAudit = c.approvals.find((a) => a.status === "PENDING" && a.audit);
+  const last = c.proposals[c.proposals.length - 1];
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <p>
+            <Link to="/">Cases</Link> / <span className="mono">{c.reference}</span>
+          </p>
+          <h1>
+            {c.channel === "sweeper" ? "Failed payment found by the sweeper" : "Customer complaint"}{" "}
+            <span className={`chip ${statusTone(c.status)}`}>{statusName(c.status)}</span>
+          </h1>
+        </div>
+      </div>
+      {error && <div className="banner bad">{error}</div>}
+      <div className="grid cols-2">
+        <div>
+          <div className="card">
+            <h2>What the customer said</h2>
+            {c.message ? <div className="quote">{c.message}</div> : <p className="muted">No complaint: Undebit opened this case itself.</p>}
+            <dl className="kv" style={{ marginTop: 12 }}>
+              <dt>Route</dt>
+              <dd>
+                {(c.route ?? "-").replaceAll("_", " ")}
+                {c.intent_confidence != null && <span className="muted"> ({Math.round(c.intent_confidence * 100)}% sure, intent {c.intent})</span>}
+              </dd>
+              <dt>Opened</dt>
+              <dd>{when(c.created_at)}</dd>
+              {c.stratum && (
+                <>
+                  <dt>Stratum</dt>
+                  <dd className="mono">{c.stratum}</dd>
+                </>
+              )}
+            </dl>
+          </div>
+
+          {last && (
+            <div className="card">
+              <h2>
+                Agent's proposal {c.proposals.length > 1 && <span className="muted">(attempt {last.attempt})</span>}
+              </h2>
+              <table>
+                <tbody>
+                  {last.actions.map((a) => (
+                    <tr key={a.action}>
+                      <td>{actionName(a.action)}</td>
+                      <td className="num">{a.amount_paise ? rupees(a.amount_paise) : ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {last.customer_message && (
+                <>
+                  <p className="muted" style={{ marginBottom: 4 }}>Reply to the customer</p>
+                  <div className="reply">{last.customer_message}</div>
+                </>
+              )}
+              {last.rationale && <p className="muted">Reason: {last.rationale}</p>}
+              {c.proposals.some((p) => p.findings.some((f) => f.severity === "block")) && (
+                <>
+                  <p style={{ marginBottom: 4 }}>Guardrails stopped earlier attempts:</p>
+                  <ul className="list">
+                    {c.proposals.flatMap((p) => p.findings.filter((f) => f.severity === "block").map((f, i) => (
+                      <li key={`${p.id}-${i}`} className="finding">
+                        {f.message}
+                      </li>
+                    )))}
+                  </ul>
+                </>
+              )}
+              {last.gate_reasons.length > 0 && (
+                <>
+                  <p style={{ marginBottom: 4 }}>Why a person decides:</p>
+                  <ul className="list">
+                    {last.gate_reasons.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {last.risk_score != null && <p className="muted">Risk model: {last.risk_score.toFixed(2)}</p>}
+            </div>
+          )}
+
+          {(pending || pendingAudit) && (
+            <div className="card" style={{ borderColor: "#f0c36d" }}>
+              <h2>{pending ? "Your decision" : "Audit this autonomous decision"}</h2>
+              <label htmlFor="note">Note (required to reject)</label>
+              <textarea id="note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="What you checked, or what is wrong" />
+              <div className="row" style={{ marginTop: 10 }}>
+                {pending ? (
+                  <>
+                    <button className="primary" disabled={busy} onClick={() => decide("approve")}>
+                      Approve and execute
+                    </button>
+                    <button className="danger" disabled={busy} onClick={() => decide("reject")}>
+                      Reject
+                    </button>
+                    <button disabled={busy} onClick={() => decide("take_over")}>
+                      Take over
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button className="primary" disabled={busy} onClick={() => audit(pendingAudit!.id, true)}>
+                      Correct
+                    </button>
+                    <button className="danger" disabled={busy} onClick={() => audit(pendingAudit!.id, false)}>
+                      Wrong
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {c.reply && (
+            <div className="card">
+              <h2>Sent to the customer</h2>
+              <div className="reply">{c.reply}</div>
+            </div>
+          )}
+        </div>
+
+        <div>
+          {c.transaction && (
+            <div className="card">
+              <h2>Payment</h2>
+              <dl className="kv">
+                <dt>Amount</dt>
+                <dd>{rupees(Math.round(c.transaction.amount_rupees * 100))}</dd>
+                <dt>To</dt>
+                <dd>{c.transaction.counterparty}</dd>
+                <dt>Type</dt>
+                <dd>
+                  {c.transaction.rail} {c.transaction.flow.replaceAll("_", " ")}
+                  {!c.transaction.domestic && <span className="chip bad"> international</span>}
+                </dd>
+                <dt>Network says</dt>
+                <dd>{c.transaction.status.replaceAll("_", " ").toLowerCase()}</dd>
+                <dt>Date</dt>
+                <dd>{c.transaction.date}</dd>
+                <dt>UTR</dt>
+                <dd className="mono">{c.transaction.utr}</dd>
+              </dl>
+            </div>
+          )}
+          {c.executions.length > 0 && (
+            <div className="card">
+              <h2>Executed</h2>
+              <table>
+                <tbody>
+                  {c.executions.map((x) => (
+                    <tr key={x.action}>
+                      <td>{actionName(x.action)}</td>
+                      <td className="num">{x.amount_paise ? rupees(x.amount_paise) : x.external_ref ?? ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="card">
+            <h2>Timeline</h2>
+            <ul className="timeline">
+              {c.events.map((e, i) => (
+                <li key={i}>
+                  <span className="muted">{when(e.at)}</span>
+                  <span>
+                    <span className="kind">{e.kind.replaceAll("_", " ")}</span> <span className="muted">· {e.actor}</span>
+                    {e.text && <div>{e.text}</div>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
