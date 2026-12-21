@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, subscribe, type CaseRow } from "../api";
+import { api, type CaseRow } from "../api";
 import { statusName, statusTone, when } from "../format";
+import { EVENT_KINDS, reloadOn } from "../live";
 
 const FILTERS = ["", "AWAITING_APPROVAL", "WAITING_ON_RAIL", "RESOLVED", "ESCALATED"];
 
@@ -24,7 +25,7 @@ export default function Cases() {
 
   useEffect(() => {
     load();
-    return subscribe(() => load());
+    return reloadOn(EVENT_KINDS, load); // every kind changes a row: a new case, its status, decision or time
   }, [load]);
 
   return (

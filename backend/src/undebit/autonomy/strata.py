@@ -83,6 +83,9 @@ async def record_label(
             change["certified"] = True
         elif was_certified and not row.certified:
             change["lost_certificate"] = True
+    if not row.certified:
+        # A certificate the stratum no longer holds has no date (revoked_at keeps the time of a revocation).
+        row.certified_at = None
     row.upper_bound = anytime_upper_bound(row.k, row.n, alpha) if row.n else 1.0
     row.updated_at = at
     await session.flush()

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import timedelta
+from collections.abc import Iterable
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, or_, select, text
@@ -33,6 +34,7 @@ BLOCKING_STATES = [
     CaseStatus.ESCALATED.value,
 ]
 STALE_AFTER = timedelta(minutes=30)
+CLAIM_STALE_AFTER = timedelta(minutes=5)  # a claimed decision is applied within seconds
 PAGE = 500
 
 
@@ -82,31 +84,7 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
 
     # (3) runs that stopped half way (a crashed process, a task cancelled at shutdown) or decisions
     # claimed but never applied
-    async with deps.sessions() as s:
-        stale = (
-            await s.scalars(
-                select(Case.id).where(
-                    or_(
-                        and_(
-                            Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value]),
-                            Case.updated_at < now - STALE_AFTER,
-                        ),
-                        Case.run_started_at < now - STALE_AFTER,  # the run marker was never cleared
-                    )
-                )
-            )
-        ).all()
-        claimed = (
-            await s.scalars(
-                select(Approval.case_id).where(
-                    Approval.status == "CLAIMED", Approval.decided_at < now - timedelta(minutes=5)
-                )
-            )
-        ).all()
-    for case_id in {*stale, *claimed}:
-        with contextlib.suppress(Exception):
-            if await runner.recover(case_id):
-                stats["recovered"] += 1
+    stats["recovered"] = await recover_cases(runner, await cut_off_cases(deps, now=now))
 
     # (4) unsettled payments past their deadline with something still owed
     due: list[tuple[str, str]] = []
@@ -193,6 +171,38 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
     if any(stats.values()):
         log.info("sweeper.tick", **stats)
     return stats
+
+
+async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> set[str]:
+    """Cases whose run stopped half way, and cases with a decision that was claimed but never applied.
+
+    With `now`, only those that have looked stuck for a while: another process may still be running them.
+    Without it, all of them, which is right only where no other process runs cases and none has started
+    yet (the one-process sandbox, at startup)."""
+    unfinished: Any = Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value])
+    marked: Any = Case.run_started_at.is_not(None)  # the run marker was never cleared
+    claimed = select(Approval.case_id).where(Approval.status == "CLAIMED")
+    if now is not None:
+        unfinished = and_(unfinished, Case.updated_at < now - STALE_AFTER)
+        marked = Case.run_started_at < now - STALE_AFTER
+        claimed = claimed.where(Approval.decided_at < now - CLAIM_STALE_AFTER)
+    async with deps.sessions() as s:
+        stale = (await s.scalars(select(Case.id).where(or_(unfinished, marked)))).all()
+        decided = (await s.scalars(claimed)).all()
+    return {*stale, *decided}
+
+
+async def recover_cases(runner: CaseRunner, case_ids: Iterable[str]) -> int:
+    """Re-drive each case from its last checkpoint (CaseRunner.recover is safe to repeat: approvals are
+    reused and every money movement has an idempotency key). Returns how many were re-driven."""
+    recovered = 0
+    for case_id in case_ids:
+        try:
+            if await runner.recover(case_id):
+                recovered += 1
+        except Exception as exc:  # one broken case must not stop the others
+            log.warning("sweeper.recover_failed", case_id=case_id, error=str(exc))
+    return recovered
 
 
 async def _handled(s: Any, txn_id: str, customer_id: str | None, now: Any) -> bool:

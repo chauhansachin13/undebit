@@ -189,6 +189,15 @@ class CaseRunner:
                     }
                 )
 
+    async def give_up(self, case_id: str, reason: str) -> None:
+        """Stop re-driving a case and hand it to a person (a case whose runs keep getting cut off)."""
+        async with self.deps.sessions() as s:
+            case = await s.get(Case, case_id)
+        if case is None:
+            return
+        await self._note_failure(case, 0, RuntimeError(reason), final=True)
+        await self._mark_run(case_id, running=False)
+
     async def recover(self, case_id: str) -> bool:
         """Re-drive a case whose run stopped half way (process restart, crash, a task cancelled at
         shutdown). Every step is safe to run again: approvals are reused and every money movement has an

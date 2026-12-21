@@ -182,9 +182,10 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   re-drives the case from its last checkpoint. Every step is safe to run twice: approvals are reused, a Slack post that
   was cut off is sent again, and every money movement has an idempotency key. On shutdown the API first waits up to
   20 seconds for runs in flight.
-- **What a customer is told about money comes from code when nobody reads it first.** The reply to an autonomous
-  decision is composed from the facts and amounts that are executed, not from the model's text, so a promise in words
-  ("fifty thousand") cannot slip past the amount check. A person who approves a proposal reads the model's reply.
+- **What a customer is told about money comes from code.** The reply sent after executed actions (an autonomous
+  decision, or a proposal a person approved) is composed from the facts and amounts that are executed, not from the
+  model's text, so a promise in words ("fifty thousand") cannot slip past the amount check. The approval card shows
+  that same text, so the person approves exactly what the customer will read.
 - **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
   choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
   only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.

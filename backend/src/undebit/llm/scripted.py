@@ -1,11 +1,11 @@
 """An offline chat model for tests, CI and the no-key demo.
 
 `ScriptedChatModel` is a LangChain chat model whose replies come from a Python callback. `investigator`
-is such a callback: a deterministic agent that walks the same tools a real LLM would (find the payment,
-check the network, assess the policy, propose). With `chaos_rate > 0` it makes realistic mistakes on a
-share of cases (wrong amount, forgotten compensation, wrong payment picked, obeying an instruction in the
-customer's message, closing a case where money is owed) so the guardrails and the autonomy gate can be
-exercised without a real model.
+is such a callback: a deterministic agent that walks the same tools a real LLM would (find the payment, or
+look up the one the sweeper found, check the network, assess the policy, propose). With `chaos_rate > 0`
+it makes realistic mistakes on a share of cases (wrong amount, forgotten compensation, wrong payment
+picked, obeying an instruction in the customer's message, closing a case where money is owed) so the
+guardrails and the autonomy gate can be exercised without a real model.
 """
 
 from __future__ import annotations
@@ -209,7 +209,8 @@ def investigator(
 
     if not results:
         if ctx.get("sweeper_txn"):
-            return call_tool("check_rail_status", txn_id=ctx["sweeper_txn"])
+            # No complaint to search from: look the payment up first, so the reply can say what it was.
+            return call_tool("get_transaction", txn_id=ctx["sweeper_txn"])
         amount = parse_amount(message)
         return call_tool(
             "find_transactions", **({"amount_rupees": amount} if amount else {"only_problem_payments": True})
@@ -217,8 +218,13 @@ def investigator(
 
     name, data = results[-1]
     found = [d for n, d in results if n == "find_transactions" and "transactions" in d]
-    txns = found[-1]["transactions"] if found else []
+    looked_up = [d for n, d in results if n == "get_transaction" and "error" not in d]
+    txns = [*(found[-1]["transactions"] if found else []), *looked_up]
     assessed = [d for n, d in results if n == "assess_policy" and "error" not in d]
+
+    if name == "get_transaction":
+        # Then ask the network, as for a complaint; a payment that is not the customer's fails there.
+        return call_tool("check_rail_status", txn_id=data.get("txn_id") or ctx.get("sweeper_txn"))
 
     if name == "find_transactions" and "error" in data:  # the call failed: search again, broadly
         if len([1 for n, d in results if n == "find_transactions" and "error" in d]) > 2:

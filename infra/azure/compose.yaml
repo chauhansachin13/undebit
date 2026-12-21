@@ -1,5 +1,5 @@
 # The public sandbox on one small Azure VM: PostgreSQL, the API (which also runs the sweeper) and Caddy,
-# which gets the HTTPS certificate, serves the console and passes /v1, /health and /docs to the API.
+# which gets the HTTPS certificate, serves the console and passes the API paths (/v1, /health, ...) to the API.
 # cloud-init writes .env next to this file (UNDEBIT_SITE and POSTGRES_PASSWORD); see README.md here.
 #   docker compose up -d --build
 name: undebit
@@ -9,11 +9,19 @@ x-logging: &logging
   driver: local
   options: { max-size: 10m, max-file: "3" }
 
+# Memory: a B1s has about 0.9 GB plus the 2 GB swap file from cloud-init. In use the API takes roughly 300 MB
+# (Python, the intent model, the sweeper), Postgres 100-200 MB (64 MB shared buffers) and Caddy 30 MB. The
+# limits leave room above that: 600 MB for the API, 128 MB for Caddy, and Docker lets each use as much swap
+# again. So a runaway API (or a flood of requests) slows down and is then restarted by Docker, instead of pushing
+# Postgres into swap or the kernel's OOM killer. Postgres has no limit and a low OOM score, so if the whole VM
+# runs out (say during a build) the kernel picks another process first.
+
 services:
   postgres:
     image: postgres:16-alpine
     logging: *logging
     restart: unless-stopped
+    oom_score_adj: -500
     environment:
       POSTGRES_USER: undebit
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -34,12 +42,18 @@ services:
     image: undebit-backend:live
     logging: *logging
     restart: unless-stopped
+    mem_limit: 600m
+    # On stop the API waits up to 20 s for the sweep in progress and up to 20 s more for agent runs; Docker's
+    # default 10 s would kill it half way.
+    stop_grace_period: 45s
     environment:
       UNDEBIT_ENV: sandbox
       UNDEBIT_SANDBOX: "true"
       UNDEBIT_LLM_PROVIDER: scripted
       UNDEBIT_CHAOS_RATE: "0.03"
-      UNDEBIT_SWEEPER_INTERVAL_S: "60"
+      # A sweep re-checks every waiting case and unsettled payment, so every 5 minutes leaves the 1 vCPU idle
+      # enough to earn back its burst credits. Visitors can run one at once from the console's Simulator.
+      UNDEBIT_SWEEPER_INTERVAL_S: "300"
       UNDEBIT_DATABASE_URL: postgresql+psycopg://undebit:${POSTGRES_PASSWORD}@postgres:5432/undebit
       UNDEBIT_REDIS_URL: ""
       UNDEBIT_CONSOLE_URL: https://${UNDEBIT_SITE:?UNDEBIT_SITE must be set in .env}
@@ -57,6 +71,7 @@ services:
     image: undebit-console:live
     logging: *logging
     restart: unless-stopped
+    mem_limit: 128m
     environment:
       UNDEBIT_SITE: ${UNDEBIT_SITE}
     ports: ["80:80", "443:443"]

@@ -9,7 +9,8 @@ default.**
 **Try it:** [undebit.indiasouthcentral.cloudapp.azure.com](https://undebit.indiasouthcentral.cloudapp.azure.com), a public
 sandbox on Azure. It starts from the 6,000-case run in [Results](#results), lets anyone file complaints, approve or
 reject proposals, move the simulated clock and run the sweeper, and resets every night. Payments and the clock are
-simulated and the model is the scripted stand-in, so nothing real happens.
+simulated and the model is the scripted stand-in, so nothing real happens. Each visitor has a budget of actions an
+hour, and everything typed there is visible to everyone, so use made-up details.
 
 Undebit is a resolution engine that a bank, wallet or payments app plugs into its support desk. A customer writes
 "₹2,400 debited for my UPI transfer but my friend never got it". Undebit finds the payment, asks the network for its
@@ -228,26 +229,30 @@ loaded. It needs `ANTHROPIC_API_KEY`; `--dry-run` shows what it would review.
 ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. See its README.
 
 `infra/azure` runs the public sandbox: one small Azure VM with Docker Compose (Caddy for HTTPS and the console, the
-API with the sweeper inside it, PostgreSQL), only ports 80 and 443 open, a per-visitor action budget, and a nightly
-reset. `infra/azure/deploy.sh create`, then `seed <database>`; see its README.
+API with the sweeper inside it, PostgreSQL), only ports 80 and 443 open, per-visitor limits, and a nightly reset.
+Run `infra/azure/deploy.sh create`, then `seed <database>`, which is required: it copies the trained intent model in,
+as the 1 GB VM cannot train it. `update` moves the VM to a new commit and puts the old one back if a step fails.
+See its README.
 
 ## API
 
 | Endpoint | Who | What |
 |---|---|---|
 | `POST /v1/cases` | customer channel | open a case; returns only the customer view (`Idempotency-Key` supported, rate-limited per customer, `X-Channel-Token` required when `UNDEBIT_CHANNEL_TOKEN` is set) |
-| `GET /v1/track/{reference}` | customer | status and latest reply, nothing internal |
+| `GET /v1/track/{reference}` | customer | status and latest reply, nothing internal (rate-limited per client) |
 | `GET /v1/cases`, `GET /v1/cases/{id}` | operations | list; full timeline, proposals, approvals, executions |
 | `POST /v1/cases/{id}/decision` | operations | approve, reject or take over the request named by `approval_id` (409 if already decided) |
-| `GET /v1/approvals`, `POST /v1/approvals/{id}/audit` | operations | pending decisions and audits |
+| `GET /v1/approvals`, `POST /v1/approvals/{id}/audit` | operations | pending decisions and audits (`limit`, up to 500, and `offset`) |
 | `GET /v1/strata` | operations | certificates per stratum and how many decisions each still needs |
 | `GET /v1/metrics`, `GET /v1/stream` | operations | totals; live events (server-sent events) |
 | `GET /v1/policy` | anyone | the rule pack with citations |
 | `POST /v1/sim/seed`, `/v1/sim/advance`, `/v1/sweeper/run` | operations | simulator controls |
+| `GET /openapi.json`, `/docs`, `/redoc` | anyone | the API schema; interactive docs (off in the public sandbox, where only `/openapi.json` stays) |
 
 Operations endpoints need `Authorization: Bearer $UNDEBIT_API_TOKEN` when the token is set. With
-`UNDEBIT_SANDBOX=true` (the public demo) the customer endpoint needs no channel token and every visitor gets a budget
-of state-changing actions per hour.
+`UNDEBIT_SANDBOX=true` (the public demo) the customer endpoint needs no channel token, and every visitor gets a
+budget of state-changing actions per hour, plus limits on seeding and on moving the clock (the numbers are in
+[infra/azure/README.md](infra/azure/README.md)).
 
 ## Project layout
 

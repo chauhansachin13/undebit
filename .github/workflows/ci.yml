@@ -123,6 +123,8 @@ jobs:
           docker compose -f infra/azure/compose.yaml config --quiet
           docker run --rm -e UNDEBIT_SITE undebit-console:ci caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
           shellcheck infra/azure/*.sh
+      - name: Azure sandbox scripts (deploy.sh and reset.sh, outside commands stubbed)
+        run: python3 infra/azure/test_scripts.py
 
   terraform:
     runs-on: ubuntu-latest

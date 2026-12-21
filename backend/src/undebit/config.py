@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     # API
     api_token: str | None = None  # if set, ops endpoints need "Authorization: Bearer <token>"
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    # Per rolling hour (a sliding window, not clock hours). Request bodies over 64 KB get 413 (api/app.py).
     customer_rate_limit_per_hour: int = 20
     track_rate_limit_per_hour: int = 120
     channel_token: str | None = None  # if set, POST /v1/cases needs X-Channel-Token (the bank's app backend)
@@ -70,11 +71,22 @@ class Settings(BaseSettings):
     sweeper_interval_s: float = Field(0.0, ge=0.0)
 
     # Public sandbox: a shared demo on simulated payments, open to anyone. The customer side needs no channel
-    # token, and every visitor (client IP) gets a budget of actions per hour on the endpoints that change state.
+    # token, and every visitor (client IP) gets a budget of actions per hour (a rolling hour) on the endpoints
+    # that change state. Visitors also get fair shares of what they all use: how far one call may move the
+    # shared clock, how many customers one visitor may add an hour, and the complaint limit per customer is
+    # counted per visitor. Case messages are shown with personal data masked, and /docs and /redoc are off
+    # (they load scripts from a CDN; /openapi.json stays). Runs cut off by a restart are finished at startup.
     sandbox: bool = False
     sandbox_actions_per_hour: int = Field(120, ge=1)
-    sandbox_max_customers: int = Field(20_000, ge=1)
-    sandbox_max_seed: int = Field(50, ge=1)
+    sandbox_max_customers: int = Field(20_000, ge=1)  # all visitors together, until the nightly reset
+    sandbox_max_seed: int = Field(50, ge=1)  # customers one call to /v1/sim/seed may add
+    sandbox_max_advance_hours: float = Field(72, gt=0)  # hours one call to /v1/sim/advance may move the clock
+    sandbox_customers_per_hour: int = Field(300, ge=1)  # customers one visitor may add per rolling hour
+    sandbox_clock_hours_per_hour: int = Field(240, ge=1)  # simulated hours one visitor may move it per hour
+    sandbox_sweeps_per_hour: int = Field(
+        20, ge=1
+    )  # sweeper runs one visitor may ask for per hour (each ~5 s)
+    sandbox_streams_per_visitor: int = Field(10, ge=1)  # live event streams one visitor may hold open at once
 
     # Paths
     data_dir: Path = Path(__file__).resolve().parents[3] / "data"

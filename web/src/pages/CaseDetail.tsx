@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, post, subscribe, type CaseDetail as Detail } from "../api";
+import { api, keepTransaction, post, type CaseDetail as Detail } from "../api";
 import { actionName, rupees, statusName, statusTone, when } from "../format";
+import { EVENT_KINDS, reloadOn } from "../live";
 import StratumLabel from "../Stratum";
 
 export default function CaseDetail() {
@@ -24,9 +25,10 @@ export default function CaseDetail() {
 
   useEffect(() => {
     load();
-    return subscribe((e) => {
-      if (e.case_id === id) load();
-    });
+    if (!id) return;
+    // Every kind changes this page. Only this case's events count, and a short wait keeps it prompt
+    // while still folding the few events of one step into one reload.
+    return reloadOn(EVENT_KINDS, load, { caseId: id, waitMs: 300 });
   }, [id, load]);
 
   async function decide(verdict: "approve" | "reject" | "take_over") {
@@ -42,7 +44,7 @@ export default function CaseDetail() {
         note: note || null,
         approval_id: pending?.id ?? null, // the request on screen; a newer one is not decided by this click
       });
-      setCase(d);
+      setCase((prev) => keepTransaction(d, prev)); // the answer may come without the payment
       setNote("");
       setToast(verdict === "approve" ? "Approved and executed" : verdict === "reject" ? "Rejected" : "You own this case now");
       window.setTimeout(() => setToast(null), 2500);

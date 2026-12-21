@@ -466,20 +466,23 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             )
             decision, reasons = gate.decision, list(gate.reasons)
             message = result.safe_message or proposal.customer_message
+            code_reply = False
             if (
-                decision == Decision.AUTO
+                decision in (Decision.AUTO, Decision.HUMAN)
                 and assessment is not None
                 and assessment.covered
                 and txn is not None
             ):
-                # Nobody reads an autonomous reply before it goes out, so its words come from code (the facts
-                # and amounts that are executed), never from the model's free text. A person who approves a
-                # proposal reads the model's reply first.
+                # The reply sent once the actions run comes from code (the facts and amounts that are
+                # executed), never from the model's free text: nobody reads an autonomous reply before it goes
+                # out, and a person approves the actions and amounts, not the wording. It is sent only if the
+                # actions run; a person who rejects or takes over the case writes to the customer.
                 message = compose_reply(
                     {"transaction_date": assessment.t_date.isoformat(), **_assessment_view(assessment)},
                     txn_summary(txn),
                     (await s.get(Case, state["case_id"])).reference,
                 )
+                code_reply = True
             policy_row: Proposal | None = None
             if decision == Decision.BLOCK and attempts > settings.max_replans:
                 # Give up on the agent. A person decides on the policy's own fix, shown exactly as it would be
@@ -530,7 +533,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 actions=[
                     {"action": a.action.value, "amount_paise": a.amount_paise} for a in proposal.actions
                 ],
-                customer_message=mask_text(proposal.customer_message),
+                # When code writes the reply (autonomous, or sent once a person approves), the row keeps that
+                # text, so the approval card, audits and the case view show exactly what the customer gets.
+                customer_message=mask_text(message if code_reply else proposal.customer_message),
                 rationale=mask_text(proposal.rationale),
                 guardrail_ok=result.ok,
                 findings=[
@@ -1045,6 +1050,13 @@ async def approval_payload(deps: Deps, approval_id: str) -> dict[str, Any]:
         case = await s.get(Case, approval.case_id)
         txn_id = proposal.txn_id or case.txn_id
         txn = await s.get(Transaction, txn_id) if txn_id else None
+    return approval_view(approval, proposal, case, txn)
+
+
+def approval_view(
+    approval: Approval, proposal: Proposal, case: Case, txn: Transaction | None
+) -> dict[str, Any]:
+    """approval_payload from rows already loaded (the API loads a whole page of them in one query)."""
     return {
         "approval_id": approval.id,
         "case_id": case.id,

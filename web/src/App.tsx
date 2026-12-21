@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { NavLink, Route, Routes } from "react-router-dom";
 import { BookOpen, CheckSquare, FlaskConical, Inbox, Search, ShieldCheck, Wallet } from "lucide-react";
-import { api, subscribe, type Health, type Metrics } from "./api";
+import { api, type Health, type Metrics } from "./api";
 import { when } from "./format";
+import { reloadOn, type EventKind } from "./live";
 import Cases from "./pages/Cases";
 import CaseDetail from "./pages/CaseDetail";
 import Approvals from "./pages/Approvals";
@@ -10,6 +11,21 @@ import Autonomy from "./pages/Autonomy";
 import Rules from "./pages/Rules";
 import Simulator from "./pages/Simulator";
 import Track from "./pages/Track";
+
+// The figures shown here (waiting count, money paid, the agent's share) change with these kinds.
+// Health does not change with case events, so only the 15 s timer reloads it.
+const METRIC_CHANGES: EventKind[] = ["proposal", "awaiting_approval", "executed", "reply"];
+
+export function SandboxNote() {
+  return (
+    <div className="sandbox-note">
+      Public sandbox. Payments, customers and the clock are simulated, and the model is a scripted stand-in that
+      plants mistakes in a few proposals so you can watch the checks catch them. Anyone can use it; it resets every
+      night. Everything typed here is visible to everyone, so do not enter real account numbers, UPI IDs or phone
+      numbers.
+    </div>
+  );
+}
 
 export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
@@ -25,8 +41,15 @@ export default function App() {
           setOffline(false);
         })
         .catch(() => setOffline(true));
+    const loadMetrics = () =>
+      api<Metrics>("/v1/metrics")
+        .then((m) => {
+          setMetrics(m);
+          setOffline(false);
+        })
+        .catch(() => setOffline(true));
     load();
-    const stop = subscribe(() => load());
+    const stop = reloadOn(METRIC_CHANGES, loadMetrics);
     const timer = window.setInterval(load, 15000);
     return () => {
       stop();
@@ -84,13 +107,7 @@ export default function App() {
             )}
           </span>
         </header>
-        {health?.sandbox && (
-          <div className="sandbox-note">
-            Public sandbox. Payments, customers and the clock are simulated, and the model is a scripted stand-in that
-            plants mistakes in a few proposals so you can watch the checks catch them. Anyone can use it; it resets
-            every night.
-          </div>
-        )}
+        {health?.sandbox && <SandboxNote />}
         <Routes>
           <Route path="/" element={<Cases />} />
           <Route path="/cases/:id" element={<CaseDetail />} />

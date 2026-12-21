@@ -1,5 +1,13 @@
 # UNDEBIT_SITE is the public host name, e.g. undebit.indiasouthcentral.cloudapp.azure.com.
 # Caddy gets and renews its HTTPS certificate by itself.
+{
+	servers {
+		# No HTTP/3: only TCP 443 is open (compose and the Azure network rule), so advertising it would
+		# only make browsers try QUIC first and then fall back.
+		protocols h1 h2
+	}
+}
+
 {$UNDEBIT_SITE} {
 	header {
 		Strict-Transport-Security "max-age=31536000"
@@ -9,18 +17,41 @@
 		-Server
 	}
 
-	# The API (including the live event stream, which must not be compressed or buffered).
-	@api path /v1/* /health /docs /docs/* /openapi.json /redoc
+	# The API. Every path that looks like one goes there, so a wrong path (/healthz, /health/, /v1) gets the
+	# API's 404 and never the console page with a 200; /health itself is the only health check.
+	@api path /v1 /v1/* /health* /docs* /openapi* /redoc*
 	handle @api {
+		# No API request needs more (the API's own limit is the same). Caddy refuses a bigger body with a 413
+		# before it reaches the API.
+		request_body {
+			max_size 64KiB
+		}
+		# Compress the JSON, but not the live event stream, which must reach the browser at once.
+		@compressible not path /v1/stream
+		encode @compressible zstd gzip
 		reverse_proxy api:8000
 	}
 
-	# The console: a single-page app, so unknown paths get index.html.
+	# Built console files have a content hash in their names, so they are cached for a year. A missing one is
+	# a 404 (not the console page), so a stale page fails visibly instead of loading HTML as a script, and
+	# nothing wrong is cached under the old name.
+	handle /assets/* {
+		root * /srv
+		@found file {
+			root /srv
+		}
+		header @found Cache-Control "public, max-age=31536000, immutable"
+		encode zstd gzip
+		file_server
+	}
+
+	# The console: a single-page app, so other paths get index.html. no-cache makes the browser ask for a new
+	# index.html (and so the new file names) on every visit; the ETag keeps that check small.
 	handle {
+		root * /srv
 		encode zstd gzip
 		header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-		header /assets/* Cache-Control "public, max-age=31536000, immutable"
-		root * /srv
+		header Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

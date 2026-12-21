@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, subscribe, type ApprovalPayload } from "../api";
+import { api, type ApprovalPayload } from "../api";
 import { actionName, rupees, when } from "../format";
+import { reloadOn, type EventKind } from "../live";
+
+// Requests are added (awaiting_approval; executed adds random audits) and decided (executed, reply).
+const CHANGES: EventKind[] = ["awaiting_approval", "executed", "reply"];
 
 export default function Approvals() {
   const [items, setItems] = useState<ApprovalPayload[]>([]);
@@ -15,7 +19,7 @@ export default function Approvals() {
 
   useEffect(() => {
     load();
-    return subscribe(() => load());
+    return reloadOn(CHANGES, load);
   }, [load]);
 
   const decisions = items.filter((a) => !a.audit);

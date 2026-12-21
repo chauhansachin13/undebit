@@ -96,7 +96,7 @@ export interface CaseDetail extends Omit<CaseRow, "message"> {
   proposals: ProposalView[];
   approvals: ApprovalView[];
   executions: { action: string; amount_paise: number; journal_id: string | null; external_ref: string | null; executed_at: string }[];
-  transaction?: TxnSummary;
+  transaction?: TxnSummary | null;
 }
 
 export interface ApprovalPayload {
@@ -207,18 +207,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const post = <T>(path: string, body: unknown) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
 
-/** Subscribe to live case events; returns a function that closes the stream. */
-export function subscribe(onEvent: (e: { kind?: string; case_id?: string }) => void): () => void {
-  const source = new EventSource(`${API_URL}/v1/stream`);
-  const handler = (msg: MessageEvent<string>) => {
-    try {
-      onEvent(JSON.parse(msg.data) as { kind?: string; case_id?: string });
-    } catch {
-      /* ignore malformed events */
-    }
-  };
-  for (const kind of ["triage", "proposal", "awaiting_approval", "executed", "reply"]) {
-    source.addEventListener(kind, handler as EventListener);
-  }
-  return () => source.close();
+/** A case answer without the payment (the decision endpoint used to leave it out) keeps the payment already shown. */
+export function keepTransaction(next: CaseDetail, prev: CaseDetail | null): CaseDetail {
+  if (next.transaction != null || prev?.id !== next.id || prev.transaction == null) return next;
+  return { ...next, transaction: prev.transaction };
 }
