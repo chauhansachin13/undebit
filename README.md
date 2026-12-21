@@ -288,7 +288,7 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
 - **A case reference was read as money.** Re-running the stress test after those fixes gave one correct case fewer.
   The evaluation is seeded, so the difference had to have a cause: the reply check read the random case reference
   `UDB-261221-RS9LH8JZ` as "Rs 9" and blocked a correct reply. Amounts are now never read out of identifiers, and the
-  rerun matched the earlier run case for case.
+  rerun gave the earlier run's numbers again (2,777 correct, 692 blocks, 17 rejections).
 - **Approvals went stale at midnight.** Compensation grows by Rs 100 every day, so an approval given after midnight no
   longer matched and nothing was paid. Execution now pays today's compensation when that is the only change, and asks a
   person again when anything else changed (for example the network returned the money in the meantime).
