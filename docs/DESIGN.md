@@ -169,7 +169,23 @@ LangFuse traces every graph run (session = case reference, tags = route and stra
 scores: guardrail result, human verdict, eval result. Personal data (phone, email, card numbers, Aadhaar,
 UPI IDs) is masked before it leaves the process. Logs are structured JSON.
 
-## 11. Out of scope for v0.1
+## 11. Failure handling (added after the independent review)
+
+- **Decisions are claimed in the database.** A person's click runs
+  `UPDATE approvals SET status = 'CLAIMED', verdict = ... WHERE id = :seen AND status = 'PENDING'`. Only one click can
+  win, the click must name the request the person saw, and the graph reads the verdict from that row, not from the
+  resume payload (LangGraph can replay an earlier resume value after a failed step).
+- **Runs heal themselves.** A failed step is retried from its checkpoint; after three failures the case goes to a
+  person with a holding reply. The sweeper re-drives cases that stopped half way (a crashed process).
+- **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
+  choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
+  only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.
+- **The sweeper only scans what can still be owed.** Payments are marked settled when nothing more can be owed, so the
+  scan does not grow with history, and a payment that a person owns is never reopened automatically.
+- **Fail closed.** With no trained risk model, nothing runs autonomously; Slack buttons stay off until an approver list
+  is set; the customer endpoint needs a channel token outside development.
+
+## 12. Out of scope for v0.1
 
 Real bank or NPCI connections (the rail adapter interface is there; the simulator implements it),
 languages other than English, chargebacks on international cards.
