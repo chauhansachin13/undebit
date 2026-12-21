@@ -225,6 +225,9 @@ data/            Banking77 (PolyAI, CC BY 4.0) and the Indian-phrasing rows
   audited at random, and why the risk model looks at how ambiguous the search was.
 - **A prefix check is not a shell sandbox.** The first postmortem-agent guard allowed `git diff ; rm -rf /` because the
   command started with an allowed prefix. It now rejects any shell control character and allows only the test suite.
+  Writing its tests found a second hole: an agent allowed to write anywhere under `reports/` could write
+  `reports/conftest.py` and then run `pytest reports`, which executes that file. Writes are now limited by file type
+  (`reports/*.md`, `evals/regressions/*.json`) and pytest arguments to test paths and a few plain flags.
 - **Order matters in masking.** The Aadhaar pattern (12 digits in groups of four) ate the first 12 digits of card numbers
   until cards were masked first. UTR numbers are also 12 digits, so only grouped or labelled Aadhaar numbers are masked.
 - **Simulators need performance tests too.** Building 6,000 scenarios stalled because each one replayed the whole

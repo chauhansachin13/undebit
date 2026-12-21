@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "undebit"
 version = "0.1.0"
 description = "Guardrailed AI agent that resolves failed and stuck digital payments under RBI turn-around-time rules, with certified autonomy and human approval in Slack."
-readme = "../README.md"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [

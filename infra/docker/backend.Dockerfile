@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
 WORKDIR /app
 
 COPY backend/pyproject.toml backend/pyproject.toml
-COPY README.md README.md
+COPY backend/README.md backend/README.md
 COPY backend/src backend/src
 RUN pip install ./backend
 
