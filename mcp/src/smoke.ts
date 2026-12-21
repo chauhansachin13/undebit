@@ -19,7 +19,7 @@ for (const [name, args] of [
   ["explain_rule", { rail: "UPI", flow: "p2p" }],
   ["list_cases", { limit: 3 }],
   ["pending_approvals", {}],
-  ["decide_case", { case_id: "case_missing", verdict: "reject", note: "short" }],
+  ["decide_case", { case_id: "case_missing", approval_id: "apr_missing", verdict: "reject", note: "short" }],
 ] as const) {
   const r = await client.callTool({ name, arguments: args });
   const text = (r.content as { text: string }[])[0]?.text ?? "";

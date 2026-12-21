@@ -169,7 +169,7 @@ async def _worker(args: argparse.Namespace) -> int:
     app = await start_app(get_settings())
     refresh = app.clock.refresh if isinstance(app.clock, DbSimClock) else None
     try:
-        await run_forever(app.deps, app.runner, interval_s=args.interval, redis=app.redis, refresh=refresh)
+        await run_forever(app.deps, app.runner, interval_s=args.interval, refresh=refresh)
     finally:
         await stop_app(app)
     return 0

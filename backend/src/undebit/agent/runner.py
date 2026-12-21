@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -22,6 +23,12 @@ class CaseNotWaiting(Exception):
     """Resume was called for a case that is not waiting for a decision."""
 
 
+@dataclass
+class _CaseLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class CaseRunner:
     def __init__(
         self,
@@ -35,7 +42,7 @@ class CaseRunner:
         self.graph = graph
         self.redis = redis
         self._callbacks = callbacks or (lambda _case: [])
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: dict[str, _CaseLock] = {}
 
     def config(self, case: Case) -> RunnableConfig:
         return {
@@ -54,9 +61,12 @@ class CaseRunner:
     async def lock(self, case_id: str) -> AsyncIterator[None]:
         """Serialises runs of one case in this process (and across processes with Redis). Correctness does
         not depend on it: decisions are claimed with a conditional UPDATE in the database."""
-        local = self._locks.setdefault(case_id, asyncio.Lock())
+        entry = self._locks.get(case_id)
+        if entry is None:
+            entry = self._locks[case_id] = _CaseLock()
+        entry.users += 1  # holders and waiters: the entry is dropped only when nobody uses it
         try:
-            async with local:
+            async with entry.lock:
                 if self.redis is None:
                     yield
                     return
@@ -69,8 +79,9 @@ class CaseRunner:
                     with contextlib.suppress(Exception):
                         await redis_lock.release()
         finally:
-            if not local.locked() and self._locks.get(case_id) is local:
-                self._locks.pop(case_id, None)  # keep the map from growing with every case ever handled
+            entry.users -= 1
+            if entry.users == 0 and self._locks.get(case_id) is entry:
+                del self._locks[case_id]  # keep the map from growing with every case ever handled
 
     async def open(
         self, *, customer_id: str | None, channel: str, message: str | None, sweeper_txn: str | None = None
@@ -90,29 +101,56 @@ class CaseRunner:
 
     async def run(self, case: Case) -> dict[str, Any]:
         async with self.lock(case.id):
-            return await self._drive(
-                case,
-                {
-                    "case_id": case.id,
-                    "customer_id": case.customer_id,
-                    "sweeper_txn": case.txn_id if case.channel == "sweeper" else None,
-                },
-            )
+            return await self._drive(case, self._first_input(case))
+
+    @staticmethod
+    def _first_input(case: Case) -> dict[str, Any]:
+        return {
+            "case_id": case.id,
+            "customer_id": case.customer_id,
+            "sweeper_txn": case.txn_id if case.channel == "sweeper" else None,
+        }
 
     async def _drive(self, case: Case, inp: Any, attempts: int = 3) -> dict[str, Any]:
         """Run the graph; on failure retry from the last checkpoint, then hand the case to a person.
-        A model timeout or a database blip must never leave a case stuck where nobody looks at it."""
+        A model timeout or a database blip must never leave a case stuck where nobody looks at it.
+
+        The case carries a run marker while this runs. A run that ends (finished, waiting for a person, or
+        handed over after failing) clears it. A run that is cut off (process killed, task cancelled at
+        shutdown) leaves it, and the sweeper re-drives the case from its last checkpoint."""
+        await self._mark_run(case.id, running=True)
         for attempt in range(1, attempts + 1):
             try:
-                return await self.graph.ainvoke(inp, self.config(case), durability="sync")
+                out = await self.graph.ainvoke(inp, self.config(case), durability="sync")
             except Exception as exc:
                 await self._note_failure(case, attempt, exc, final=attempt == attempts)
                 if attempt == attempts:
+                    await self._mark_run(case.id, running=False)
                     return {}
                 await asyncio.sleep(0.2 * attempt)
                 pending = await self.pending_interrupt(case.id)
                 inp = Command(resume={"approval_id": pending.get("approval_id")}) if pending else None
+            else:
+                await self._mark_run(case.id, running=False)
+                return out
         return {}
+
+    async def _mark_run(self, case_id: str, *, running: bool) -> None:
+        async def write() -> None:
+            async with self.deps.sessions() as s:
+                await s.execute(
+                    update(Case)
+                    .where(Case.id == case_id)
+                    .values(run_started_at=self.deps.now() if running else None)
+                )
+                await s.commit()
+
+        if running:
+            await write()
+        else:
+            # A failed clear only costs the sweeper one look at the case, which then clears it.
+            with contextlib.suppress(Exception):
+                await write()
 
     async def _note_failure(self, case: Case, attempt: int, exc: Exception, *, final: bool) -> None:
         now = self.deps.now()
@@ -152,7 +190,9 @@ class CaseRunner:
                 )
 
     async def recover(self, case_id: str) -> bool:
-        """Re-drive a case whose run stopped half way (process restart, crash). Returns True if it ran."""
+        """Re-drive a case whose run stopped half way (process restart, crash, a task cancelled at
+        shutdown). Every step is safe to run again: approvals are reused and every money movement has an
+        idempotency key. Returns True if it ran."""
         async with self.deps.sessions() as s:
             case = await s.get(Case, case_id)
         if case is None:
@@ -168,13 +208,18 @@ class CaseRunner:
                         )
                     )
                 if claimed is None:
+                    await self._mark_run(case_id, running=False)
                     return False  # still waiting for a person: nothing to recover
                 await self._drive(case, Command(resume={"approval_id": claimed.id}))
                 return True
-            if not snap.next:
-                return False  # finished (or never started)
-            await self._drive(case, None)
-            return True
+            if snap.next:
+                await self._drive(case, None)  # continue from the last checkpoint
+                return True
+            if not snap.values and case.status == CaseStatus.OPEN.value:
+                await self._drive(case, self._first_input(case))  # cut off before its first step
+                return True
+            await self._mark_run(case_id, running=False)
+            return False  # finished
 
     async def pending_interrupt(self, case_id: str) -> dict[str, Any] | None:
         snap = await self.graph.aget_state({"configurable": {"thread_id": case_id}})

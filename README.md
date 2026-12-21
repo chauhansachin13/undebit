@@ -229,7 +229,7 @@ ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. Se
 | `POST /v1/cases` | customer channel | open a case; returns only the customer view (`Idempotency-Key` supported, rate-limited per customer, `X-Channel-Token` required when `UNDEBIT_CHANNEL_TOKEN` is set) |
 | `GET /v1/track/{reference}` | customer | status and latest reply, nothing internal |
 | `GET /v1/cases`, `GET /v1/cases/{id}` | operations | list; full timeline, proposals, approvals, executions |
-| `POST /v1/cases/{id}/decision` | operations | approve, reject or take over (409 if already decided) |
+| `POST /v1/cases/{id}/decision` | operations | approve, reject or take over the request named by `approval_id` (409 if already decided) |
 | `GET /v1/approvals`, `POST /v1/approvals/{id}/audit` | operations | pending decisions and audits |
 | `GET /v1/strata` | operations | certificates per stratum and how many decisions each still needs |
 | `GET /v1/metrics`, `GET /v1/stream` | operations | totals; live events (server-sent events) |
@@ -278,6 +278,13 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
   after enough history it stopped finding new breaches. Payments are now marked settled once nothing more can be owed,
   and the sweeper pages through only unsettled ones. It also ignored NACH debits after a revoked mandate, and re-opened
   payments a person had rejected.
+- **A restart could strand a case half way.** A second, adversarial pass over the fixes found that stopping the server
+  while a run was posting to Slack or moving money left the case waiting for an approval nobody could give, and the
+  sweeper skipped it for good. Runs now carry a marker on the case that only a finished run clears, and the sweeper
+  re-drives any run that was cut off; every step is safe to run twice. The same pass found that a decision without the
+  approval it was meant for could decide a newer one (the API now requires it), and that a promise written in words
+  slipped past the reply check (autonomous replies are now written by code). Tests:
+  `backend/tests/test_second_review.py`.
 - **Approvals went stale at midnight.** Compensation grows by Rs 100 every day, so an approval given after midnight no
   longer matched and nothing was paid. Execution now pays today's compensation when that is the only change, and asks a
   person again when anything else changed (for example the network returned the money in the meantime).

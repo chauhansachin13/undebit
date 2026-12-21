@@ -466,6 +466,20 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             )
             decision, reasons = gate.decision, list(gate.reasons)
             message = result.safe_message or proposal.customer_message
+            if (
+                decision == Decision.AUTO
+                and assessment is not None
+                and assessment.covered
+                and txn is not None
+            ):
+                # Nobody reads an autonomous reply before it goes out, so its words come from code (the facts
+                # and amounts that are executed), never from the model's free text. A person who approves a
+                # proposal reads the model's reply first.
+                message = compose_reply(
+                    {"transaction_date": assessment.t_date.isoformat(), **_assessment_view(assessment)},
+                    txn_summary(txn),
+                    (await s.get(Case, state["case_id"])).reference,
+                )
             policy_row: Proposal | None = None
             if decision == Decision.BLOCK and attempts > settings.max_replans:
                 # Give up on the agent. A person decides on the policy's own fix, shown exactly as it would be
@@ -602,12 +616,12 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     async def request_approval(state: CaseState) -> dict[str, Any]:
         now = deps.now()
         async with deps.sessions() as s:
-            existing = await s.scalar(
+            approval = await s.scalar(
                 select(Approval).where(
                     Approval.proposal_id == state["proposal_id"], Approval.audit.is_(False)
                 )
             )
-            if existing is None:
+            if approval is None:
                 approval = Approval(
                     id=new_id("apr"),
                     case_id=state["case_id"],
@@ -627,22 +641,22 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     note="; ".join(state.get("gate_reasons", []))[:500],
                 )
                 await s.commit()
+            # Posted once. If a restart cut this step off before the post was recorded, the recovered run
+            # posts again (a duplicate message is harmless: the first decision wins).
+            if approval.status == "PENDING" and not approval.slack_ts and deps.notify_approval:
                 payload = await approval_payload(deps, approval.id)
-                if deps.notify_approval:
-                    try:
-                        posted = await deps.notify_approval({"kind": "approval", **payload})
-                        if posted:
-                            approval.slack_channel, approval.slack_ts = (
-                                posted.get("channel"),
-                                posted.get("ts"),
-                            )
-                            s.add(approval)
-                            await s.commit()
-                    except Exception as exc:  # the console still shows the request
-                        await add_event(
-                            s, state["case_id"], "notify_failed", "system", now, text=str(exc)[:300]
+                try:
+                    posted = await deps.notify_approval({"kind": "approval", **payload})
+                    if posted:
+                        approval.slack_channel, approval.slack_ts = (
+                            posted.get("channel"),
+                            posted.get("ts"),
                         )
+                        s.add(approval)
                         await s.commit()
+                except Exception as exc:  # the console still shows the request
+                    await add_event(s, state["case_id"], "notify_failed", "system", now, text=str(exc)[:300])
+                    await s.commit()
         await deps.publish(state["case_id"], {"kind": "awaiting_approval"})
         return {}
 
@@ -720,6 +734,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     # ------------------------------------------------------------------------------------ execute
     async def execute(state: CaseState) -> dict[str, Any]:
         now = deps.now()
+        new_reply: str | None = None
         actions = list(state.get("executable", []))
         money_names = {m.value for m in MONEY_ACTIONS}
         async with deps.sessions() as s:
@@ -745,7 +760,13 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     and owed_money.get("PAY_COMPENSATION", 0) >= approved_money.get("PAY_COMPENSATION", 0)
                 )
                 if only_compensation_grew:
-                    # Another day of delay passed since the decision: pay today's figure, as the rules require.
+                    # Another day of delay passed since the decision: pay today's figure, as the rules require,
+                    # and tell the customer that figure.
+                    new_reply = compose_reply(
+                        {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
+                        txn_summary(txn),
+                        case.reference,
+                    )
                     actions = [
                         {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
                         for r in fresh.recommended
@@ -906,7 +927,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             with contextlib.suppress(Exception):  # the console still lists the audit
                 await deps.notify_approval({"kind": "audit", **await approval_payload(deps, audit_id)})
         await deps.publish(state["case_id"], {"kind": "executed", "outcome": outcome})
-        return {"outcome": outcome, "executable": actions}
+        update: dict[str, Any] = {"outcome": outcome, "executable": actions}
+        if new_reply:
+            update["customer_message"] = new_reply
+        return update
 
     async def _raise_dispute(case_id: str, reference: str, txn_id: str, proposal_id: str, now) -> None:
         """Separate from the money transaction: a failing network call must not undo a refund."""

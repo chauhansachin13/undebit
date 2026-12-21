@@ -18,9 +18,20 @@ def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(engine, expire_on_commit=False)
 
 
+# Columns added after the first release. create_all does not alter existing tables, so databases created
+# earlier get them here (the schema is small enough not to need a migration tool).
+_ADDED_COLUMNS = (
+    "ALTER TABLE cases ADD COLUMN IF NOT EXISTS run_started_at TIMESTAMP WITH TIME ZONE",
+    "CREATE INDEX IF NOT EXISTS ix_cases_run_started_at ON cases (run_started_at)",
+)
+
+
 async def create_schema(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            for statement in _ADDED_COLUMNS:
+                await conn.exec_driver_sql(statement)
 
 
 async def drop_schema(engine: AsyncEngine) -> None:

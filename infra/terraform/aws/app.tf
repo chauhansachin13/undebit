@@ -61,11 +61,13 @@ resource "aws_iam_role" "task" {
 locals {
   backend_image = "${aws_ecr_repository.repo["backend"].repository_url}:${var.image_tag}"
   web_image     = "${aws_ecr_repository.repo["web"].repository_url}:${var.image_tag}"
+  # UNDEBIT_FORWARDED_ALLOW_IPS trusts only the load balancer (the VPC range), so the client IP used for rate
+  # limits is the address the load balancer appends to X-Forwarded-For, not one the client wrote.
   common_env = [for k, v in merge({
     UNDEBIT_ENV                 = "prod"
     UNDEBIT_REDIS_URL           = local.redis_url
     UNDEBIT_SIM_CLOCK           = "true" # the bundled network is the simulator; set false with a real rail adapter
-    UNDEBIT_FORWARDED_ALLOW_IPS = "*"    # only the load balancer can reach the tasks (security group)
+    UNDEBIT_FORWARDED_ALLOW_IPS = aws_vpc.main.cidr_block
     UNDEBIT_SLACK_APPROVERS     = jsonencode(var.slack_approvers)
   }, var.llm_env) : { name = k, value = v }]
   common_secrets = [for k, s in aws_secretsmanager_secret.app : { name = k, valueFrom = s.arn }]

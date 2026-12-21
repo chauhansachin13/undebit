@@ -136,6 +136,9 @@ class Case(Base):
     updated_at: Mapped[datetime] = mapped_column(TS)
     resolved_at: Mapped[datetime | None] = mapped_column(TS)
     trace_id: Mapped[str | None] = mapped_column(String(40))
+    # Set while a run of the case's graph is in flight. A run that ends clears it; a run that is cut off
+    # (process killed, task cancelled at shutdown) leaves it, so the sweeper can find and re-drive the case.
+    run_started_at: Mapped[datetime | None] = mapped_column(TS, index=True)
 
 
 class CaseEvent(Base):

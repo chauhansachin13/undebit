@@ -167,5 +167,7 @@ async def test_api_inputs_and_exposure(db, pg_url):
         assert (
             await http.post("/v1/cases", json={"customer_id": "c1", "message": "bad\x00text"})
         ).status_code == 422
-        assert (await http.get("/v1/track/UDB-%00")).status_code == 404
+        assert (await http.get("/v1/track/UDB-%00")).status_code == 422  # NUL is refused at the door
+        assert (await http.get("/v1/cases/abc%00", headers=auth)).status_code == 422
+        assert (await http.get("/v1/cases?status=%00", headers=auth)).status_code == 422
         assert IST is not None

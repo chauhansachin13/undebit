@@ -18,12 +18,21 @@ from undebit.policy import Assessment, RecommendedAction
 
 HARD_CEILING_PAISE = 1_00_000_00  # no automated money movement above Rs 1 lakh, ever
 
-_NUM = r"(\d[\d,]*(?:\.\d{1,2})?)"
+# A number, optionally followed by a multiplier word: 2,400 / 2400.50 / 50 thousand / 1.5 lakh / 2 crore / 50k
+_NUM = r"(\d[\d,]*(?:\.\d{1,2})?)(?:\s*(k|thousand|lakhs?|lacs?|crores?|cr)\b)?"
 _AMOUNT = re.compile(
-    rf"(?:₹|\brs\.?|\binr|\brupees?)\s*{_NUM}"  # ₹2,400 / Rs. 2400 / INR 2400 / rupees 2400
-    rf"|{_NUM}\s*(?:rupees?\b|rs\b|inr\b|/-)",  # 2400 rupees / 2400 Rs / 2400/-
+    rf"(?:₹|\brs\.?|\binr|\brupees?)\s*{_NUM}"  # ₹2,400 / Rs. 2400 / INR 2400 / rupees 50 thousand
+    rf"|{_NUM}\s*(?:rupees?\b|rs\b|inr\b|/-)",  # 2400 rupees / 1.5 lakh rupees / 2400 Rs / 2400/-
     re.I,
 )
+_MULTIPLIER = {
+    "k": 1_000,
+    "thousand": 1_000,
+    "lakh": 1_00_000,
+    "lac": 1_00_000,
+    "crore": 1_00_00_000,
+    "cr": 1_00_00_000,
+}
 _INVISIBLE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
 
 
@@ -71,11 +80,14 @@ class GuardrailResult:
 def amounts_in(text: str) -> list[int]:
     found = []
     for m in _AMOUNT.finditer(normalise(text)):
-        raw = m.group(1) or m.group(2)
+        raw, word = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
         try:
-            found.append(to_paise(raw))
+            paise = to_paise(raw)
         except ValueError:
             continue
+        if word:
+            paise *= _MULTIPLIER[word.lower().rstrip("s")]
+        found.append(paise)
     return found
 
 

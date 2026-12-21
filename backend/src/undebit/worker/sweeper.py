@@ -5,7 +5,7 @@ were waiting on the network once the money is back on time, (3) re-drives cases 
 and (4) opens a case for every payment whose TAT has passed with money still owed or compensation unpaid,
 whether or not the customer complained (RBI: compensation is paid "suo moto, without waiting for a
 complaint"). Only unsettled payments are scanned, so the work does not grow with history.
-With Redis, only one sweeper runs at a time across processes.
+A PostgreSQL advisory lock makes sure only one sweeper runs at a time across processes.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import contextlib
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
 
 from undebit import ledger
 from undebit.agent.runner import CaseRunner
@@ -80,13 +80,19 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
                 stats["closed_waiting"] += 1
         await s.commit()
 
-    # (3) runs that stopped half way (a crashed process) or decisions claimed but never applied
+    # (3) runs that stopped half way (a crashed process, a task cancelled at shutdown) or decisions
+    # claimed but never applied
     async with deps.sessions() as s:
         stale = (
             await s.scalars(
                 select(Case.id).where(
-                    Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value]),
-                    Case.updated_at < now - STALE_AFTER,
+                    or_(
+                        and_(
+                            Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value]),
+                            Case.updated_at < now - STALE_AFTER,
+                        ),
+                        Case.run_started_at < now - STALE_AFTER,  # the run marker was never cleared
+                    )
                 )
             )
         ).all()
@@ -148,7 +154,7 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
                 owed = a.refund_due_paise if a.status == "breached_open" else 0
                 if not (owed or (a.status == "resolved_late" and a.compensation_outstanding_paise)):
                     continue
-                if await _handled(s, txn.id):
+                if await _handled(s, txn.id, txn.customer_id, now):
                     continue
                 due.append((txn.id, txn.customer_id))
                 if len(due) >= limit:
@@ -157,7 +163,7 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
 
     for txn_id, customer_id in due:
         async with deps.sessions() as s:
-            if await _handled(s, txn_id):  # re-check: a complaint may have picked it up meanwhile
+            if await _handled(s, txn_id, customer_id, now):  # re-check: a complaint may have picked it up
                 continue
             waiting = (
                 await s.scalars(
@@ -189,38 +195,59 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
     return stats
 
 
-async def _handled(s: Any, txn_id: str) -> bool:
-    return (
+async def _handled(s: Any, txn_id: str, customer_id: str | None, now: Any) -> bool:
+    """Someone is on this payment already: a case for it that is not finished, or a complaint from the same
+    customer that has not yet worked out which payment it is about (it may be this one; the next tick
+    looks again)."""
+    if (
         await s.scalar(
             select(Case.id).where(Case.txn_id == txn_id, Case.status.in_(BLOCKING_STATES)).limit(1)
+        )
+    ) is not None:
+        return True
+    if customer_id is None:
+        return False
+    return (
+        await s.scalar(
+            select(Case.id)
+            .where(
+                Case.customer_id == customer_id,
+                Case.txn_id.is_(None),
+                Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value]),
+                Case.updated_at >= now - STALE_AFTER,  # a stuck one is recovered, not waited for
+            )
+            .limit(1)
         )
     ) is not None
 
 
-async def sweep_with_lock(
-    deps: Deps, runner: CaseRunner, redis: Any = None, *, interval_s: float = 60.0
-) -> dict[str, int] | None:
-    """One tick, as the leader. Without Redis the caller is assumed to be the only sweeper."""
-    if redis is None:
-        return await sweep_once(deps, runner)
-    lock = redis.lock("undebit:sweeper", timeout=max(60, int(interval_s * 5)), blocking_timeout=0)
-    if not await lock.acquire():
-        return None
-    try:
-        return await sweep_once(deps, runner)
-    finally:
-        with contextlib.suppress(Exception):
-            await lock.release()
+# One PostgreSQL advisory-lock key for the sweeper leader ("udbt").
+SWEEPER_LOCK_KEY = 0x75646274
+
+
+async def sweep_with_lock(deps: Deps, runner: CaseRunner) -> dict[str, int] | None:
+    """One tick, as the leader: a PostgreSQL advisory lock lets one sweeper run at a time across the API
+    and any workers, with or without Redis. The lock belongs to a transaction, so it is released when
+    the tick ends or the process dies, and it never expires in the middle of a long tick."""
+    async with deps.sessions() as s:
+        leader = await s.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": SWEEPER_LOCK_KEY})
+        if not leader:
+            return None
+        try:
+            return await sweep_once(deps, runner)
+        finally:
+            with contextlib.suppress(Exception):
+                await s.rollback()  # ends the transaction, which releases the lock
 
 
 async def run_forever(
-    deps: Deps, runner: CaseRunner, *, interval_s: float = 60.0, redis: Any = None, refresh: Any = None
+    deps: Deps, runner: CaseRunner, *, interval_s: float = 60.0, refresh: Any = None
 ) -> None:
     while True:
         try:
             if refresh is not None:
                 await refresh()
-            await sweep_with_lock(deps, runner, redis, interval_s=interval_s)
+            await sweep_with_lock(deps, runner)
         except Exception as exc:  # keep sweeping; one bad tick must not stop the worker
             log.exception("sweeper.failed", error=str(exc))
         await asyncio.sleep(interval_s)

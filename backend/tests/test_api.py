@@ -51,14 +51,23 @@ async def test_full_loop_over_http(db, pg_url):
         assert again.json()["id"] == case["id"]  # same key, same case
 
         pending = (await http.get("/v1/approvals")).json()["approvals"]
-        assert any(p["case_id"] == case["id"] for p in pending)
+        mine = [p for p in pending if p["case_id"] == case["id"]]
+        assert mine
+        approval_id = mine[0]["approval_id"]
+
+        unnamed = await http.post(
+            f"/v1/cases/{case['id']}/decision", json={"verdict": "approve", "by": "ops.meera"}
+        )
+        assert unnamed.status_code == 422  # a decision must name the request the person looked at
 
         decided = await http.post(
-            f"/v1/cases/{case['id']}/decision", json={"verdict": "approve", "by": "ops.meera"}
+            f"/v1/cases/{case['id']}/decision",
+            json={"verdict": "approve", "approval_id": approval_id, "by": "ops.meera"},
         )
         assert decided.status_code == 200 and decided.json()["status"] == "RESOLVED"
         twice = await http.post(
-            f"/v1/cases/{case['id']}/decision", json={"verdict": "approve", "by": "ops.karan"}
+            f"/v1/cases/{case['id']}/decision",
+            json={"verdict": "approve", "approval_id": approval_id, "by": "ops.karan"},
         )
         assert twice.status_code == 409  # the first decision wins
 

@@ -172,7 +172,11 @@ class App:
         self, approval_id: str, verdict: str, *, user_id: str, user_name: str, reason: str | None
     ) -> DecisionResult:
         change = await decide_audit(
-            self.deps, approval_id, correct=verdict == "correct", by=f"slack:{user_name}", note=reason
+            self.deps,
+            approval_id,
+            correct=verdict == "correct",
+            by=f"slack:{user_name}:{user_id}",
+            note=reason,
         )
         if "already" in change:
             return DecisionResult(False, change["already"], "someone")

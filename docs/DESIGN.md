@@ -131,8 +131,9 @@ Defaults: epsilon = 1%, alpha = 5%. With zero errors a stratum needs 449 labelle
 
 LangGraph checkpoints live in the same database (its own tables).
 
-Redis: per-case locks, the sweeper leader lock, API idempotency keys, per-customer rate limits and a
-pub/sub channel that feeds the live case stream.
+Redis: per-case locks across processes, API idempotency keys, per-customer rate limits and a pub/sub channel that
+feeds the live case stream. The sweeper's leader lock is a PostgreSQL advisory lock, so it works without Redis and
+cannot expire in the middle of a long tick.
 
 ## 7. Models
 
@@ -176,12 +177,20 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   win, the click must name the request the person saw, and the graph reads the verdict from that row, not from the
   resume payload (LangGraph can replay an earlier resume value after a failed step).
 - **Runs heal themselves.** A failed step is retried from its checkpoint; after three failures the case goes to a
-  person with a holding reply. The sweeper re-drives cases that stopped half way (a crashed process).
+  person with a holding reply. A run in flight is marked on the case (`run_started_at`). A run that ends clears the
+  mark; a run that is cut off (a killed process, or a task cancelled when the server stops) keeps it, and the sweeper
+  re-drives the case from its last checkpoint. Every step is safe to run twice: approvals are reused, a Slack post that
+  was cut off is sent again, and every money movement has an idempotency key. On shutdown the API first waits up to
+  20 seconds for runs in flight.
+- **What a customer is told about money comes from code when nobody reads it first.** The reply to an autonomous
+  decision is composed from the facts and amounts that are executed, not from the model's text, so a promise in words
+  ("fifty thousand") cannot slip past the amount check. A person who approves a proposal reads the model's reply.
 - **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
   choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
   only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.
 - **The sweeper only scans what can still be owed.** Payments are marked settled when nothing more can be owed, so the
-  scan does not grow with history, and a payment that a person owns is never reopened automatically.
+  scan does not grow with history, and a payment that a person owns is never reopened automatically. It also waits
+  while a complaint from the same customer has not yet worked out which payment it is about.
 - **Fail closed.** With no trained risk model, nothing runs autonomously; Slack buttons stay off until an approver list
   is set; the customer endpoint needs a channel token outside development.
 

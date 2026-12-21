@@ -119,17 +119,22 @@ server.registerTool(
     description: "Approve, reject or take over a case that is waiting for a person. Approving executes the policy's amounts (refund and compensation) in the ledger. A note is required to reject.",
     inputSchema: {
       case_id: z.string().min(5).max(40),
+      approval_id: z
+        .string()
+        .min(3)
+        .max(40)
+        .describe("The approval request you reviewed (from pending_approvals or get_case). The decision counts only for it."),
       verdict: z.enum(["approve", "reject", "take_over"]),
       note: z.string().max(2000).optional(),
     },
   },
-  async ({ case_id, verdict, note }) => {
+  async ({ case_id, approval_id, verdict, note }) => {
     if (verdict === "reject" && (!note || note.trim().length < 10)) {
       return { isError: true, content: [{ type: "text", text: "Give a note of at least 10 characters when rejecting." }] };
     }
     return call(`/v1/cases/${encodeURIComponent(case_id)}/decision`, {
       method: "POST",
-      body: JSON.stringify({ verdict, by: `mcp:${REVIEWER}`, note: note ?? null }),
+      body: JSON.stringify({ verdict, approval_id, by: `mcp:${REVIEWER}`, note: note ?? null }),
     });
   },
 );

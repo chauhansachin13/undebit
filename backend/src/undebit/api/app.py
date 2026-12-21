@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sse_starlette.sse import EventSourceResponse
@@ -35,6 +36,15 @@ from undebit.domain import IST, CaseStatus, rupees
 from undebit.evals import scenarios as scenario_gen
 from undebit.worker.sweeper import sweep_with_lock
 
+SHUTDOWN_GRACE_S = 20  # ECS waits 30 s after SIGTERM before it kills the task
+IDEM_MEMORY_KEYS = 20_000  # without Redis, idempotency keys are remembered for the latest 20,000 requests
+
+
+def _trim(d: dict[str, Any]) -> None:
+    """Bound an in-memory fallback map. Dicts keep insertion order, so the oldest keys go first."""
+    while len(d) > IDEM_MEMORY_KEYS:
+        d.pop(next(iter(d)))
+
 
 class NewCase(BaseModel):
     customer_id: str = Field(min_length=1, max_length=40, pattern=r"^[\w.-]+$")
@@ -44,15 +54,18 @@ class NewCase(BaseModel):
 
 class DecisionIn(BaseModel):
     verdict: Literal["approve", "reject", "take_over"]
-    approval_id: str | None = Field(None, max_length=40, description="The request the person looked at")
-    by: str = Field(min_length=1, max_length=80)
-    note: str | None = Field(None, max_length=2000)
+    # Required: a decision counts only for the request the person looked at, never for a newer one.
+    approval_id: str = Field(
+        min_length=1, max_length=40, pattern=r"^[\w-]+$", description="The request the person looked at"
+    )
+    by: str = Field(min_length=1, max_length=80, pattern=r"^[^\x00]*$")
+    note: str | None = Field(None, max_length=2000, pattern=r"^[^\x00]*$")
 
 
 class AuditIn(BaseModel):
     correct: bool
-    by: str = Field(min_length=1, max_length=80)
-    note: str | None = Field(None, max_length=2000)
+    by: str = Field(min_length=1, max_length=80, pattern=r"^[^\x00]*$")
+    note: str | None = Field(None, max_length=2000, pattern=r"^[^\x00]*$")
 
 
 class AdvanceIn(BaseModel):
@@ -86,6 +99,10 @@ def create_app(
     async def lifespan(api: FastAPI):
         api.state.core = await start_app(settings, checkpointer=checkpointer, with_slack=with_slack)
         yield
+        if background:
+            # Let runs in flight finish first. One still cut off keeps its run marker, and the sweeper
+            # finishes it from its last checkpoint.
+            await asyncio.wait(list(background), timeout=SHUTDOWN_GRACE_S)
         for task in list(background):
             task.cancel()
         await asyncio.gather(*background, return_exceptions=True)
@@ -100,6 +117,15 @@ def create_app(
     api.add_middleware(
         CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"]
     )
+
+    @api.middleware("http")
+    async def refuse_nul(request: Request, call_next):
+        # PostgreSQL text cannot hold a NUL character: refuse it at the door, not with a 500 from a query.
+        if "\x00" in request.scope.get("path", "") or any(
+            "\x00" in k or "\x00" in v for k, v in request.query_params.multi_items()
+        ):
+            return JSONResponse({"detail": "the request contains a NUL character"}, status_code=422)
+        return await call_next(request)
 
     @api.middleware("http")
     async def refresh_clock(request: Request, call_next):
@@ -146,9 +172,10 @@ def create_app(
                 await asyncio.sleep(0.1)
             raise HTTPException(409, "the same request is still being processed")
         existing = memory_idem.setdefault(key, "pending")
-        if existing == "pending" and memory_idem_owner.setdefault(key, id(asyncio.current_task())) == id(
-            asyncio.current_task()
-        ):
+        _trim(memory_idem)
+        owner = memory_idem_owner.setdefault(key, id(asyncio.current_task()))
+        _trim(memory_idem_owner)
+        if existing == "pending" and owner == id(asyncio.current_task()):
             return None
         for _ in range(50):
             value = memory_idem.get(key)
@@ -523,7 +550,7 @@ def create_app(
 
     @api.post("/v1/sweeper/run", dependencies=[Depends(ops)])
     async def sweeper(app: App = Depends(core)) -> dict[str, Any]:
-        result = await sweep_with_lock(app.deps, app.runner, app.redis)
+        result = await sweep_with_lock(app.deps, app.runner)
         if result is None:
             raise HTTPException(409, "another sweeper is running")
         return result
