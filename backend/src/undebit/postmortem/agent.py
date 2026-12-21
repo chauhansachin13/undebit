@@ -30,8 +30,12 @@ from undebit.guardrails.pii import mask_text
 REPO = Path(__file__).resolve().parents[4]
 REPORTS = REPO / "reports"
 REGRESSIONS = REPO / "evals" / "regressions"
-ALLOWED_WRITE_ROOTS = (REPORTS, REGRESSIONS)
-TEST_COMMAND = re.compile(r"^(?:cd backend && )?(?:\.\./\.venv/bin/)?python -m pytest(?: [\w./:=-]+)*$")
+# Only the test suite, only test paths, only a few plain flags (no -p plugins, -c configs or --rootdir).
+TEST_COMMAND = re.compile(
+    r"^(?:\.venv/bin/|\.\./\.venv/bin/)?python -m pytest"
+    r"(?: (?:-[qxvs]{1,3}|--tb=(?:short|line|no)|--lf|(?:backend/)?tests(?:/[\w.-]+)*(?:\.py)?(?:::[\w\[\]-]+)?))*$"
+)
+WRITE_SUFFIX = {REPORTS: ".md", REGRESSIONS: ".json"}
 SHELL_CONTROL = re.compile(r"[;&|`$<>()\\\n\r]")
 
 SYSTEM = """You are Undebit's postmortem agent. Undebit is an open-source system that resolves failed digital payments in India under RBI turn-around-time rules: an LLM agent investigates and proposes, code guardrails check every amount, an autonomy gate decides whether a person must approve.
@@ -127,11 +131,10 @@ async def guard_paths(input_data: dict[str, Any], tool_use_id: str | None, conte
     raw = ti.get("file_path") or ti.get("path") or "."
     target = (REPO / raw).resolve() if not Path(raw).is_absolute() else Path(raw).resolve()  # noqa: ASYNC240 (no I/O wait)
     if tool in ("Write", "Edit", "MultiEdit"):
-        return (
-            {}
-            if _inside(target, ALLOWED_WRITE_ROOTS)
-            else _deny("Writes are allowed only under reports/ and evals/regressions/.")
-        )
+        # Only Markdown reports and JSON regressions: no .py file the test suite could import (conftest.py).
+        if any(target.parent == root and target.suffix == suffix for root, suffix in WRITE_SUFFIX.items()):
+            return {}
+        return _deny("Writes are allowed only as reports/*.md and evals/regressions/*.json.")
     if ".env" in target.name or target.suffix in (".pem", ".key"):
         return _deny("Secrets are off limits.")
     return {} if _inside(target, (REPO,)) else _deny("Stay inside the repository.")
