@@ -260,14 +260,27 @@ class IntentModel:
         return cls(blob["pipeline"], blob["threshold"], blob["meta"])
 
 
-def load_or_train(data_dir: Path, model_dir: Path, threshold: float = 0.55) -> IntentModel:
-    """Use the cached model if it was trained on the same data with the same scikit-learn version."""
-    key = f"intent-v{MODEL_VERSION}-{_data_hash(data_dir)}-skl{sklearn.__version__}.joblib"
-    path = model_dir / key
+def model_path(data_dir: Path, model_dir: Path) -> Path:
+    """Where the model for this data and this scikit-learn version lives (a pickle only loads on the same one)."""
+    return model_dir / f"intent-v{MODEL_VERSION}-{_data_hash(data_dir)}-skl{sklearn.__version__}.joblib"
+
+
+def load_or_train(
+    data_dir: Path, model_dir: Path, threshold: float = 0.55, *, train_if_missing: bool = True
+) -> IntentModel:
+    """Use the cached model if it was trained on the same data with the same scikit-learn version.
+
+    Training needs about 2.5 GB of memory (the solver's history for 77 classes over the character n-grams), so
+    small machines are given a trained file and set train_if_missing=False: a missing file then fails fast.
+    """
+    path = model_path(data_dir, model_dir)
+    key = path.name
     if path.exists():
         model = IntentModel.load(path)
         model.threshold = threshold
         return model
+    if not train_if_missing:
+        raise FileNotFoundError(f"intent model {key} is not in {model_dir} and training here is switched off")
     model = IntentModel.train(data_dir, threshold)
     model.save(path)
     return model

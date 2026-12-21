@@ -31,7 +31,9 @@ runcmd:
   - [git, clone, -q, "https://github.com/chauhansachin13/undebit.git", /opt/undebit]
   - [bash, -c, "cd /opt/undebit && git fetch -q origin __REF__ && git checkout -q --detach FETCH_HEAD"]
   - [install, -d, -m, "700", /opt/undebit-seed]
+  - [install, -d, -m, "755", /opt/undebit-models]
   - [bash, -c, 'umask 077 && printf "UNDEBIT_SITE=%s\nPOSTGRES_PASSWORD=%s\n" "__SITE__" "$(openssl rand -hex 24)" > /opt/undebit/infra/azure/.env']
-  - [bash, -c, "cd /opt/undebit/infra/azure && docker compose up -d --build"]
+  # One image at a time: the VM has 1 GB of memory. The API waits for its model files (deploy.sh seed).
+  - [bash, -c, "cd /opt/undebit/infra/azure && docker compose build api && docker compose build caddy && docker compose up -d"]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, undebit-reset.timer]

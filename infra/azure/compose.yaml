@@ -22,7 +22,9 @@ services:
     networks: [internal]
 
   api:
-    build: { context: ../.., dockerfile: infra/docker/backend.Dockerfile }
+    # The intent model is not trained here (that needs about 2.5 GB): deploy.sh seed copies the trained files
+    # into /opt/undebit-models on the VM, mounted read-only.
+    build: { context: ../.., dockerfile: infra/docker/backend.Dockerfile, args: { TRAIN_INTENT: "0" } }
     image: undebit-backend:live
     restart: unless-stopped
     environment:
@@ -37,7 +39,8 @@ services:
       UNDEBIT_CORS_ORIGINS: '["https://${UNDEBIT_SITE}"]'
       # Only Caddy (fixed address below) may say who the client is.
       UNDEBIT_FORWARDED_ALLOW_IPS: 10.89.0.10
-    volumes: [models:/app/models]
+      UNDEBIT_INTENT_TRAIN_IF_MISSING: "false"
+    volumes: ["/opt/undebit-models:/app/models:ro"]
     depends_on:
       postgres: { condition: service_healthy }
     networks: [internal]
@@ -61,6 +64,5 @@ networks:
 
 volumes:
   pgdata:
-  models:
   caddy_data:
   caddy_config:

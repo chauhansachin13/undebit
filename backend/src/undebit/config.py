@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     slack_approvers: list[str] = []  # Slack user IDs allowed to decide; the buttons are off when empty
     forwarded_allow_ips: str = "127.0.0.1"  # set to the load balancer's range so client IPs are real
     intent_min_confidence: float = 0.55
+    # Training the intent model needs about 2.5 GB; small machines get a trained file and switch this off.
+    intent_train_if_missing: bool = True
     max_replans: int = 1
     kill_switch: bool = False
 

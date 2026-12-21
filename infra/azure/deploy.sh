@@ -13,7 +13,6 @@ VM=${UNDEBIT_AZ_VM:-undebit-vm}
 SIZE=${UNDEBIT_AZ_SIZE:-Standard_B1s}
 LABEL=${UNDEBIT_AZ_DNS_LABEL:-undebit}
 KEY=${UNDEBIT_AZ_SSH_KEY:-$HOME/.ssh/undebit_azure_ed25519}
-MODELS=${UNDEBIT_MODEL_DIR:-$HOME/.cache/undebit/models}
 SITE="$LABEL.$LOCATION.cloudapp.azure.com"
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONWARNINGS=ignore
@@ -44,14 +43,18 @@ create() {
 
 update() {
   local ref=${1:-main}
+  # One image at a time: the VM has 1 GB of memory.
   on_vm "set -e; cd /opt/undebit; git fetch -q origin '$ref'; git checkout -q --detach FETCH_HEAD
-         git log -1 --format='now at %h %s'; cd infra/azure; docker compose up -d --build 2>&1 | tail -5
+         git log -1 --format='now at %h %s'; cd infra/azure
+         docker compose build -q api && docker compose build -q caddy && docker compose up -d 2>&1 | tail -4
          docker image prune -f >/dev/null"
 }
 
 seed() {
   local db=${1:?give the name of a local database, e.g. undebit_eval_final}
-  local copy=undebit_sandbox_seed risk
+  local copy=undebit_sandbox_seed models
+  # The trained intent model and the newest risk model (the VM cannot train the intent model: 1 GB memory).
+  models=$("$HERE/../../.venv/bin/python" -m undebit.cli model-files)
   dropdb --if-exists "$copy"
   createdb -T "$db" "$copy"
   # Start the sandbox's simulated clock just after the seed's last event.
@@ -59,20 +62,20 @@ seed() {
                           FROM cases ON CONFLICT (id) DO UPDATE SET now = excluded.now"
   pg_dump -Fc --no-owner --no-privileges -d "$copy" -f "$tmp/seed.dump"
   dropdb "$copy"
-  risk=$(ls -t "$MODELS"/risk-*.joblib | head -1)
   az network nsg rule create -g "$RG" --nsg-name "$VM-nsg" -n ssh-seed --priority 110 --direction Inbound \
     --access Allow --protocol Tcp --destination-port-ranges 22 \
     --source-address-prefixes "$(curl -fsS https://api.ipify.org)/32" -o none
   trap 'az network nsg rule delete -g "$RG" --nsg-name "$VM-nsg" -n ssh-seed -o none; rm -rf "$tmp"' EXIT
   local ssh=(-i "$KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
-  scp "${ssh[@]}" "$tmp/seed.dump" "$risk" "${risk%.joblib}.json" "undebit@$SITE:/tmp/"
-  # shellcheck disable=SC2029  # the file names are meant to expand here
-  ssh "${ssh[@]}" "undebit@$SITE" "set -e; cd /opt/undebit/infra/azure
-    sudo install -m 600 /tmp/seed.dump /opt/undebit-seed/seed.dump
-    sudo docker compose cp /tmp/$(basename "$risk") api:/app/models/
-    sudo docker compose cp /tmp/$(basename "${risk%.joblib}.json") api:/app/models/
-    rm -f /tmp/seed.dump /tmp/risk-*
-    sudo ./reset.sh"
+  ssh "${ssh[@]}" "undebit@$SITE" "rm -rf /tmp/undebit-upload && mkdir -m 700 /tmp/undebit-upload"
+  # shellcheck disable=SC2086  # one path per line, no spaces in the model directory names used here
+  scp "${ssh[@]}" "$tmp/seed.dump" $models "undebit@$SITE:/tmp/undebit-upload/"
+  ssh "${ssh[@]}" "undebit@$SITE" "set -e; cd /tmp/undebit-upload
+    sudo install -m 600 seed.dump /opt/undebit-seed/seed.dump
+    sudo rm -f /opt/undebit-models/*
+    sudo install -m 644 intent-* risk-* /opt/undebit-models/
+    cd /; rm -rf /tmp/undebit-upload
+    sudo /opt/undebit/infra/azure/reset.sh"
 }
 
 case ${1:-} in

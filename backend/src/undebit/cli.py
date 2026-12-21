@@ -209,6 +209,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sub.add_parser("train-intent", help="train (or load cached) intent model and print its scores")
+    sub.add_parser(
+        "model-files",
+        help="print the model files a deployment needs: the intent model and the newest risk model",
+    )
     p = sub.add_parser("train-risk", help="train the risk model from the labels in a database")
     p.add_argument("--database-url", required=True)
 
@@ -254,6 +258,17 @@ def main(argv: list[str] | None = None) -> int:
         s = get_settings()
         model = load_or_train(s.data_dir / "banking77", s.model_dir, s.intent_min_confidence)
         print(json.dumps({k: v for k, v in model.meta.items() if k != "data_hash"}, indent=2))
+        return 0
+    if args.cmd == "model-files":
+        from undebit.ml.intent import load_or_train, model_path
+
+        s = get_settings()
+        load_or_train(s.data_dir / "banking77", s.model_dir, s.intent_min_confidence)  # trains it if missing
+        risk = sorted(s.model_dir.glob("risk-*.joblib"))
+        files = [model_path(s.data_dir / "banking77", s.model_dir)] + (risk[-1:] if risk else [])
+        for path in files:
+            print(path)
+            print(path.with_suffix(".json"))
         return 0
     if args.cmd == "train-risk":
         return asyncio.run(_train_risk(args))

@@ -220,7 +220,11 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
     tracing = Tracing(release=__version__, environment=settings.env)
     llm, llm_label = make_chat_model(settings)
     intent = await asyncio.to_thread(
-        load_or_train, settings.data_dir / "banking77", settings.model_dir, settings.intent_min_confidence
+        load_or_train,
+        settings.data_dir / "banking77",
+        settings.model_dir,
+        settings.intent_min_confidence,
+        train_if_missing=settings.intent_train_if_missing,
     )
     risk = RiskModel.load_latest(settings.model_dir)
     if risk is None and settings.require_risk_model:

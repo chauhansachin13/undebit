@@ -77,3 +77,12 @@ async def test_the_api_process_can_run_the_sweeper(db, pg_url):
     # Leaving the lifespan stops the sweeper; nothing is left running.
     leftover = [t for t in asyncio.all_tasks() if "run_forever" in repr(t.get_coro())]
     assert not leftover
+
+
+def test_a_small_machine_fails_fast_instead_of_training_the_intent_model(tmp_path):
+    from undebit.config import get_settings
+    from undebit.ml.intent import load_or_train
+
+    with pytest.raises(FileNotFoundError, match="training here is switched off"):
+        load_or_train(get_settings().data_dir / "banking77", tmp_path, train_if_missing=False)
+    assert not list(tmp_path.iterdir())  # nothing was trained or written
