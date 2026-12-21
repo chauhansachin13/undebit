@@ -107,6 +107,22 @@ jobs:
           tags: undebit-web:ci
       - name: Compose file is valid
         run: docker compose config --quiet
+      - name: Azure sandbox console image (Caddy)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: infra/azure/console.Dockerfile
+          push: false
+          load: true
+          tags: undebit-console:ci
+      - name: Azure sandbox files are valid
+        env:
+          UNDEBIT_SITE: sandbox.example.com
+          POSTGRES_PASSWORD: ci-only
+        run: |
+          docker compose -f infra/azure/compose.yaml config --quiet
+          docker run --rm -e UNDEBIT_SITE undebit-console:ci caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          shellcheck infra/azure/*.sh
 
   terraform:
     runs-on: ubuntu-latest

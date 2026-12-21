@@ -34,7 +34,7 @@ from undebit.config import Settings, get_settings
 from undebit.db.models import Approval, Case, Customer, Journal, LedgerEntry, Stratum, Transaction
 from undebit.domain import IST, CaseStatus, rupees
 from undebit.evals import scenarios as scenario_gen
-from undebit.worker.sweeper import sweep_with_lock
+from undebit.worker.sweeper import run_forever, sweep_with_lock
 
 SHUTDOWN_GRACE_S = 20  # ECS waits 30 s after SIGTERM before it kills the task
 IDEM_MEMORY_KEYS = 20_000  # without Redis, idempotency keys are remembered for the latest 20,000 requests
@@ -90,15 +90,33 @@ def create_app(
     memory_idem: dict[str, str] = {}
     memory_idem_owner: dict[str, int] = {}
 
-    if settings.env != "dev" and not settings.channel_token:
+    if settings.env != "dev" and not settings.channel_token and not settings.sandbox:
         raise RuntimeError(
             "UNDEBIT_CHANNEL_TOKEN must be set outside dev: the customer endpoint would be open to anyone"
         )
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
-        api.state.core = await start_app(settings, checkpointer=checkpointer, with_slack=with_slack)
+        app = api.state.core = await start_app(settings, checkpointer=checkpointer, with_slack=with_slack)
+        stop_sweeping = asyncio.Event()
+        sweeper_task = None
+        if settings.sweeper_interval_s > 0:
+            sweeper_task = asyncio.create_task(
+                run_forever(
+                    app.deps,
+                    app.runner,
+                    interval_s=settings.sweeper_interval_s,
+                    refresh=app.clock.refresh if isinstance(app.clock, DbSimClock) else None,
+                    stop=stop_sweeping,
+                )
+            )
         yield
+        if sweeper_task is not None:
+            # Let the sweep in progress finish; a run it started and could not finish keeps its run marker.
+            stop_sweeping.set()
+            await asyncio.wait([sweeper_task], timeout=SHUTDOWN_GRACE_S)
+            sweeper_task.cancel()
+            await asyncio.gather(sweeper_task, return_exceptions=True)
         if background:
             # Let runs in flight finish first. One still cut off keeps its run marker, and the sweeper
             # finishes it from its last checkpoint.
@@ -196,6 +214,16 @@ def create_app(
             memory_limits[bucket] = count = memory_limits.get(bucket, 0) + 1
         return count > per_hour
 
+    async def sandbox_budget(request: Request, app: App = Depends(core)) -> None:
+        """Public sandbox: every visitor (client IP) gets a budget of state-changing actions per hour."""
+        if not settings.sandbox:
+            return
+        client = request.client.host if request.client else "unknown"
+        if await limited(app, f"undebit:sandbox:{client}", settings.sandbox_actions_per_hour):
+            raise HTTPException(
+                429, "this public sandbox allows a limited number of actions an hour; try later"
+            )
+
     def spawn(coro) -> None:
         task = asyncio.create_task(coro)
         background.add(task)
@@ -207,9 +235,11 @@ def create_app(
         async with app.sessions() as s:
             await s.execute(select(1))
         if settings.api_token and not _same(authorization, f"Bearer {settings.api_token}"):
-            return {"ok": True}  # details are for operators
+            # Details are for operators; a public sandbox says so, the console shows a notice.
+            return {"ok": True, "sandbox": True} if settings.sandbox else {"ok": True}
         return {
             "ok": True,
+            "sandbox": settings.sandbox,
             "version": __version__,
             "llm": app.deps.llm_label,
             "now": app.deps.now().astimezone(IST).isoformat(),
@@ -224,7 +254,7 @@ def create_app(
         }
 
     # ------------------------------------------------------------------------------ customer side
-    @api.post("/v1/cases", status_code=202, dependencies=[Depends(channel_auth)])
+    @api.post("/v1/cases", status_code=202, dependencies=[Depends(channel_auth), Depends(sandbox_budget)])
     async def open_case(
         body: NewCase,
         app: App = Depends(core),
@@ -345,7 +375,7 @@ def create_app(
             view["transaction"] = txn_summary(txn)
         return view
 
-    @api.post("/v1/cases/{case_id}/decision", dependencies=[Depends(ops)])
+    @api.post("/v1/cases/{case_id}/decision", dependencies=[Depends(ops), Depends(sandbox_budget)])
     async def decide(case_id: str, body: DecisionIn, app: App = Depends(core)) -> dict[str, Any]:
         try:
             await app.runner.resume(
@@ -386,7 +416,7 @@ def create_app(
             ]
         }
 
-    @api.post("/v1/approvals/{approval_id}/audit", dependencies=[Depends(ops)])
+    @api.post("/v1/approvals/{approval_id}/audit", dependencies=[Depends(ops), Depends(sandbox_budget)])
     async def audit(approval_id: str, body: AuditIn, app: App = Depends(core)) -> dict[str, Any]:
         try:
             return await decide_audit(app.deps, approval_id, correct=body.correct, by=body.by, note=body.note)
@@ -522,12 +552,16 @@ def create_app(
         return EventSourceResponse(gen())
 
     # ------------------------------------------------------------------------------ demo controls
-    @api.post("/v1/sim/seed", dependencies=[Depends(ops)])
+    @api.post("/v1/sim/seed", dependencies=[Depends(ops), Depends(sandbox_budget)])
     async def seed(body: SeedIn, app: App = Depends(core)) -> dict[str, Any]:
         if not settings.sim_clock:
             raise HTTPException(400, "seeding is only for the simulated network")
+        if settings.sandbox and body.scenarios > settings.sandbox_max_seed:
+            raise HTTPException(422, f"the public sandbox adds at most {settings.sandbox_max_seed} at a time")
         async with app.sessions() as s:
             start = await s.scalar(select(func.count()).select_from(Customer)) or 0
+        if settings.sandbox and start + body.scenarios > settings.sandbox_max_customers:
+            raise HTTPException(409, "the public sandbox is full until its nightly reset")
         scs = await scenario_gen.build(app.deps, body.scenarios, seed=body.seed + start, start_index=start)
         return {
             "samples": [
@@ -541,14 +575,14 @@ def create_app(
             ]
         }
 
-    @api.post("/v1/sim/advance", dependencies=[Depends(ops)])
+    @api.post("/v1/sim/advance", dependencies=[Depends(ops), Depends(sandbox_budget)])
     async def advance(body: AdvanceIn, app: App = Depends(core)) -> dict[str, Any]:
         if not isinstance(app.clock, DbSimClock):
             raise HTTPException(400, "the clock is not simulated")
         now = await app.clock.advance(body.hours)
         return {"now": now.astimezone(IST).isoformat()}
 
-    @api.post("/v1/sweeper/run", dependencies=[Depends(ops)])
+    @api.post("/v1/sweeper/run", dependencies=[Depends(ops), Depends(sandbox_budget)])
     async def sweeper(app: App = Depends(core)) -> dict[str, Any]:
         result = await sweep_with_lock(app.deps, app.runner)
         if result is None:

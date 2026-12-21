@@ -1,0 +1,37 @@
+#cloud-config
+# First boot of the sandbox VM (Ubuntu 24.04 LTS). deploy.sh fills in __SITE__ (the public host name) and
+# __REF__ (the git commit or branch to run). Docker, a 2 GB swap file (the VM has 1 GB of memory), the
+# compose stack, and a timer that resets the sandbox at 03:30 IST every night.
+package_update: true
+packages: [docker.io, docker-compose-v2, git]
+swap:
+  filename: /swapfile
+  size: 2G
+  maxsize: 2G
+write_files:
+  - path: /etc/systemd/system/undebit-reset.service
+    content: |
+      [Unit]
+      Description=Reset the Undebit public sandbox
+      Requires=docker.service
+      After=docker.service
+      [Service]
+      Type=oneshot
+      ExecStart=/opt/undebit/infra/azure/reset.sh
+  - path: /etc/systemd/system/undebit-reset.timer
+    content: |
+      [Unit]
+      Description=Reset the Undebit public sandbox every night
+      [Timer]
+      OnCalendar=*-*-* 03:30:00 Asia/Kolkata
+      Persistent=true
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  - [git, clone, -q, "https://github.com/chauhansachin13/undebit.git", /opt/undebit]
+  - [bash, -c, "cd /opt/undebit && git fetch -q origin __REF__ && git checkout -q --detach FETCH_HEAD"]
+  - [install, -d, -m, "700", /opt/undebit-seed]
+  - [bash, -c, 'umask 077 && printf "UNDEBIT_SITE=%s\nPOSTGRES_PASSWORD=%s\n" "__SITE__" "$(openssl rand -hex 24)" > /opt/undebit/infra/azure/.env']
+  - [bash, -c, "cd /opt/undebit/infra/azure && docker compose up -d --build"]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, undebit-reset.timer]

@@ -127,6 +127,7 @@ export interface StratumRow {
 
 export interface Health {
   ok: boolean;
+  sandbox?: boolean;
   version: string;
   llm: string;
   now: string;

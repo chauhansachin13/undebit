@@ -1,0 +1,66 @@
+# The public sandbox on one small Azure VM: PostgreSQL, the API (which also runs the sweeper) and Caddy,
+# which gets the HTTPS certificate, serves the console and passes /v1, /health and /docs to the API.
+# cloud-init writes .env next to this file (UNDEBIT_SITE and POSTGRES_PASSWORD); see README.md here.
+#   docker compose up -d --build
+name: undebit
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: undebit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: undebit
+    # Sized for a 1 GB machine.
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=40", "-c", "work_mem=4MB"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U undebit -d undebit"]
+      interval: 5s
+      retries: 30
+    networks: [internal]
+
+  api:
+    build: { context: ../.., dockerfile: infra/docker/backend.Dockerfile }
+    image: undebit-backend:live
+    restart: unless-stopped
+    environment:
+      UNDEBIT_ENV: sandbox
+      UNDEBIT_SANDBOX: "true"
+      UNDEBIT_LLM_PROVIDER: scripted
+      UNDEBIT_CHAOS_RATE: "0.03"
+      UNDEBIT_SWEEPER_INTERVAL_S: "60"
+      UNDEBIT_DATABASE_URL: postgresql+psycopg://undebit:${POSTGRES_PASSWORD}@postgres:5432/undebit
+      UNDEBIT_REDIS_URL: ""
+      UNDEBIT_CONSOLE_URL: https://${UNDEBIT_SITE:?UNDEBIT_SITE must be set in .env}
+      UNDEBIT_CORS_ORIGINS: '["https://${UNDEBIT_SITE}"]'
+      # Only Caddy (fixed address below) may say who the client is.
+      UNDEBIT_FORWARDED_ALLOW_IPS: 10.89.0.10
+    volumes: [models:/app/models]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+
+  caddy:
+    build: { context: ../.., dockerfile: infra/azure/console.Dockerfile }
+    image: undebit-console:live
+    restart: unless-stopped
+    environment:
+      UNDEBIT_SITE: ${UNDEBIT_SITE}
+    ports: ["80:80", "443:443"]
+    volumes: [caddy_data:/data, caddy_config:/config]
+    depends_on: [api]
+    networks:
+      internal: { ipv4_address: 10.89.0.10 }
+
+networks:
+  internal:
+    ipam:
+      config: [{ subnet: 10.89.0.0/24 }]
+
+volumes:
+  pgdata:
+  models:
+  caddy_data:
+  caddy_config:

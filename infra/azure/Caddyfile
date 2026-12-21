@@ -1,0 +1,27 @@
+# UNDEBIT_SITE is the public host name, e.g. undebit.indiasouthcentral.cloudapp.azure.com.
+# Caddy gets and renews its HTTPS certificate by itself.
+{$UNDEBIT_SITE} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		-Server
+	}
+
+	# The API (including the live event stream, which must not be compressed or buffered).
+	@api path /v1/* /health /docs /docs/* /openapi.json /redoc
+	handle @api {
+		reverse_proxy api:8000
+	}
+
+	# The console: a single-page app, so unknown paths get index.html.
+	handle {
+		encode zstd gzip
+		header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		header /assets/* Cache-Control "public, max-age=31536000, immutable"
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

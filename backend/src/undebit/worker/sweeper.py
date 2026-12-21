@@ -241,13 +241,21 @@ async def sweep_with_lock(deps: Deps, runner: CaseRunner) -> dict[str, int] | No
 
 
 async def run_forever(
-    deps: Deps, runner: CaseRunner, *, interval_s: float = 60.0, refresh: Any = None
+    deps: Deps,
+    runner: CaseRunner,
+    *,
+    interval_s: float = 60.0,
+    refresh: Any = None,
+    stop: asyncio.Event | None = None,
 ) -> None:
-    while True:
+    """Sweep every interval_s seconds until stop is set (the sweep in progress always finishes first)."""
+    stop = stop or asyncio.Event()
+    while not stop.is_set():
         try:
             if refresh is not None:
                 await refresh()
             await sweep_with_lock(deps, runner)
         except Exception as exc:  # keep sweeping; one bad tick must not stop the worker
             log.exception("sweeper.failed", error=str(exc))
-        await asyncio.sleep(interval_s)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=interval_s)

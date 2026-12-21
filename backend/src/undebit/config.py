@@ -64,6 +64,15 @@ class Settings(BaseSettings):
     customer_rate_limit_per_hour: int = 20
     track_rate_limit_per_hour: int = 120
     channel_token: str | None = None  # if set, POST /v1/cases needs X-Channel-Token (the bank's app backend)
+    # Seconds between sweeps run inside the API process (one-box deploys); 0 leaves sweeping to `undebit worker`.
+    sweeper_interval_s: float = Field(0.0, ge=0.0)
+
+    # Public sandbox: a shared demo on simulated payments, open to anyone. The customer side needs no channel
+    # token, and every visitor (client IP) gets a budget of actions per hour on the endpoints that change state.
+    sandbox: bool = False
+    sandbox_actions_per_hour: int = Field(120, ge=1)
+    sandbox_max_customers: int = Field(20_000, ge=1)
+    sandbox_max_seed: int = Field(50, ge=1)
 
     # Paths
     data_dir: Path = Path(__file__).resolve().parents[3] / "data"

@@ -84,6 +84,13 @@ export default function App() {
             )}
           </span>
         </header>
+        {health?.sandbox && (
+          <div className="sandbox-note">
+            Public sandbox. Payments, customers and the clock are simulated, and the model is a scripted stand-in that
+            plants mistakes in a few proposals so you can watch the checks catch them. Anyone can use it; it resets
+            every night.
+          </div>
+        )}
         <Routes>
           <Route path="/" element={<Cases />} />
           <Route path="/cases/:id" element={<CaseDetail />} />
