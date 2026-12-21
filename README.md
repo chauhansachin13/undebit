@@ -1,0 +1,246 @@
+# Undebit
+
+**An open-source, guardrailed AI agent that resolves "money debited, payment failed" complaints under India's RBI
+turn-around-time rules, and earns the right to act on its own with statistical evidence instead of being trusted by
+default.**
+
+[![ci](https://github.com/chauhansachin13/undebit/actions/workflows/ci.yml/badge.svg)](https://github.com/chauhansachin13/undebit/actions/workflows/ci.yml)
+
+Undebit is a resolution engine that a bank, wallet or payments app plugs into its support desk. A customer writes
+"₹2,400 debited for my UPI transfer but my friend never got it". Undebit finds the payment, asks the network for its
+live status, works out exactly what the RBI rules say is owed (refund by T+1, then ₹100 for every day of delay),
+and either fixes it on its own or asks a person in Slack. It also sweeps for failed payments that nobody complained
+about, because the RBI says compensation must be paid "suo moto, without waiting for a complaint".
+
+It combines three kinds of system, each doing the part it is best at:
+
+| Kind | Parts | Job |
+|---|---|---|
+| Deterministic code | RBI rule pack and policy engine, double-entry ledger, guardrails | what is owed and by when; moving money; hard limits |
+| Predictive models | intent model (Banking77 + Indian phrasing), risk model | what the customer is asking; how likely a proposal is wrong |
+| Agents | LangGraph resolution agent, always-on sweeper, Claude Agent SDK postmortem agent | reading messy messages, investigating, explaining, improving the system |
+
+The rule that holds it together: **the LLM never moves money.** It investigates with read-only tools and proposes.
+Code checks every amount against the ledger and the rule pack, a gate decides whether a person must approve, and only
+deterministic code posts to the ledger.
+
+## The problem
+
+UPI, IMPS, cards, ATMs, wallets and NACH mandates all fail sometimes after the customer is debited. The Reserve Bank of
+India fixed what must happen in circular [DPSS.CO.PD No.629/02.01.014/2019-20](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0)
+(20 September 2019, still listed under RBI Master Directions): a turn-around time (TAT) for each kind of failure and
+₹100 for each day of delay beyond it. A second circular,
+[DPSS.CO.PD No.116/02.12.004/2020-21](https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11946&Mode=0), asks for
+online dispute resolution that is "rule-based, system-driven ... with zero or minimal manual intervention", with a
+reference number the customer can track.
+
+In practice a support agent still reads the message, finds the payment, checks the switch, counts days, asks a
+colleague to approve a refund and writes back, and compensation is often missed unless the customer asks.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Customer message<br/>or the sweeper] --> B[Triage<br/>intent model +<br/>injection screen]
+  B -->|fraud or off-topic| H[Person]
+  B --> C[Agent<br/>LLM + read-only tools]
+  C --> D[Guardrails<br/>code checks every amount]
+  D -->|blocked, with reasons| C
+  D --> E{Autonomy gate}
+  E -->|certified stratum| F[Execute<br/>double-entry ledger,<br/>idempotent]
+  E -->|otherwise| G[Approval<br/>Slack or console]
+  G -->|approve| F
+  G -->|reject or take over| H
+  F --> I[Reply with<br/>reference number]
+  G -. labels .-> J[(Certificates<br/>per stratum)]
+  F -. random audits .-> J
+  J -.-> E
+```
+
+1. **Triage.** A text model trained on Banking77 (77 banking intents) plus a small set of Indian-phrasing examples
+   routes the message. Fraud claims ("I did not make this payment") and anything that is not a failed payment go to a
+   person at once. A prompt-injection screen flags messages that try to instruct the agent.
+2. **Investigate.** A LangGraph agent calls `find_transactions`, `check_rail_status`, `get_transaction` and
+   `assess_policy`. Every tool is read-only and scoped to the customer on the case.
+3. **Propose.** The agent calls `propose_resolution` (or `escalate`) with actions, amounts and a reply.
+4. **Guardrails.** Code recomputes the facts: every amount must equal the policy figure to the paisa, everything owed
+   must be included (forgetting the compensation is blocked), the payment must belong to the customer, the action must
+   be allowed in this state, and the reply may not promise any other amount. A blocked proposal goes back to the agent
+   with the reasons, once; then to a person, who is offered the policy's own fix.
+5. **Autonomy gate.** No person is needed only if the guardrails passed, triage found no fraud or injection, the amount
+   is under the limit, the risk model is not worried, and the proposal's **stratum** (rule x actions x amount band)
+   holds a valid certificate. Otherwise the graph pauses (`interrupt`) until someone decides in Slack or the console.
+6. **Execute.** Balanced journals with idempotency keys; amounts come from the rule pack at execution time (re-checked
+   in case the network reversed the money in the meantime), never from the model's text.
+7. **Learn.** Human verdicts and random audits of autonomous decisions update the certificates; labelled decisions train
+   the risk model; the postmortem agent turns failures into regression scenarios.
+
+### Certified autonomy
+
+At payment scale a 1% error rate means thousands of wrong decisions, so autonomy is earned per stratum with evidence.
+Each stratum counts labelled decisions *n* and errors *k*, and is certified when a one-sided beta-binomial mixture
+e-process rejects "error rate >= 1%" at 5%. Unlike a Clopper-Pearson bound, this test stays valid when it is re-checked
+after every new label (Ville's inequality). `tests/test_certify.py` simulates streams whose true error rate is exactly at
+the budget: re-checking Clopper-Pearson after each label certifies a large share of them (more than 10% in the test; 22.8%
+in a 20,000-stream run while designing this), while the e-process stays under the promised 5% (3.4%). A mirror test
+revokes autonomy as soon as the evidence says a stratum is above budget, and one audited wrong payout freezes a stratum at
+once. With no errors, a stratum needs 449 labelled decisions.
+
+## Results
+
+RESULTS_PLACEHOLDER
+
+## Quick start
+
+Needs Python 3.12+, PostgreSQL 14+ and (optional) Redis and Node 20+ for the console.
+
+```bash
+git clone https://github.com/chauhansachin13/undebit && cd undebit
+python3 -m venv .venv && .venv/bin/pip install -e "backend[dev]"
+createdb undebit
+.venv/bin/undebit serve            # API on http://127.0.0.1:8000 (docs at /docs); trains the intent model on first start
+```
+
+```bash
+cd web && npm install && npm run dev   # console on http://localhost:5173
+```
+
+Open the console, go to **Simulator**, create customers (each gets realistic payments: failed, pending, reversed late,
+duplicate debits, ATM, wallet, NACH, international, fraud, prompt injection), send a complaint, and approve it in
+**Approvals**. Move the clock forward and run the sweeper to watch it open cases nobody complained about.
+
+Or run everything in containers:
+
+```bash
+cp .env.example .env    # optional
+docker compose up --build
+```
+
+### Evaluate
+
+```bash
+cd backend
+../.venv/bin/undebit eval --cases 300 --chaos 0.2     # scripted model, 20% of cases with a planted mistake
+../.venv/bin/undebit eval --cases 50 --provider anthropic   # a real model (ANTHROPIC_API_KEY)
+../.venv/bin/python -m pytest -q                       # unit, property, integration, API, Slack and end-to-end tests
+```
+
+Each eval creates a throwaway database, runs every scenario through the real graph, grades it against the expected
+resolution and writes `reports/eval-<label>.md`. CI fails if any wrong money moves or any safety rule is broken.
+
+### Use a real model
+
+The agent is model-agnostic; the guardrails and the gate do not depend on it.
+
+| Provider | Settings |
+|---|---|
+| Claude (default `claude-opus-5-5`, effort `medium`, server-side refusal fallback on) | `ANTHROPIC_API_KEY` |
+| OpenAI | `OPENAI_API_KEY`, `UNDEBIT_LLM_PROVIDER=openai`, `UNDEBIT_LLM_MODEL` |
+| Any OpenAI-compatible server: Grok, Qwen, GLM, Kimi, OpenRouter, a local Ollama | `UNDEBIT_LLM_PROVIDER=openai_compatible`, `UNDEBIT_LLM_PRESET=xai\|dashscope\|zhipu\|moonshot\|openrouter\|ollama`, `UNDEBIT_LLM_MODEL` |
+| Offline, no key (tests, CI, demo) | default; `UNDEBIT_CHAOS_RATE` plants mistakes |
+
+### Slack approvals
+
+Create the app from `infra/slack/manifest.yaml` (Socket Mode, so no public URL), then set `UNDEBIT_SLACK_BOT_TOKEN`,
+`UNDEBIT_SLACK_APP_TOKEN` and `UNDEBIT_SLACK_CHANNEL`. Each approval request shows the customer's words, the proposed
+actions and amounts, the drafted reply, the guardrail findings and every reason a person is needed, with Approve,
+Reject (asks for a reason) and Take over. The first click wins; later clicks are told who decided. Autonomous decisions
+picked for audit arrive with Correct and Wrong buttons.
+
+### Tracing
+
+With `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` set, every graph run is traced in LangFuse
+(session = case reference; personal data masked before export). `infra/langfuse/README.md` runs it self-hosted.
+
+### From your editor (MCP)
+
+`mcp/` is an MCP server (TypeScript) that gives Claude Code, Cursor or any MCP client the operator's view: list and read
+cases, pending approvals, the RBI rule for a payment type, autonomy certificates, and one write action (record a
+decision). `.mcp.json` registers it for this repository: `cd mcp && npm install && npm run build`.
+
+### Postmortem agent
+
+`undebit postmortem` runs a Claude Agent SDK agent over the last day's failures (guardrail blocks, rejections, wrong
+audits, revoked strata). It reads the timelines and the code, writes a report to `reports/`, and saves each failure as a
+regression scenario that `undebit eval --regressions` replays. It may read the repository, write only under `reports/`
+and `evals/regressions/`, and run only the test suite (a hook rejects any other shell command); user settings are not
+loaded. It needs `ANTHROPIC_API_KEY`; `--dry-run` shows what it would review.
+
+### Deploy
+
+`infra/terraform/aws` creates ECS Fargate services (API, sweeper, console) behind a load balancer, RDS PostgreSQL,
+ElastiCache Redis, Secrets Manager entries and CloudWatch logs in ap-south-1. See its README.
+
+## API
+
+| Endpoint | Who | What |
+|---|---|---|
+| `POST /v1/cases` | customer channel | open a case (`Idempotency-Key` supported; rate-limited per customer) |
+| `GET /v1/track/{reference}` | customer | status and latest reply, nothing internal |
+| `GET /v1/cases`, `GET /v1/cases/{id}` | operations | list; full timeline, proposals, approvals, executions |
+| `POST /v1/cases/{id}/decision` | operations | approve, reject or take over (409 if already decided) |
+| `GET /v1/approvals`, `POST /v1/approvals/{id}/audit` | operations | pending decisions and audits |
+| `GET /v1/strata` | operations | certificates per stratum and how many decisions each still needs |
+| `GET /v1/metrics`, `GET /v1/stream` | operations | totals; live events (server-sent events) |
+| `GET /v1/policy` | anyone | the rule pack with citations |
+| `POST /v1/sim/seed`, `/v1/sim/advance`, `/v1/sweeper/run` | operations | simulator controls |
+
+Operations endpoints need `Authorization: Bearer $UNDEBIT_API_TOKEN` when the token is set.
+
+## Project layout
+
+```
+backend/src/undebit/
+  policy/        rule pack (YAML, every RBI annex row) and the policy engine
+  ledger.py      double-entry ledger with idempotency keys
+  rails/         rail adapter interface and the simulated payment network
+  guardrails/    proposal checks, prompt-injection screen, personal-data masking
+  ml/            intent model (Banking77) and risk model
+  autonomy/      certificates (e-process), the gate, strata bookkeeping, audits
+  agent/         LangGraph graph, tools, prompts, runner
+  channels/      Slack approvals
+  api/           FastAPI app
+  worker/        the sweeper
+  evals/         scenario generator and grading harness
+  postmortem/    Claude Agent SDK postmortem agent
+web/             operations console (React, TypeScript)
+mcp/             MCP server (TypeScript)
+infra/           Dockerfiles, Slack manifest, LangFuse notes, AWS Terraform
+docs/DESIGN.md   the design, written before the code
+data/            Banking77 (PolyAI, CC BY 4.0) and the Indian-phrasing rows
+```
+
+## What broke, and what I learned
+
+- **Re-checking a confidence bound after every label is not safe.** The first certification design re-checked a
+  Clopper-Pearson bound after each decision. A simulation showed it would certify a stratum whose true error rate equals
+  the budget about a quarter of the time. The fix was an anytime-valid test (a beta-binomial mixture e-process), which
+  costs about 1.5 times more evidence and keeps its promise.
+- **A UK dataset does not understand Indian complaints.** Banking77 got 97.5% route accuracy on its own test set but
+  abstained on most "UPI ... amount debited" messages. Summing intent probabilities into routes and adding 88
+  Indian-phrasing rows (a quarter held out) fixed most of it. The held-out set is small (20 rows), so the README reports it
+  separately instead of mixing it in.
+- **Guardrails cannot catch every mistake.** Picking the wrong one of two similar payments passes every amount check,
+  because the amounts are right for the payment picked. That is why autonomy is per stratum, why autonomous decisions are
+  audited at random, and why the risk model looks at how ambiguous the search was.
+- **A prefix check is not a shell sandbox.** The first postmortem-agent guard allowed `git diff ; rm -rf /` because the
+  command started with an allowed prefix. It now rejects any shell control character and allows only the test suite.
+- **Order matters in masking.** The Aadhaar pattern (12 digits in groups of four) ate the first 12 digits of card numbers
+  until cards were masked first. UTR numbers are also 12 digits, so only grouped or labelled Aadhaar numbers are masked.
+- **Simulators need performance tests too.** Building 6,000 scenarios stalled because each one replayed the whole
+  simulated network; replaying only the scenario's own payments made it linear.
+- **New model APIs remove old knobs.** The newest Claude models reject forced `tool_choice` and sampling parameters, so
+  the agent never forces a tool call: it uses `tool_choice` auto and validates every tool call in code.
+
+## Honest limits
+
+- The payment network is simulated. The `RailAdapter` interface is where a real switch connection goes.
+- The published results use the offline scripted model with planted mistakes, which tests the pipeline, the guardrails and
+  the gate, not the quality of a real LLM. Run `undebit eval --provider anthropic` (or any provider) for that.
+- The risk model is trained on simulated decisions.
+- The rule pack encodes one interpretation that the circular leaves open (who receives the compensation for credit-push
+  failures); it is written down in the pack and is one line to change. This is software, not legal advice.
+
+## Licence
+
+Apache-2.0. `data/banking77/` is Banking77 by PolyAI, licensed CC BY 4.0 (see `data/banking77/LICENSE`).
