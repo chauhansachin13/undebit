@@ -219,6 +219,16 @@ def test_amounts_with_a_multiplier_word_are_read(promise, paise):
     assert amounts_in(promise) == [paise]
 
 
+@pytest.mark.parametrize("reference", ["UDB-261221-RS9LH8JZ", "UDB-261221-ABCD9RS", "UDB-261221-INR42XYZ"])
+def test_a_case_reference_is_never_read_as_an_amount(reference):
+    # Found in the stress run: the random reference UDB-261221-RS9LH8JZ was read as "Rs 9", which blocked a
+    # correct reply and sent the case to a person. Amounts are never glued to letters, digits or hyphens.
+    reply = (
+        f"We have refunded ₹5,700 and paid ₹200 (2 day(s) at ₹100 per day). Your reference is {reference}."
+    )
+    assert amounts_in(reply) == [5_700_00, 200_00, 100_00]
+
+
 def test_the_in_memory_idempotency_map_is_bounded():
     keys = {str(i): "case" for i in range(IDEM_MEMORY_KEYS + 5)}
     _trim(keys)

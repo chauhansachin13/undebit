@@ -20,9 +20,11 @@ HARD_CEILING_PAISE = 1_00_000_00  # no automated money movement above Rs 1 lakh,
 
 # A number, optionally followed by a multiplier word: 2,400 / 2400.50 / 50 thousand / 1.5 lakh / 2 crore / 50k
 _NUM = r"(\d[\d,]*(?:\.\d{1,2})?)(?:\s*(k|thousand|lakhs?|lacs?|crores?|cr)\b)?"
+# An amount is never glued to letters, digits or hyphens: identifiers such as the case reference
+# UDB-261221-RS9LH8JZ or a UTR must not read as "Rs 9".
 _AMOUNT = re.compile(
-    rf"(?:₹|\brs\.?|\binr|\brupees?)\s*{_NUM}"  # ₹2,400 / Rs. 2400 / INR 2400 / rupees 50 thousand
-    rf"|{_NUM}\s*(?:rupees?\b|rs\b|inr\b|/-)",  # 2400 rupees / 1.5 lakh rupees / 2400 Rs / 2400/-
+    rf"(?<![\w-])(?:₹|rs\.?|inr|rupees?)\s*{_NUM}(?!\w)"  # ₹2,400 / Rs. 2400 / INR 2400 / rupees 50 thousand
+    rf"|(?<![\w.,-]){_NUM}\s*(?:rupees?|rs|inr|/-)(?![\w-])",  # 2400 rupees / 1.5 lakh rupees / 2400 Rs / 2400/-
     re.I,
 )
 _MULTIPLIER = {
