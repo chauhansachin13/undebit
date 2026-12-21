@@ -45,15 +45,28 @@ async def create_case(
     session.add(case)
     await session.flush()
     await add_event(
-        session, case.id, "case_opened", "customer" if message else "system", at,
-        text=mask_text(message) if message else "Opened by the sweeper (no complaint needed: compensation is paid suo moto).",
+        session,
+        case.id,
+        "case_opened",
+        "customer" if message else "system",
+        at,
+        text=mask_text(message)
+        if message
+        else "Opened by the sweeper (no complaint needed: compensation is paid suo moto).",
         data={"channel": channel, "reference": case.reference},
     )
     return case
 
 
 async def add_event(
-    session: AsyncSession, case_id: str, kind: str, actor: str, at: datetime, *, text: str | None = None, data: dict[str, Any] | None = None
+    session: AsyncSession,
+    case_id: str,
+    kind: str,
+    actor: str,
+    at: datetime,
+    *,
+    text: str | None = None,
+    data: dict[str, Any] | None = None,
 ) -> CaseEvent:
     event = CaseEvent(case_id=case_id, at=at, kind=kind, actor=actor, text=text, data=mask_any(data or {}))
     session.add(event)
@@ -61,7 +74,15 @@ async def add_event(
     return event
 
 
-async def set_status(session: AsyncSession, case: Case, status: CaseStatus, at: datetime, *, actor: str = "system", note: str | None = None) -> None:
+async def set_status(
+    session: AsyncSession,
+    case: Case,
+    status: CaseStatus,
+    at: datetime,
+    *,
+    actor: str = "system",
+    note: str | None = None,
+) -> None:
     if case.status == status.value:
         return
     old = case.status
@@ -73,7 +94,13 @@ async def set_status(session: AsyncSession, case: Case, status: CaseStatus, at: 
 
 
 async def timeline(session: AsyncSession, case_id: str) -> list[CaseEvent]:
-    return list((await session.scalars(select(CaseEvent).where(CaseEvent.case_id == case_id).order_by(CaseEvent.id))).all())
+    return list(
+        (
+            await session.scalars(
+                select(CaseEvent).where(CaseEvent.case_id == case_id).order_by(CaseEvent.id)
+            )
+        ).all()
+    )
 
 
 async def get_by_reference(session: AsyncSession, reference: str) -> Case | None:

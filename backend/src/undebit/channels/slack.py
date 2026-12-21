@@ -1,0 +1,414 @@
+"""Slack: where people approve, reject or take over the agent's proposals, and audit autonomous decisions.
+
+Socket Mode (no public URL needed). The database is the source of truth: the first decision wins, and the
+Slack message is only a view of it. `ack()` is always the first await (Slack allows 3 seconds) and
+`views_open` follows it at once (a trigger_id also lives 3 seconds).
+
+Tokens: a bot token (xoxb-, scopes chat:write) and an app-level token (xapp-, connections:write).
+The app manifest is in infra/slack/manifest.yaml.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+from slack_bolt.async_app import AsyncApp
+from slack_sdk.http_retry.builtin_async_handlers import (
+    AsyncConnectionErrorRetryHandler,
+    AsyncRateLimitErrorRetryHandler,
+    AsyncServerErrorRetryHandler,
+)
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.webhook.async_client import AsyncWebhookClient
+
+from undebit.domain import rupees
+
+log = logging.getLogger("undebit.slack")
+
+ACTIONS_BLOCK_ID = "approval_actions"
+ACTION_APPROVE = "approval_approve"
+ACTION_REJECT = "approval_reject"
+ACTION_TAKEOVER = "approval_takeover"
+ACTION_AUDIT_OK = "audit_correct"
+ACTION_AUDIT_WRONG = "audit_wrong"
+REJECT_VIEW = "approval_reject_reason"
+REASON_BLOCK = "reason_block"
+REASON_INPUT = "reason_input"
+MIN_REASON_CHARS = 10
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    accepted: bool  # False when someone else decided first
+    decision: str
+    by: str
+
+
+Decider = Callable[..., Awaitable[DecisionResult]]
+
+
+def esc(text: str) -> str:
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _actions_text(actions: list[dict[str, Any]]) -> str:
+    parts = []
+    for a in actions:
+        amt = a.get("amount_paise", 0)
+        parts.append(f"{a['action'].replace('_', ' ').lower()}" + (f" {rupees(amt)}" if amt else ""))
+    return ", ".join(parts) or "none"
+
+
+def fallback_text(p: dict[str, Any]) -> str:
+    kind = "Audit" if p.get("audit") else "Approval needed"
+    return f"{kind}: case {p['reference']}: {_actions_text(p['proposal']['actions'])}"
+
+
+def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]:
+    prop = p["proposal"]
+    txn = p.get("transaction") or {}
+    link = f"{console_url.rstrip('/')}/cases/{p['case_id']}"
+    fields = [
+        {"type": "mrkdwn", "text": f"*Case*\n<{link}|{esc(p['reference'])}>"},
+        {"type": "mrkdwn", "text": f"*Proposed*\n{esc(_actions_text(prop['actions']))}"},
+    ]
+    if txn:
+        fields.append(
+            {
+                "type": "mrkdwn",
+                "text": f"*Payment*\n{esc(txn.get('rail', ''))} {esc(txn.get('flow', ''))} · ₹{txn.get('amount_rupees')} · {esc(txn.get('status', ''))}",
+            }
+        )
+    if prop.get("risk_score") is not None:
+        fields.append({"type": "mrkdwn", "text": f"*Risk score*\n{prop['risk_score']:.2f}"})
+    why = "\n".join(f"• {esc(r)}" for r in p.get("reasons", [])) or "_none_"
+    findings = "\n".join(
+        f"• {esc(f['message'])}" for f in prop.get("findings", []) if f.get("severity") == "block"
+    )
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": "Audit an autonomous decision" if p.get("audit") else "Approval needed",
+            },
+        },
+        {"type": "section", "fields": fields},
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*Customer wrote*\n>{esc(p['customer_message'])[:600]}"},
+        },
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": f"*Reply the agent drafted*\n{esc(prop.get('reply') or '')[:600]}",
+            },
+        },
+        {"type": "section", "text": {"type": "mrkdwn", "text": f"*Why a person is needed*\n{why}"}},
+    ]
+    if findings:
+        blocks.append(
+            {"type": "section", "text": {"type": "mrkdwn", "text": f"*Guardrail findings*\n{findings}"}}
+        )
+    blocks.append(
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": f"`{esc(p['approval_id'])}` · stratum `{esc(prop.get('stratum') or '-')}` · the first click decides",
+                }
+            ],
+        }
+    )
+    if p.get("audit"):
+        buttons = [
+            {
+                "type": "button",
+                "action_id": ACTION_AUDIT_OK,
+                "style": "primary",
+                "text": {"type": "plain_text", "text": "Correct"},
+                "value": p["approval_id"],
+            },
+            {
+                "type": "button",
+                "action_id": ACTION_AUDIT_WRONG,
+                "style": "danger",
+                "text": {"type": "plain_text", "text": "Wrong"},
+                "value": p["approval_id"],
+            },
+        ]
+    else:
+        buttons = [
+            {
+                "type": "button",
+                "action_id": ACTION_APPROVE,
+                "style": "primary",
+                "text": {"type": "plain_text", "text": "Approve"},
+                "value": p["approval_id"],
+                "confirm": {
+                    "title": {"type": "plain_text", "text": "Approve and execute?"},
+                    "text": {"type": "plain_text", "text": _actions_text(prop["actions"])[:300]},
+                    "confirm": {"type": "plain_text", "text": "Approve"},
+                    "deny": {"type": "plain_text", "text": "Cancel"},
+                },
+            },
+            {
+                "type": "button",
+                "action_id": ACTION_REJECT,
+                "style": "danger",
+                "text": {"type": "plain_text", "text": "Reject"},
+                "value": p["approval_id"],
+            },
+            {
+                "type": "button",
+                "action_id": ACTION_TAKEOVER,
+                "text": {"type": "plain_text", "text": "Take over"},
+                "value": p["approval_id"],
+            },
+        ]
+    blocks.append({"type": "actions", "block_id": ACTIONS_BLOCK_ID, "elements": buttons})
+    return blocks
+
+
+def outcome_blocks(blocks: list[dict[str, Any]], outcome: str) -> list[dict[str, Any]]:
+    return [b for b in blocks if b.get("type") != "actions"] + [
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": outcome}]}
+    ]
+
+
+def reject_modal(approval_id: str, channel: str, ts: str) -> dict[str, Any]:
+    return {
+        "type": "modal",
+        "callback_id": REJECT_VIEW,
+        "private_metadata": json.dumps({"approval_id": approval_id, "channel": channel, "ts": ts}),
+        "title": {"type": "plain_text", "text": "Reject proposal"},
+        "submit": {"type": "plain_text", "text": "Reject"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": REASON_BLOCK,
+                "label": {"type": "plain_text", "text": "What is wrong with it?"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": REASON_INPUT,
+                    "multiline": True,
+                    "max_length": 500,
+                },
+            }
+        ],
+    }
+
+
+def build_web_client(bot_token: str) -> AsyncWebClient:
+    return AsyncWebClient(
+        token=bot_token,
+        timeout=10,
+        retry_handlers=[
+            AsyncConnectionErrorRetryHandler(max_retry_count=2),
+            AsyncRateLimitErrorRetryHandler(max_retry_count=2),
+            AsyncServerErrorRetryHandler(max_retry_count=1),
+        ],
+    )
+
+
+class SlackNotifier:
+    """Posts approval requests, audits and fraud alerts. With only a webhook URL it posts a link (no buttons)."""
+
+    def __init__(
+        self,
+        *,
+        console_url: str,
+        client: AsyncWebClient | None = None,
+        channel: str | None = None,
+        webhook_url: str | None = None,
+    ) -> None:
+        self.console_url, self.client, self.channel, self.webhook_url = (
+            console_url,
+            client,
+            channel,
+            webhook_url,
+        )
+
+    async def __call__(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if payload.get("kind") == "fraud_alert":
+            text = f"Possible fraud reported on case {payload['reference']}: {self.console_url.rstrip('/')}/cases/{payload['case_id']}"
+            return await self._post(text, None)
+        return await self._post(fallback_text(payload), approval_blocks(payload, self.console_url))
+
+    async def _post(self, text: str, blocks: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        if self.client is not None and self.channel:
+            resp = await self.client.chat_postMessage(
+                channel=self.channel, text=text, blocks=blocks, unfurl_links=False, unfurl_media=False
+            )
+            return {"channel": resp["channel"], "ts": resp["ts"]}
+        if self.webhook_url:
+            plain = [b for b in (blocks or []) if b.get("type") != "actions"]
+            plain.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"<{self.console_url}|Open the Undebit console> to decide.",
+                    },
+                }
+            )
+            resp = await AsyncWebhookClient(self.webhook_url, timeout=10).send(text=text, blocks=plain)
+            if resp.status_code != 200:
+                raise RuntimeError(f"Slack webhook failed: HTTP {resp.status_code}")
+        return None
+
+
+def build_slack_app(
+    *,
+    decide: Decider,
+    audit: Decider,
+    load_payload: Callable[[str], Awaitable[dict[str, Any]]],
+    console_url: str,
+    client: AsyncWebClient | None = None,
+    authorize: Any = None,
+    allowed_approvers: frozenset[str] | None = None,
+    process_before_response: bool = False,
+) -> AsyncApp:
+    app = AsyncApp(
+        name="undebit-approvals",
+        client=client,
+        authorize=authorize,
+        process_before_response=process_before_response,
+    )
+
+    def user(body: dict[str, Any]) -> tuple[str, str]:
+        u = body["user"]
+        return u["id"], u.get("username") or u.get("name") or u["id"]
+
+    async def refuse(respond) -> None:
+        await respond(
+            text="You are not on the approver list for Undebit.",
+            response_type="ephemeral",
+            replace_original=False,
+        )
+
+    async def finish(
+        client,
+        *,
+        approval_id: str,
+        channel: str,
+        ts: str,
+        result: DecisionResult,
+        verb: str,
+        reason: str | None = None,
+    ) -> None:
+        outcome = f"{verb} by {esc(result.by)}" + (f": {esc(reason)}" if reason and result.accepted else "")
+        if not result.accepted:
+            outcome = f"Already {result.decision.lower().replace('_', ' ')} by {esc(result.by)}"
+        payload = await load_payload(approval_id)
+        await client.chat_update(
+            channel=channel,
+            ts=ts,
+            text=outcome,
+            blocks=outcome_blocks(approval_blocks(payload, console_url), outcome),
+        )
+        if result.accepted:
+            await client.chat_postMessage(channel=channel, thread_ts=ts, text=outcome)
+
+    async def from_button(body, action, client, respond, fn: Decider, verdict: str, verb: str) -> None:
+        uid, name = user(body)
+        if allowed_approvers is not None and uid not in allowed_approvers:
+            return await refuse(respond)
+        result = await fn(action["value"], verdict, user_id=uid, user_name=name, reason=None)
+        await finish(
+            client,
+            approval_id=action["value"],
+            channel=body["container"]["channel_id"],
+            ts=body["container"]["message_ts"],
+            result=result,
+            verb=verb,
+        )
+
+    @app.action(ACTION_APPROVE)
+    async def on_approve(ack, body, action, client, respond):
+        await ack()
+        await from_button(body, action, client, respond, decide, "approve", "Approved")
+
+    @app.action(ACTION_TAKEOVER)
+    async def on_takeover(ack, body, action, client, respond):
+        await ack()
+        await from_button(body, action, client, respond, decide, "take_over", "Taken over")
+
+    @app.action(ACTION_AUDIT_OK)
+    async def on_audit_ok(ack, body, action, client, respond):
+        await ack()
+        await from_button(body, action, client, respond, audit, "correct", "Audited as correct")
+
+    @app.action(ACTION_AUDIT_WRONG)
+    async def on_audit_wrong(ack, body, action, client, respond):
+        await ack()
+        await from_button(body, action, client, respond, audit, "wrong", "Audited as wrong")
+
+    @app.action(ACTION_REJECT)
+    async def on_reject(ack, body, action, client, respond):
+        await ack()
+        if allowed_approvers is not None and user(body)[0] not in allowed_approvers:
+            return await refuse(respond)
+        await client.views_open(
+            trigger_id=body["trigger_id"],
+            view=reject_modal(
+                action["value"], body["container"]["channel_id"], body["container"]["message_ts"]
+            ),
+        )
+
+    @app.view(REJECT_VIEW)
+    async def on_reject_submitted(ack, body, view, client):
+        reason = (view["state"]["values"][REASON_BLOCK][REASON_INPUT]["value"] or "").strip()
+        if len(reason) < MIN_REASON_CHARS:
+            return await ack(
+                response_action="errors",
+                errors={REASON_BLOCK: f"Please write at least {MIN_REASON_CHARS} characters."},
+            )
+        await ack()
+        meta = json.loads(view["private_metadata"])
+        uid, name = user(body)
+        result = await decide(meta["approval_id"], "reject", user_id=uid, user_name=name, reason=reason)
+        await finish(
+            client,
+            approval_id=meta["approval_id"],
+            channel=meta["channel"],
+            ts=meta["ts"],
+            result=result,
+            verb="Rejected",
+            reason=reason,
+        )
+
+    @app.error
+    async def on_error(error, body, logger):
+        logger.exception("Slack listener failed: %s (payload type: %s)", error, body.get("type"))
+
+    return app
+
+
+class SlackSocketRunner:
+    """Socket Mode connection inside a running event loop. start() returns at once; connecting retries in the background."""
+
+    def __init__(self, app: AsyncApp, app_token: str) -> None:
+        self._app, self._token = app, app_token
+        self._handler: AsyncSocketModeHandler | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        self._handler = AsyncSocketModeHandler(self._app, self._token)
+        self._task = asyncio.create_task(self._handler.connect_async(), name="slack-socket-connect")
+
+    async def stop(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        if self._handler is not None:
+            await self._handler.close_async()

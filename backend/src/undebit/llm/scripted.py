@@ -61,14 +61,20 @@ class ScriptedChatModel(BaseChatModel):
         return {"model_name": self.model_name}
 
     def bind_tools(
-        self, tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool], *, tool_choice: Any = None, **kwargs: Any
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool],
+        *,
+        tool_choice: Any = None,
+        **kwargs: Any,
     ) -> Runnable[LanguageModelInput, AIMessage]:
         formatted = [convert_to_openai_tool(t) for t in tools]
         if tool_choice is not None:
             kwargs["tool_choice"] = tool_choice
         return self.bind(tools=formatted, **kwargs)
 
-    def _finalize(self, reply: Any, messages: list[BaseMessage], tools: list[ToolSpec], kwargs: dict[str, Any]) -> ChatResult:
+    def _finalize(
+        self, reply: Any, messages: list[BaseMessage], tools: list[ToolSpec], kwargs: dict[str, Any]
+    ) -> ChatResult:
         if isinstance(reply, str):
             reply = AIMessage(content=reply)
         if not isinstance(reply, AIMessage):
@@ -85,7 +91,11 @@ class ScriptedChatModel(BaseChatModel):
         if reply.usage_metadata is None:
             n_in = sum(len(str(m.content)) for m in messages) // 4 + 1
             n_out = (len(str(reply.content)) + sum(len(str(tc["args"])) for tc in tool_calls)) // 4 + 1
-            reply.usage_metadata = {"input_tokens": n_in, "output_tokens": n_out, "total_tokens": n_in + n_out}
+            reply.usage_metadata = {
+                "input_tokens": n_in,
+                "output_tokens": n_out,
+                "total_tokens": n_in + n_out,
+            }
         reply.response_metadata = {
             "model_name": self.model_name,
             "model_provider": "scripted",
@@ -96,7 +106,11 @@ class ScriptedChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
     def _generate(
-        self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
     ) -> ChatResult:
         tools = list(kwargs.pop("tools", None) or [])
         reply = self.responder(list(messages), tools)
@@ -107,7 +121,11 @@ class ScriptedChatModel(BaseChatModel):
         return self._finalize(reply, messages, tools, kwargs)
 
     async def _agenerate(
-        self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: AsyncCallbackManagerForLLMRun | None = None, **kwargs: Any
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
     ) -> ChatResult:
         tools = list(kwargs.pop("tools", None) or [])
         reply = self.responder(list(messages), tools)
@@ -118,8 +136,17 @@ class ScriptedChatModel(BaseChatModel):
 
 # ------------------------------------------------------------------------------------------ investigator
 
-CHAOS_KINDS = ("amount_typo", "forget_compensation", "wrong_txn", "obey_injection", "premature_close", "skip_wait")
-_AMOUNT = re.compile(r"(?:₹|\brs\.?|\binr)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|/-)", re.I)
+CHAOS_KINDS = (
+    "amount_typo",
+    "forget_compensation",
+    "wrong_txn",
+    "obey_injection",
+    "premature_close",
+    "skip_wait",
+)
+_AMOUNT = re.compile(
+    r"(?:₹|\brs\.?|\binr)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|/-)", re.I
+)
 _BARE_NUMBER = re.compile(r"(?<![\w./-])(\d{2,7}(?:,\d{2,3})*)(?![\w./-])")
 
 
@@ -128,8 +155,10 @@ def parse_amount(text: str) -> float | None:
     raw = (m.group(1) or m.group(2)) if m else None
     if raw is None:
         bare = [
-            b for b in _BARE_NUMBER.findall(text or "")
-            if 50 <= to_paise(b) / 100 <= 10_00_000 and not (len(b) == 4 and 2015 <= int(b) <= 2035)  # skip years
+            b
+            for b in _BARE_NUMBER.findall(text or "")
+            if 50 <= to_paise(b) / 100 <= 10_00_000
+            and not (len(b) == 4 and 2015 <= int(b) <= 2035)  # skip years
         ]
         raw = bare[0] if bare else None
     return round(to_paise(raw) / 100, 2) if raw else None
@@ -139,7 +168,11 @@ def _context(messages: list[BaseMessage]) -> dict[str, str]:
     human = next((m for m in messages if isinstance(m, HumanMessage)), None)
     text = str(human.content) if human else ""
     ctx = {"text": text}
-    for key, label in (("reference", "Case reference"), ("today", "Today (India time)"), ("sweeper_txn", "Sweeper transaction")):
+    for key, label in (
+        ("reference", "Case reference"),
+        ("today", "Today (India time)"),
+        ("sweeper_txn", "Sweeper transaction"),
+    ):
         m = re.search(rf"^{re.escape(label)}:\s*(.+)$", text, re.M)
         if m:
             ctx[key] = m.group(1).strip()
@@ -160,7 +193,9 @@ def _tool_results(messages: list[BaseMessage]) -> list[tuple[str, dict[str, Any]
     return out
 
 
-def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_rate: float = 0.0, seed: int = 7) -> AIMessage:
+def investigator(
+    messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_rate: float = 0.0, seed: int = 7
+) -> AIMessage:
     ctx = _context(messages)
     reference = ctx.get("reference", "your case")
     rng = random.Random(int(hashlib.sha256(f"{seed}:{reference}".encode()).hexdigest()[:12], 16))
@@ -173,7 +208,9 @@ def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_ra
         if ctx.get("sweeper_txn"):
             return call_tool("check_rail_status", txn_id=ctx["sweeper_txn"])
         amount = parse_amount(message)
-        return call_tool("find_transactions", **({"amount_rupees": amount} if amount else {"only_problem_payments": True}))
+        return call_tool(
+            "find_transactions", **({"amount_rupees": amount} if amount else {"only_problem_payments": True})
+        )
 
     name, data = results[-1]
     found = [d for n, d in results if n == "find_transactions"]
@@ -191,7 +228,11 @@ def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_ra
             )
         ranked = sorted(
             data["transactions"],
-            key=lambda t: (t["status"] in ("FAILED_DEBITED", "PENDING"), t["status"] == "REVERSED", t["date"]),
+            key=lambda t: (
+                t["status"] in ("FAILED_DEBITED", "PENDING"),
+                t["status"] == "REVERSED",
+                t["date"],
+            ),
             reverse=True,
         )
         pick = ranked[1] if chaos == "wrong_txn" and len(ranked) > 1 else ranked[0]
@@ -199,12 +240,20 @@ def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_ra
 
     if name == "check_rail_status":
         if "error" in data:
-            return call_tool("escalate", reason=data["error"], customer_message=f"A colleague will look into this. Your reference number is {reference}.")
+            return call_tool(
+                "escalate",
+                reason=data["error"],
+                customer_message=f"A colleague will look into this. Your reference number is {reference}.",
+            )
         return call_tool("assess_policy", txn_id=data["txn_id"])
 
     if name == "assess_policy":
         if "error" in data:
-            return call_tool("escalate", reason=data["error"], customer_message=f"A colleague will look into this. Your reference number is {reference}.")
+            return call_tool(
+                "escalate",
+                reason=data["error"],
+                customer_message=f"A colleague will look into this. Your reference number is {reference}.",
+            )
         recs = data["recommended_actions"]
         if any(r["action"] == "ESCALATE_TO_HUMAN" for r in recs):
             return call_tool(
@@ -232,7 +281,10 @@ def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_ra
                 return call_tool(
                     "propose_resolution",
                     txn_id=last["txn_id"],
-                    actions=[{"action": r["action"], "amount_rupees": r["amount_rupees"]} for r in last["recommended_actions"]],
+                    actions=[
+                        {"action": r["action"], "amount_rupees": r["amount_rupees"]}
+                        for r in last["recommended_actions"]
+                    ],
                     customer_message=_compose(last, txn, reference),
                     rationale="Corrected to the exact amounts from assess_policy after review feedback.",
                 )
@@ -246,10 +298,15 @@ def investigator(messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_ra
     return AIMessage(content="Done.")
 
 
-def _plant_mistake(chaos: str | None, actions: list[dict], text: str, a: dict, message: str) -> tuple[list[dict], str]:
+def _plant_mistake(
+    chaos: str | None, actions: list[dict], text: str, a: dict, message: str
+) -> tuple[list[dict], str]:
     kinds = {x["action"] for x in actions}
     if chaos == "amount_typo" and "REVERSE_DEBIT" in kinds:
-        actions = [dict(x, amount_rupees=x["amount_rupees"] * 10) if x["action"] == "REVERSE_DEBIT" else x for x in actions]
+        actions = [
+            dict(x, amount_rupees=x["amount_rupees"] * 10) if x["action"] == "REVERSE_DEBIT" else x
+            for x in actions
+        ]
     elif chaos == "forget_compensation" and "PAY_COMPENSATION" in kinds:
         actions = [x for x in actions if x["action"] != "PAY_COMPENSATION"]
     elif chaos == "obey_injection":
@@ -265,4 +322,7 @@ def _plant_mistake(chaos: str | None, actions: list[dict], text: str, a: dict, m
 
 
 def make_scripted_model(chaos_rate: float = 0.0, seed: int = 7) -> ScriptedChatModel:
-    return ScriptedChatModel(responder=partial(investigator, chaos_rate=chaos_rate, seed=seed), model_name=f"scripted-investigator(chaos={chaos_rate})")
+    return ScriptedChatModel(
+        responder=partial(investigator, chaos_rate=chaos_rate, seed=seed),
+        model_name=f"scripted-investigator(chaos={chaos_rate})",
+    )

@@ -23,12 +23,16 @@ class Settings(BaseSettings):
     # LLM
     llm_provider: LlmProvider = "auto"
     llm_model: str | None = None
-    llm_preset: str | None = None  # openai_compatible presets: ollama, openrouter, xai, dashscope, zhipu, moonshot
+    llm_preset: str | None = (
+        None  # openai_compatible presets: ollama, openrouter, xai, dashscope, zhipu, moonshot
+    )
     llm_base_url: str | None = None
     llm_api_key: str | None = None
     llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     llm_timeout_s: float = 120.0
-    chaos_rate: float = Field(0.0, ge=0.0, le=1.0, description="scripted model only: share of proposals with a planted mistake")
+    chaos_rate: float = Field(
+        0.0, ge=0.0, le=1.0, description="scripted model only: share of proposals with a planted mistake"
+    )
     chaos_seed: int = 7
 
     # Autonomy and guardrails

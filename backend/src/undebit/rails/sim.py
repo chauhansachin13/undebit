@@ -81,10 +81,24 @@ class SimRail:
         await session.flush()
         if script.outcome != "failed_not_debited":
             await ledger.record_customer_debit(session, txn, initiated_at)
-            session.add(RailEvent(id=f"debit:{txn.id}", txn_id=txn.id, kind="DEBIT", amount_paise=amount_paise, at=initiated_at))
+            session.add(
+                RailEvent(
+                    id=f"debit:{txn.id}",
+                    txn_id=txn.id,
+                    kind="DEBIT",
+                    amount_paise=amount_paise,
+                    at=initiated_at,
+                )
+            )
         if script.outcome == "success":
             session.add(
-                RailEvent(id=f"credit:{txn.id}", txn_id=txn.id, kind="CREDIT_BENEFICIARY", amount_paise=amount_paise, at=initiated_at)
+                RailEvent(
+                    id=f"credit:{txn.id}",
+                    txn_id=txn.id,
+                    kind="CREDIT_BENEFICIARY",
+                    amount_paise=amount_paise,
+                    at=initiated_at,
+                )
             )
         await session.flush()
         return txn
@@ -96,7 +110,11 @@ class SimRail:
         if script.outcome == "failed_not_debited":
             return TxnStatus.FAILED_NOT_DEBITED
         hours = (at - initiated_at).total_seconds() / 3600
-        if script.reversal_after_h is not None and hours >= script.reversal_after_h and script.reversal_fraction >= 1:
+        if (
+            script.reversal_after_h is not None
+            and hours >= script.reversal_after_h
+            and script.reversal_fraction >= 1
+        ):
             return TxnStatus.REVERSED
         if hours < script.confirm_after_h:
             return TxnStatus.PENDING
@@ -118,7 +136,11 @@ class SimRail:
             event_id = f"reversal:{txn.id}"
             if reversal_at <= now and await session.get(RailEvent, event_id) is None:
                 amount = round(txn.amount_paise * script.reversal_fraction)
-                session.add(RailEvent(id=event_id, txn_id=txn.id, kind="REVERSAL", amount_paise=amount, at=reversal_at))
+                session.add(
+                    RailEvent(
+                        id=event_id, txn_id=txn.id, kind="REVERSAL", amount_paise=amount, at=reversal_at
+                    )
+                )
                 await ledger.apply_rail_reversal(session, txn, amount, event_id, reversal_at)
                 applied += 1
         if new_status.value != txn.status:
@@ -133,7 +155,9 @@ class SimRail:
         now = now or self.clock.now()
         open_txns = (
             await session.scalars(
-                select(Transaction).where(Transaction.status.in_([TxnStatus.PENDING.value, TxnStatus.FAILED_DEBITED.value]))
+                select(Transaction).where(
+                    Transaction.status.in_([TxnStatus.PENDING.value, TxnStatus.FAILED_DEBITED.value])
+                )
             )
         ).all()
         total = 0
@@ -158,7 +182,9 @@ class SimRail:
     async def raise_dispute(self, session: AsyncSession, txn: Transaction, reason: str) -> str:
         ref = f"DSP{txn.utr[-8:]}{secrets.token_hex(2).upper()}"
         meta = dict(txn.meta or {})
-        meta.setdefault("disputes", []).append({"ref": ref, "reason": reason[:200], "at": self.clock.now().isoformat()})
+        meta.setdefault("disputes", []).append(
+            {"ref": ref, "reason": reason[:200], "at": self.clock.now().isoformat()}
+        )
         txn.meta = meta
         await session.flush()
         return ref

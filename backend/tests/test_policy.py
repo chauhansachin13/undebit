@@ -11,13 +11,28 @@ ENGINE = PolicyEngine()
 T0 = datetime(2026, 12, 1, 22, 30, tzinfo=IST)  # 10:30 pm IST on 1 December
 
 
-def facts(rail="UPI", flow="p2p", status=TxnStatus.FAILED_DEBITED, amount=2_400_00, reversed_=0,
-          comp_paid=0, reversal_at=None, **kw):
+def facts(
+    rail="UPI",
+    flow="p2p",
+    status=TxnStatus.FAILED_DEBITED,
+    amount=2_400_00,
+    reversed_=0,
+    comp_paid=0,
+    reversal_at=None,
+    **kw,
+):
     return TxnFacts(
-        txn_id="txn_1", rail=rail, flow=flow, status=status, amount_paise=amount,
+        txn_id="txn_1",
+        rail=rail,
+        flow=flow,
+        status=status,
+        amount_paise=amount,
         debited_paise=0 if status == TxnStatus.FAILED_NOT_DEBITED else amount,
-        reversed_paise=reversed_, compensation_paid_paise=comp_paid, initiated_at=T0,
-        reversal_completed_at=reversal_at, **kw,
+        reversed_paise=reversed_,
+        compensation_paid_paise=comp_paid,
+        initiated_at=T0,
+        reversal_completed_at=reversal_at,
+        **kw,
     )
 
 
@@ -47,7 +62,20 @@ ROWS = [
 def test_pack_has_every_annex_row():
     pack = load_pack()
     assert {r.annex_row for r in pack.rules} == {
-        "1(a)", "2(a)", "2(b)", "2(c)", "3(a)", "4(a)", "4(b)", "5(a)", "5(b)", "6(a)", "7(a)", "7(b)", "8(a)", "8(b)",
+        "1(a)",
+        "2(a)",
+        "2(b)",
+        "2(c)",
+        "3(a)",
+        "4(a)",
+        "4(b)",
+        "5(a)",
+        "5(b)",
+        "6(a)",
+        "7(a)",
+        "7(b)",
+        "8(a)",
+        "8(b)",
     }
     assert pack.compensation_per_day_paise == 100_00
 
@@ -155,8 +183,17 @@ def test_properties(row, amount, reversed_fraction, comp_paid, day):
     reversed_ = int(amount * reversed_fraction)
     full = reversed_ >= amount
     f = TxnFacts(
-        "t", rail, flow, TxnStatus.REVERSED if full else TxnStatus.FAILED_DEBITED, amount, amount, reversed_,
-        comp_paid, T0, reversal_completed_at=at(min(day, 30), 9) if full else None, **extra,
+        "t",
+        rail,
+        flow,
+        TxnStatus.REVERSED if full else TxnStatus.FAILED_DEBITED,
+        amount,
+        amount,
+        reversed_,
+        comp_paid,
+        T0,
+        reversal_completed_at=at(min(day, 30), 9) if full else None,
+        **extra,
     )
     a = ENGINE.assess(f, at(day))
     # never negative, never more than the outstanding debit

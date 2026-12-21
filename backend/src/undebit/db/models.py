@@ -23,7 +23,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
-    type_annotation_map = {dict[str, Any]: JSON, list[Any]: JSON}
+    type_annotation_map = {dict[str, Any]: JSON, list[Any]: JSON}  # noqa: RUF012 (SQLAlchemy reads this class attribute)
 
 
 TS = DateTime(timezone=True)
@@ -87,7 +87,9 @@ class Journal(Base):
     __tablename__ = "journals"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(String(160), unique=True)
-    kind: Mapped[str] = mapped_column(String(30))  # CUSTOMER_DEBIT | RAIL_REVERSAL | REFUND | COMPENSATION | RECOVERY
+    kind: Mapped[str] = mapped_column(
+        String(30)
+    )  # CUSTOMER_DEBIT | RAIL_REVERSAL | REFUND | COMPENSATION | RECOVERY
     txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"), index=True)
     case_id: Mapped[str | None] = mapped_column(String(40), index=True)
     memo: Mapped[str | None] = mapped_column(String(300))
@@ -162,6 +164,7 @@ class Proposal(Base):
     decision: Mapped[str | None] = mapped_column(String(10))
     gate_reasons: Mapped[list[Any]] = mapped_column(JSON, default=list)
     stratum: Mapped[str | None] = mapped_column(String(160))
+    features: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(TS)
 
 

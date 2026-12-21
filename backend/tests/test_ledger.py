@@ -16,8 +16,16 @@ async def seed(session, t0, amount=2_400_00, status=TxnStatus.FAILED_DEBITED):
     await session.flush()
     await ledger.ensure_customer_account(session, "cus_1", "Asha")
     txn = Transaction(
-        id="txn_1", customer_id="cus_1", rail="UPI", flow="p2p", amount_paise=amount, counterparty="Ravi",
-        utr="612345678901", initiated_at=t0, status=status, status_updated_at=t0,
+        id="txn_1",
+        customer_id="cus_1",
+        rail="UPI",
+        flow="p2p",
+        amount_paise=amount,
+        counterparty="Ravi",
+        utr="612345678901",
+        initiated_at=t0,
+        status=status,
+        status_updated_at=t0,
     )
     session.add(txn)
     await session.flush()
@@ -62,7 +70,12 @@ async def test_money_facts_track_partial_and_full_return(db, t0):
         txn = await seed(s, t0)
         await ledger.apply_rail_reversal(s, txn, 1_000_00, "evt_a", t0 + timedelta(days=1))
         m = await ledger.money_facts(s, txn.id)
-        assert (m.debited, m.returned, m.outstanding, m.returned_in_full_at) == (2_400_00, 1_000_00, 1_400_00, None)
+        assert (m.debited, m.returned, m.outstanding, m.returned_in_full_at) == (
+            2_400_00,
+            1_000_00,
+            1_400_00,
+            None,
+        )
         await ledger.apply_rail_reversal(s, txn, 1_400_00, "evt_b", t0 + timedelta(days=2))
         await ledger.pay_compensation(s, txn, 100_00, key="comp:c1", case_id="c1", at=t0 + timedelta(days=2))
         facts = await ledger.facts_for(s, txn)

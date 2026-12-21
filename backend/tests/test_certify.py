@@ -60,8 +60,11 @@ def _kmax(eps: float, alpha: float, n_max: int, rule: str) -> np.ndarray:
             kk = np.minimum(k, n)
             with np.errstate(divide="ignore", invalid="ignore"):
                 le = (
-                    betaln(1 + kk, 1 + n - kk) + np.log(betainc(1 + kk, 1 + n - kk, eps)) - math.log(eps)
-                    - kk * math.log(eps) - (n - kk) * math.log1p(-eps)
+                    betaln(1 + kk, 1 + n - kk)
+                    + np.log(betainc(1 + kk, 1 + n - kk, eps))
+                    - math.log(eps)
+                    - kk * math.log(eps)
+                    - (n - kk) * math.log1p(-eps)
                 )
             ok = (le >= target) & (k <= n)
         out = np.where(ok, k, out)

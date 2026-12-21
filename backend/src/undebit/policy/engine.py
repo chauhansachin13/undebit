@@ -178,7 +178,12 @@ class Assessment:
         d["deadline"] = self.deadline.isoformat() if self.deadline else None
         d["as_of"] = self.as_of.isoformat()
         d["recommended"] = [
-            {"action": a.action.value, "amount_paise": a.amount_paise, "amount": rupees(a.amount_paise), "reason": a.reason}
+            {
+                "action": a.action.value,
+                "amount_paise": a.amount_paise,
+                "amount": rupees(a.amount_paise),
+                "reason": a.reason,
+            }
             for a in self.recommended
         ]
         d["refund_due"] = rupees(self.refund_due_paise)
@@ -193,7 +198,9 @@ class PolicyEngine:
     def resolve_rule(self, facts: TxnFacts) -> Rule | None:
         rule = self.pack.match(facts.rail, facts.flow, mandate_revoked=facts.mandate_revoked)
         if rule is not None and rule.delegate:
-            rule = self.pack.match(facts.underlying_rail, facts.underlying_flow, mandate_revoked=facts.mandate_revoked)
+            rule = self.pack.match(
+                facts.underlying_rail, facts.underlying_flow, mandate_revoked=facts.mandate_revoked
+            )
         return rule
 
     def assess(self, facts: TxnFacts, now: datetime) -> Assessment:

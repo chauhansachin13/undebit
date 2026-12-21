@@ -33,7 +33,12 @@ def log_e_value(k: float, n: float, eps: float, a: float = 1.0, b: float = 1.0) 
         post_mass = float(np.log(betainc(a + k, b + n - k, eps)))
         prior_mass = math.log(float(betainc(a, b, eps)))
     return float(
-        betaln(a + k, b + n - k) - betaln(a, b) + post_mass - prior_mass - k * math.log(eps) - (n - k) * math.log1p(-eps)
+        betaln(a + k, b + n - k)
+        - betaln(a, b)
+        + post_mass
+        - prior_mass
+        - k * math.log(eps)
+        - (n - k) * math.log1p(-eps)
     )
 
 
@@ -48,7 +53,13 @@ def log_e_value_above(k: float, n: float, eps: float) -> float:
         raise ValueError("need 0 <= k <= n")
     with np.errstate(divide="ignore"):
         upper_mass = float(np.log1p(-betainc(k + 1, n - k + 1, eps)))
-    return float(betaln(k + 1, n - k + 1) + upper_mass - math.log1p(-eps) - k * math.log(eps) - (n - k) * math.log1p(-eps))
+    return float(
+        betaln(k + 1, n - k + 1)
+        + upper_mass
+        - math.log1p(-eps)
+        - k * math.log(eps)
+        - (n - k) * math.log1p(-eps)
+    )
 
 
 def certified(k: int, n: int, eps: float, alpha: float) -> bool:

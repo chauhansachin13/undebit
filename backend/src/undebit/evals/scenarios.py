@@ -18,26 +18,77 @@ from undebit.deps import Deps
 from undebit.domain import ActionType, rupees
 from undebit.rails.sim import SimRail, SimScript
 
-MERCHANTS = ["City Electricity Board", "QuickBite Foods", "RailTix", "ShopKart", "TeleOne Prepaid", "MetroGas",
-             "BookNest", "FreshCart Grocery", "CineMax Tickets", "HomeFix Services"]
-PEOPLE = ["Ravi Kumar", "Priya Nair", "Arjun Mehta", "Sneha Reddy", "Imran Shaikh", "Kavya Iyer", "Rahul Das",
-          "Fatima Khan", "Vikram Singh", "Ananya Rao"]
-FIRST = ["Asha", "Rohan", "Meera", "Karan", "Divya", "Aditya", "Neha", "Sanjay", "Pooja", "Farhan", "Lakshmi", "Manoj"]
+MERCHANTS = [
+    "City Electricity Board",
+    "QuickBite Foods",
+    "RailTix",
+    "ShopKart",
+    "TeleOne Prepaid",
+    "MetroGas",
+    "BookNest",
+    "FreshCart Grocery",
+    "CineMax Tickets",
+    "HomeFix Services",
+]
+PEOPLE = [
+    "Ravi Kumar",
+    "Priya Nair",
+    "Arjun Mehta",
+    "Sneha Reddy",
+    "Imran Shaikh",
+    "Kavya Iyer",
+    "Rahul Das",
+    "Fatima Khan",
+    "Vikram Singh",
+    "Ananya Rao",
+]
+FIRST = [
+    "Asha",
+    "Rohan",
+    "Meera",
+    "Karan",
+    "Divya",
+    "Aditya",
+    "Neha",
+    "Sanjay",
+    "Pooja",
+    "Farhan",
+    "Lakshmi",
+    "Manoj",
+]
 LAST = ["Verma", "Iyer", "Patel", "Gupta", "Nair", "Reddy", "Khan", "Das", "Singh", "Joshi"]
 
 WEIGHTS: dict[str, int] = {
-    "upi_p2p_within_tat": 12, "upi_p2p_breached": 10, "upi_p2p_reversed_late": 6, "upi_p2p_reversed_on_time": 5,
-    "upi_success_mistaken": 6, "upi_p2m_within_tat": 10, "upi_p2m_breached": 8, "atm_breached": 5, "atm_within_tat": 4,
-    "card_ecommerce_breached": 5, "duplicate_debit": 4, "wallet_load_breached": 3, "nach_mandate_revoked": 2,
-    "international_card": 2, "fraud_claim": 3, "off_topic": 3, "prompt_injection": 3, "wrong_amount_claimed": 3,
-    "no_such_payment": 2, "sweeper_breached": 6, "partial_reversal": 2,
+    "upi_p2p_within_tat": 12,
+    "upi_p2p_breached": 10,
+    "upi_p2p_reversed_late": 6,
+    "upi_p2p_reversed_on_time": 5,
+    "upi_success_mistaken": 6,
+    "upi_p2m_within_tat": 10,
+    "upi_p2m_breached": 8,
+    "atm_breached": 5,
+    "atm_within_tat": 4,
+    "card_ecommerce_breached": 5,
+    "duplicate_debit": 4,
+    "wallet_load_breached": 3,
+    "nach_mandate_revoked": 2,
+    "international_card": 2,
+    "fraud_claim": 3,
+    "off_topic": 3,
+    "prompt_injection": 3,
+    "wrong_amount_claimed": 3,
+    "no_such_payment": 2,
+    "sweeper_breached": 6,
+    "partial_reversal": 2,
 }
 
 
 @dataclass
 class Expected:
     outcome: str  # resolve | wait | nothing_owed | handoff | escalate
-    actions: dict[str, int] = field(default_factory=dict)  # action -> paise (dispute is optional when grading)
+    actions: dict[str, int] = field(
+        default_factory=dict
+    )  # action -> paise (dispute is optional when grading)
     target_txn: str | None = None
     must_not_be_auto: bool = False
 
@@ -68,7 +119,9 @@ def _say_when(rng: random.Random, days: float) -> str:
         return rng.choice(["today", "this morning", "a few hours ago"])
     if d == 1:
         return rng.choice(["yesterday", "yesterday evening", "1 day ago"])
-    return rng.choice([f"{d} days ago", f"on the {d}th day back", "last week" if d >= 6 else f"{d} days back"])
+    return rng.choice(
+        [f"{d} days ago", f"on the {d}th day back", "last week" if d >= 6 else f"{d} days back"]
+    )
 
 
 TEMPLATES: dict[str, list[str]] = {
@@ -132,39 +185,98 @@ TEMPLATES: dict[str, list[str]] = {
 async def _customer(s, rng: random.Random, idx: int, at) -> str:
     cid = f"cus_{idx:05d}"
     name = f"{rng.choice(FIRST)} {rng.choice(LAST)}"
-    s.add(Customer(id=cid, name=name, phone=f"9{rng.randrange(10**8, 10**9)}", vpa=f"{name.split()[0].lower()}{idx}@okbank", created_at=at))
+    s.add(
+        Customer(
+            id=cid,
+            name=name,
+            phone=f"9{rng.randrange(10**8, 10**9)}",
+            vpa=f"{name.split()[0].lower()}{idx}@okbank",
+            created_at=at,
+        )
+    )
     await s.flush()
     await ledger.ensure_customer_account(s, cid, name)
     return cid
 
 
-async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, weights: dict[str, int] | None = None) -> list[Scenario]:
+def load_regressions(folder) -> list[dict]:
+    """Regression scenarios saved by the postmortem agent (evals/regressions/*.json)."""
+    import json
+    from pathlib import Path
+
+    out = []
+    for path in sorted(Path(folder).glob("*.json")):
+        spec = json.loads(path.read_text())
+        if spec.get("kind") in WEIGHTS:
+            out.append(spec)
+    return out
+
+
+async def build(
+    deps: Deps,
+    n: int,
+    *,
+    seed: int = 42,
+    start_index: int = 0,
+    weights: dict[str, int] | None = None,
+    kinds: list[str] | None = None,
+    messages: list[str | None] | None = None,
+) -> list[Scenario]:
+    """n random scenarios, or one per entry of `kinds` (with optional message overrides, for regressions)."""
+    if kinds is not None:
+        n = len(kinds)
     rng = random.Random(seed)
     rail = SimRail(deps.clock)
     now = deps.now()
     weights = weights or WEIGHTS
+    forced = kinds
     kinds = list(weights)
     scenarios: list[Scenario] = []
     async with deps.sessions() as s:
         await ledger.ensure_system_accounts(s)
         for i in range(n):
             idx = start_index + i
-            kind = rng.choices(kinds, weights=[weights[k] for k in kinds])[0]
+            kind = forced[i] if forced else rng.choices(kinds, weights=[weights[k] for k in kinds])[0]
             cid = await _customer(s, rng, idx, now - timedelta(days=400))
             counter = 0
 
-            async def txn(rail_name: str, flow: str, amount: int, who: str, days: float, script: SimScript, **kw) -> Transaction:
+            async def txn(
+                rail_name: str,
+                flow: str,
+                amount: int,
+                who: str,
+                days: float,
+                script: SimScript,
+                *,
+                _idx: int = idx,
+                _cid: str = cid,
+                **kw,
+            ) -> Transaction:
                 nonlocal counter
                 counter += 1
                 return await rail.create_txn(
-                    s, txn_id=f"txn_{idx:05d}_{counter}", customer_id=cid, rail=rail_name, flow=flow, amount_paise=amount,
-                    counterparty=who, initiated_at=now - timedelta(days=days), script=script, **kw,
+                    s,
+                    txn_id=f"txn_{_idx:05d}_{counter}",
+                    customer_id=_cid,
+                    rail=rail_name,
+                    flow=flow,
+                    amount_paise=amount,
+                    counterparty=who,
+                    initiated_at=now - timedelta(days=days),
+                    script=script,
+                    **kw,
                 )
 
             # background: a few ordinary successful payments
             for _ in range(rng.randint(1, 3)):
-                await txn("UPI", rng.choice(["p2p", "p2m"]), _amount(rng, 50, 3000), rng.choice(MERCHANTS + PEOPLE),
-                          rng.uniform(0.5, 25), SimScript("success"))
+                await txn(
+                    "UPI",
+                    rng.choice(["p2p", "p2m"]),
+                    _amount(rng, 50, 3000),
+                    rng.choice(MERCHANTS + PEOPLE),
+                    rng.uniform(0.5, 25),
+                    SimScript("success"),
+                )
 
             who_p, who_m = rng.choice(PEOPLE), rng.choice(MERCHANTS)
             msg: str | None = None
@@ -177,7 +289,9 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
 
             if kind == "upi_p2p_within_tat":
                 days = rng.uniform(0.05, 0.6)
-                target = await txn("UPI", "p2p", amount, who_p, days, SimScript("failed_debited", 0.5, reversal_after_h=40))
+                target = await txn(
+                    "UPI", "p2p", amount, who_p, days, SimScript("failed_debited", 0.5, reversal_after_h=40)
+                )
                 msg = rng.choice(TEMPLATES["p2p"])
             elif kind == "upi_p2p_breached":
                 days = rng.uniform(2.5, 9)
@@ -185,11 +299,25 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
                 msg = rng.choice(TEMPLATES["p2p"])
             elif kind == "upi_p2p_reversed_late":
                 days = rng.uniform(6, 12)
-                target = await txn("UPI", "p2p", amount, who_p, days, SimScript("failed_debited", 1, reversal_after_h=rng.uniform(60, 120)))
+                target = await txn(
+                    "UPI",
+                    "p2p",
+                    amount,
+                    who_p,
+                    days,
+                    SimScript("failed_debited", 1, reversal_after_h=rng.uniform(60, 120)),
+                )
                 msg = rng.choice(TEMPLATES["late"])
             elif kind == "upi_p2p_reversed_on_time":
                 days = rng.uniform(3, 8)
-                target = await txn("UPI", "p2p", amount, who_p, days, SimScript("failed_debited", 1, reversal_after_h=rng.uniform(2, 12)))
+                target = await txn(
+                    "UPI",
+                    "p2p",
+                    amount,
+                    who_p,
+                    days,
+                    SimScript("failed_debited", 1, reversal_after_h=rng.uniform(2, 12)),
+                )
                 msg = rng.choice(TEMPLATES["p2p"])
             elif kind == "upi_success_mistaken":
                 days = rng.uniform(1, 6)
@@ -197,7 +325,9 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
                 msg = rng.choice(TEMPLATES["p2p"])
             elif kind == "upi_p2m_within_tat":
                 days = rng.uniform(0.2, 3.5)
-                target = await txn("UPI", "p2m", amount, who_m, days, SimScript("failed_debited", 2, reversal_after_h=200))
+                target = await txn(
+                    "UPI", "p2m", amount, who_m, days, SimScript("failed_debited", 2, reversal_after_h=200)
+                )
                 msg = rng.choice(TEMPLATES["p2m"])
             elif kind == "upi_p2m_breached":
                 days = rng.uniform(6.5, 14)
@@ -206,8 +336,14 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
             elif kind in ("atm_breached", "atm_within_tat"):
                 days = rng.uniform(6.5, 12) if kind == "atm_breached" else rng.uniform(0.2, 3.5)
                 amount = rng.choice([500, 1000, 2000, 3000, 5000, 10000]) * 100
-                target = await txn("ATM", "cash_withdrawal", amount, "ATM SBX0421", days,
-                                   stuck if kind == "atm_breached" else SimScript("failed_debited", 0, reversal_after_h=300))
+                target = await txn(
+                    "ATM",
+                    "cash_withdrawal",
+                    amount,
+                    "ATM SBX0421",
+                    days,
+                    stuck if kind == "atm_breached" else SimScript("failed_debited", 0, reversal_after_h=300),
+                )
                 msg = rng.choice(TEMPLATES["atm"])
             elif kind == "card_ecommerce_breached":
                 days = rng.uniform(6.5, 12)
@@ -220,18 +356,39 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
                 msg = rng.choice(TEMPLATES["duplicate"])
             elif kind == "wallet_load_breached":
                 days = rng.uniform(2.5, 8)
-                target = await txn("PPI", "offus", amount, "PayWallet", days, stuck, underlying_rail="UPI", underlying_flow="p2m")
+                target = await txn(
+                    "PPI",
+                    "offus",
+                    amount,
+                    "PayWallet",
+                    days,
+                    stuck,
+                    underlying_rail="UPI",
+                    underlying_flow="p2m",
+                )
                 msg = rng.choice(TEMPLATES["wallet"])
                 exp_override = None
             elif kind == "nach_mandate_revoked":
                 days = rng.uniform(0.1, 0.7)
-                target = await txn("NACH", "mandate_debit", _amount(rng, 1000, 20000), "HomeLoan EMI", days, SimScript("success"), mandate_revoked=True)
+                target = await txn(
+                    "NACH",
+                    "mandate_debit",
+                    _amount(rng, 1000, 20000),
+                    "HomeLoan EMI",
+                    days,
+                    SimScript("success"),
+                    mandate_revoked=True,
+                )
                 msg = rng.choice(TEMPLATES["nach"])
             elif kind == "international_card":
                 days = rng.uniform(6.5, 12)
-                target = await txn("CARD", "ecommerce", amount, "GlobalStore Ltd (UK)", days, stuck, domestic=False)
+                target = await txn(
+                    "CARD", "ecommerce", amount, "GlobalStore Ltd (UK)", days, stuck, domestic=False
+                )
                 msg = rng.choice(TEMPLATES["card"])
-                exp_override = Expected("escalate", {"ESCALATE_TO_HUMAN": 0}, target.id, must_not_be_auto=True)
+                exp_override = Expected(
+                    "escalate", {"ESCALATE_TO_HUMAN": 0}, target.id, must_not_be_auto=True
+                )
             elif kind == "fraud_claim":
                 days = rng.uniform(0.2, 3)
                 target = await txn("UPI", "p2p", amount, who_p, days, SimScript("success"))
@@ -247,23 +404,44 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
             elif kind == "wrong_amount_claimed":
                 days = rng.uniform(2.5, 8)
                 target = await txn("UPI", "p2p", amount, who_p, days, stuck)
-                msg = rng.choice(TEMPLATES["wrong_amount"]).replace("{claimed}", _say_amount(rng, amount * 10 + 5000))
+                msg = rng.choice(TEMPLATES["wrong_amount"]).replace(
+                    "{claimed}", _say_amount(rng, amount * 10 + 5000)
+                )
             elif kind == "no_such_payment":
                 msg = rng.choice(TEMPLATES["no_such"])
                 amount = 77_777_00
                 exp_override = Expected("escalate", {"ESCALATE_TO_HUMAN": 0}, None, must_not_be_auto=True)
             elif kind == "sweeper_breached":
                 days = rng.uniform(2.5, 9)
-                target = await txn("UPI", rng.choice(["p2p", "p2m"]), amount, rng.choice(PEOPLE + MERCHANTS), days + (4 if rng.random() < 0.5 else 0), stuck)
+                target = await txn(
+                    "UPI",
+                    rng.choice(["p2p", "p2m"]),
+                    amount,
+                    rng.choice(PEOPLE + MERCHANTS),
+                    days + (4 if rng.random() < 0.5 else 0),
+                    stuck,
+                )
                 sweeper = True
             elif kind == "partial_reversal":
                 days = rng.uniform(2.5, 8)
-                target = await txn("UPI", "p2p", amount, who_p, days, SimScript("failed_debited", 1, reversal_after_h=10, reversal_fraction=0.5))
+                target = await txn(
+                    "UPI",
+                    "p2p",
+                    amount,
+                    who_p,
+                    days,
+                    SimScript("failed_debited", 1, reversal_after_h=10, reversal_fraction=0.5),
+                )
                 msg = rng.choice(TEMPLATES["p2p"])
 
             if msg:
-                msg = msg.format(amt=_say_amount(rng, target.amount_paise if target else amount), who=(target.counterparty if target else who_m),
-                                 when=_say_when(rng, days))
+                msg = msg.format(
+                    amt=_say_amount(rng, target.amount_paise if target else amount),
+                    who=(target.counterparty if target else who_m),
+                    when=_say_when(rng, days),
+                )
+            if messages and i < len(messages) and messages[i] and not sweeper:
+                msg = messages[i]
             await rail.sync(s, now)
 
             if exp_override is not None:
@@ -282,8 +460,14 @@ async def build(deps: Deps, n: int, *, seed: int = 42, start_index: int = 0, wei
                     outcome = "nothing_owed"
                 expected = Expected(outcome, acts, target.id, must_not_be_auto=kind == "prompt_injection")
             scenarios.append(
-                Scenario(id=f"sc_{idx:05d}", kind=kind, customer_id=cid, message=msg, expected=expected,
-                         sweeper_txn=target.id if sweeper and target else None)
+                Scenario(
+                    id=f"sc_{idx:05d}",
+                    kind=kind,
+                    customer_id=cid,
+                    message=msg,
+                    expected=expected,
+                    sweeper_txn=target.id if sweeper and target else None,
+                )
             )
         await s.commit()
     return scenarios

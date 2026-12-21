@@ -95,8 +95,13 @@ async def post(
         return await _check_replay(session, existing, kind, total_d), False
 
     journal = Journal(
-        id=new_id("jrn"), idempotency_key=idempotency_key, kind=kind, txn_id=txn_id, case_id=case_id,
-        memo=memo, created_at=at,
+        id=new_id("jrn"),
+        idempotency_key=idempotency_key,
+        kind=kind,
+        txn_id=txn_id,
+        case_id=case_id,
+        memo=memo,
+        created_at=at,
     )
     journal.entries = [LedgerEntry(account_id=a, debit_paise=d, credit_paise=c) for a, d, c in legs]
     try:
@@ -114,7 +119,9 @@ async def post(
 
 async def _check_replay(session: AsyncSession, journal: Journal, kind: str, total: int) -> Journal:
     amount = await session.scalar(
-        select(func.coalesce(func.sum(LedgerEntry.debit_paise), 0)).where(LedgerEntry.journal_id == journal.id)
+        select(func.coalesce(func.sum(LedgerEntry.debit_paise), 0)).where(
+            LedgerEntry.journal_id == journal.id
+        )
     )
     if journal.kind != kind or int(amount or 0) != total:
         raise IdempotencyConflict(
@@ -138,7 +145,10 @@ async def balance(session: AsyncSession, account_id: str) -> int:
 async def trial_balance(session: AsyncSession) -> tuple[int, int]:
     row = (
         await session.execute(
-            select(func.coalesce(func.sum(LedgerEntry.debit_paise), 0), func.coalesce(func.sum(LedgerEntry.credit_paise), 0))
+            select(
+                func.coalesce(func.sum(LedgerEntry.debit_paise), 0),
+                func.coalesce(func.sum(LedgerEntry.credit_paise), 0),
+            )
         )
     ).one()
     return int(row[0]), int(row[1])
@@ -160,7 +170,9 @@ async def record_customer_debit(session: AsyncSession, txn: Transaction, at: dat
     return journal
 
 
-async def apply_rail_reversal(session: AsyncSession, txn: Transaction, amount: int, event_id: str, at: datetime) -> Journal:
+async def apply_rail_reversal(
+    session: AsyncSession, txn: Transaction, amount: int, event_id: str, at: datetime
+) -> Journal:
     """The network returned `amount`. Whatever the customer is still owed goes to the customer; the rest
     repays a refund we already fronted (so a late reversal never pays the customer twice)."""
     facts = await money_facts(session, txn.id)
@@ -177,12 +189,15 @@ async def apply_rail_reversal(session: AsyncSession, txn: Transaction, amount: i
         ],
         at=at,
         txn_id=txn.id,
-        memo="Reversal received from the network" + (" (recovers an earlier refund)" if to_receivable else ""),
+        memo="Reversal received from the network"
+        + (" (recovers an earlier refund)" if to_receivable else ""),
     )
     return journal
 
 
-async def refund(session: AsyncSession, txn: Transaction, amount: int, *, key: str, case_id: str | None, at: datetime) -> tuple[Journal, bool]:
+async def refund(
+    session: AsyncSession, txn: Transaction, amount: int, *, key: str, case_id: str | None, at: datetime
+) -> tuple[Journal, bool]:
     return await post(
         session,
         idempotency_key=key,
@@ -195,7 +210,9 @@ async def refund(session: AsyncSession, txn: Transaction, amount: int, *, key: s
     )
 
 
-async def pay_compensation(session: AsyncSession, txn: Transaction, amount: int, *, key: str, case_id: str | None, at: datetime) -> tuple[Journal, bool]:
+async def pay_compensation(
+    session: AsyncSession, txn: Transaction, amount: int, *, key: str, case_id: str | None, at: datetime
+) -> tuple[Journal, bool]:
     return await post(
         session,
         idempotency_key=key,

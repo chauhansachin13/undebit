@@ -66,7 +66,9 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
 
     if provider == "openai":
         name = settings.llm_model or "gpt-5.2"
-        return ChatOpenAI(model=name, timeout=settings.llm_timeout_s, max_retries=2, use_responses_api=False), f"openai:{name}"
+        return ChatOpenAI(
+            model=name, timeout=settings.llm_timeout_s, max_retries=2, use_responses_api=False
+        ), f"openai:{name}"
 
     preset = PRESETS.get(settings.llm_preset or "") if settings.llm_preset else None
     base_url = settings.llm_base_url or (preset.base_url if preset else None)

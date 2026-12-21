@@ -32,8 +32,16 @@ def make(db, intent_model, *, chaos=0.0, **overrides):
     settings = Settings(chaos_rate=chaos, audit_rate=overrides.pop("audit_rate", 0.0), **overrides)
     clock = SimClock(NOW)
     llm = make_scripted_model(chaos, seed=5)
-    deps = Deps(settings=settings, sessions=db, clock=clock, rail=SimRail(clock), policy=PolicyEngine(),
-                intent=intent_model, llm=llm, llm_label=llm.model_name)
+    deps = Deps(
+        settings=settings,
+        sessions=db,
+        clock=clock,
+        rail=SimRail(clock),
+        policy=PolicyEngine(),
+        intent=intent_model,
+        llm=llm,
+        llm_label=llm.model_name,
+    )
     return deps, CaseRunner(deps, build_graph(deps, InMemorySaver()))
 
 
@@ -67,11 +75,9 @@ async def test_certified_stratum_runs_autonomously_but_injection_still_needs_a_p
     weights.update(upi_p2p_breached=1, prompt_injection=1)
     scs = await scenarios.build(deps, 24, seed=21, weights=weights)
     async with db() as s:  # pretend these strata already earned their certificates
-        for sc in scs:
-            for band in ("<=2k", "<=10k", "<=1L"):
-                key = f"upi.p2p_not_credited|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|{band}"
-                if await s.get(Stratum, key) is None:
-                    s.add(Stratum(key=key, n=500, k=0, certified=True, revoked=False))
+        for band in ("<=2k", "<=10k", "<=1L"):
+            key = f"upi.p2p_not_credited|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|{band}"
+            s.add(Stratum(key=key, n=500, k=0, certified=True, revoked=False))
         await s.commit()
     report = await harness.run(deps, runner, scs, label="test-certified")
     autos = [r for r in report.results if r.decision == "AUTO"]

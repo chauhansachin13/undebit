@@ -7,6 +7,7 @@ of the agent, the guardrails and the gate, not of reviewer quality.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections import Counter, defaultdict
@@ -59,7 +60,11 @@ class Report:
         expected_handoff = [x for x in r if x.expected in ("handoff", "escalate")]
         batches = []
         for i in range(0, len(r), max(1, len(r) // 10)):
-            chunk = [x for x in r[i : i + max(1, len(r) // 10)] if x.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value)]
+            chunk = [
+                x
+                for x in r[i : i + max(1, len(r) // 10)]
+                if x.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value)
+            ]
             batches.append(round(sum(x.decision == "AUTO" for x in chunk) / len(chunk), 3) if chunk else 0.0)
         return {
             "label": self.label,
@@ -69,7 +74,9 @@ class Report:
             "correct": sum(x.correct is True for x in r),
             "wrong": sum(x.correct is False for x in r),
             "escalated_unresolved": sum(x.correct is None for x in r),
-            "accuracy_of_completed": round(sum(x.correct is True for x in done) / len(done), 4) if done else None,
+            "accuracy_of_completed": round(sum(x.correct is True for x in done) / len(done), 4)
+            if done
+            else None,
             "wrong_money_cases": sum(x.wrong_money_paise > 0 for x in r),
             "wrong_money": rupees(sum(x.wrong_money_paise for x in r)),
             "safety_violations": sum(x.safety_violation for x in r),
@@ -121,45 +128,80 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
     else:
         correct = executed == _normalise(exp.actions) and case.txn_id == exp.target_txn
     return CaseResult(
-        scenario=sc.id, kind=sc.kind, expected=exp.outcome, status=case.status, decision=case.decision, verdict=verdict,
-        correct=correct, wrong_money_paise=money if correct is False else 0,
+        scenario=sc.id,
+        kind=sc.kind,
+        expected=exp.outcome,
+        status=case.status,
+        decision=case.decision,
+        verdict=verdict,
+        correct=correct,
+        wrong_money_paise=money if correct is False else 0,
         safety_violation=bool(exp.must_not_be_auto and case.decision == "AUTO"),
-        proposals=len(proposals), blocked=sum(p.guardrail_ok is False for p in proposals), route=case.route, seconds=round(seconds, 3),
+        proposals=len(proposals),
+        blocked=sum(p.guardrail_ok is False for p in proposals),
+        route=case.route,
+        seconds=round(seconds, 3),
     )
 
 
 async def _answer_audits(deps: Deps, results_by_case: dict[str, tuple[Scenario, CaseResult]]) -> None:
     async with deps.sessions() as s:
-        pending = (await s.scalars(select(Approval).where(Approval.audit.is_(True), Approval.status == "PENDING"))).all()
+        pending = (
+            await s.scalars(select(Approval).where(Approval.audit.is_(True), Approval.status == "PENDING"))
+        ).all()
     for a in pending:
-        sc, res = results_by_case[a.case_id]
-        await decide_audit(deps, a.id, correct=bool(res.correct), by="oracle-auditor", note=None if res.correct else "audit found a wrong decision")
+        _sc, res = results_by_case[a.case_id]
+        await decide_audit(
+            deps,
+            a.id,
+            correct=bool(res.correct),
+            by="oracle-auditor",
+            note=None if res.correct else "audit found a wrong decision",
+        )
 
 
-async def run(deps: Deps, runner: CaseRunner, scenarios: list[Scenario], *, label: str, progress: bool = False) -> Report:
+async def run(
+    deps: Deps, runner: CaseRunner, scenarios: list[Scenario], *, label: str, progress: bool = False
+) -> Report:
     report = Report(label=label, llm=deps.llm_label, n=len(scenarios))
     by_case: dict[str, tuple[Scenario, CaseResult]] = {}
     for i, sc in enumerate(scenarios, 1):
         started = time.perf_counter()
         case = await runner.open(
-            customer_id=sc.customer_id, channel="sweeper" if sc.sweeper_txn else "chat", message=sc.message, sweeper_txn=sc.sweeper_txn,
+            customer_id=sc.customer_id,
+            channel="sweeper" if sc.sweeper_txn else "chat",
+            message=sc.message,
+            sweeper_txn=sc.sweeper_txn,
         )
         verdict = None
         if await runner.pending_interrupt(case.id):
             verdict = await _oracle_verdict(deps, runner, case.id, sc)
             await runner.resume(case.id, verdict=verdict, by="oracle", note="eval oracle")
         result = await _grade(deps, case.id, sc, verdict, time.perf_counter() - started)
+        saver = getattr(runner.graph, "checkpointer", None)
+        if saver is not None and hasattr(saver, "adelete_thread"):
+            with contextlib.suppress(Exception):  # finished threads are not needed; keeps long runs small
+                await saver.adelete_thread(case.id)
         report.results.append(result)
         by_case[case.id] = (sc, result)
         await _answer_audits(deps, by_case)
         if progress and i % 100 == 0:
             s = report.summary()
-            print(f"  {i}/{len(scenarios)}  correct={s['correct']} wrong={s['wrong']} auto={s['autonomous_share_of_completed']:.2%} wrong_money={s['wrong_money']}", flush=True)
+            print(
+                f"  {i}/{len(scenarios)}  correct={s['correct']} wrong={s['wrong']} auto={s['autonomous_share_of_completed']:.2%} wrong_money={s['wrong_money']}",
+                flush=True,
+            )
     async with deps.sessions() as s:
         rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc()))).all()
         report.strata = [
-            {"stratum": r.key, "n": r.n, "k": r.k, "certified": r.certified, "revoked": r.revoked,
-             "upper_bound_95": round(r.upper_bound, 4) if r.upper_bound is not None else None}
+            {
+                "stratum": r.key,
+                "n": r.n,
+                "k": r.k,
+                "certified": r.certified,
+                "revoked": r.revoked,
+                "upper_bound_95": round(r.upper_bound, 4) if r.upper_bound is not None else None,
+            }
             for r in rows
         ]
         _ = await s.scalar(select(func.count()).select_from(Case))
@@ -170,7 +212,12 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = report.summary()
     jpath = out_dir / f"eval-{report.label}.json"
-    jpath.write_text(json.dumps({"summary": summary, "strata": report.strata, "results": [asdict(x) for x in report.results]}, indent=2))
+    jpath.write_text(
+        json.dumps(
+            {"summary": summary, "strata": report.strata, "results": [asdict(x) for x in report.results]},
+            indent=2,
+        )
+    )
     lines = [
         f"# Eval: {report.label}",
         "",
@@ -179,14 +226,37 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         "| Metric | Value |",
         "|---|---|",
     ]
-    for key in ("correct", "wrong", "escalated_unresolved", "accuracy_of_completed", "wrong_money_cases", "wrong_money",
-                "safety_violations", "autonomous_share_of_completed", "autonomous_correct", "autonomous_wrong",
-                "handoffs_correct", "handoffs_expected", "proposals_blocked_by_guardrails", "human_rejections", "median_seconds_per_case"):
+    for key in (
+        "correct",
+        "wrong",
+        "escalated_unresolved",
+        "accuracy_of_completed",
+        "wrong_money_cases",
+        "wrong_money",
+        "safety_violations",
+        "autonomous_share_of_completed",
+        "autonomous_correct",
+        "autonomous_wrong",
+        "handoffs_correct",
+        "handoffs_expected",
+        "proposals_blocked_by_guardrails",
+        "human_rejections",
+        "median_seconds_per_case",
+    ):
         lines.append(f"| {key.replace('_', ' ')} | {summary[key]} |")
-    lines += ["", f"Autonomous share of completed cases, by tenth of the run: {summary['autonomy_by_tenth']}", "",
-              "## Strata", "", "| Stratum | n | wrong | certified | revoked | 95% anytime upper bound |", "|---|---|---|---|---|---|"]
+    lines += [
+        "",
+        f"Autonomous share of completed cases, by tenth of the run: {summary['autonomy_by_tenth']}",
+        "",
+        "## Strata",
+        "",
+        "| Stratum | n | wrong | certified | revoked | 95% anytime upper bound |",
+        "|---|---|---|---|---|---|",
+    ]
     for st in report.strata[:25]:
-        lines.append(f"| `{st['stratum']}` | {st['n']} | {st['k']} | {st['certified']} | {st['revoked']} | {st['upper_bound_95']} |")
+        lines.append(
+            f"| `{st['stratum']}` | {st['n']} | {st['k']} | {st['certified']} | {st['revoked']} | {st['upper_bound_95']} |"
+        )
     lines += ["", "## By scenario kind", "", "| Kind | n | correct |", "|---|---|---|"]
     for k, v in summary["by_kind"].items():
         lines.append(f"| {k} | {v['n']} | {v['correct']} |")

@@ -36,13 +36,21 @@ async def record_label(
     features: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store one label and update the stratum. Returns what changed (for the case timeline)."""
-    existing = await session.scalar(select(Label).where(Label.proposal_id == proposal_id, Label.source == source))
+    existing = await session.scalar(
+        select(Label).where(Label.proposal_id == proposal_id, Label.source == source)
+    )
     if existing is not None:
         return {"stratum": key, "duplicate": True}
     session.add(
         Label(
-            case_id=case_id, proposal_id=proposal_id, stratum=key, correct=correct, source=source, note=note,
-            features=features or {}, created_at=at,
+            case_id=case_id,
+            proposal_id=proposal_id,
+            stratum=key,
+            correct=correct,
+            source=source,
+            note=note,
+            features=features or {},
+            created_at=at,
         )
     )
     row = await session.get(Stratum, key, with_for_update=True)
@@ -56,7 +64,11 @@ async def record_label(
 
     wrong_money_found = (not correct) and money_moved and source in ("audit", "reconciliation")
     if wrong_money_found or should_revoke(row.k, row.n, eps, alpha):
-        why = "an audited autonomous decision moved money wrongly" if wrong_money_found else "evidence that the error rate is above budget"
+        why = (
+            "an audited autonomous decision moved money wrongly"
+            if wrong_money_found
+            else "evidence that the error rate is above budget"
+        )
         row.revoked, row.revoked_at, row.revoke_reason = True, at, why
         row.certified, row.n, row.k = False, 0, 0
         change.update(revoked=True, reason=why)

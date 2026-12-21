@@ -17,7 +17,9 @@ from undebit.policy import Assessment, RecommendedAction
 
 HARD_CEILING_PAISE = 1_00_000_00  # no automated money movement above Rs 1 lakh, ever
 
-_AMOUNT = re.compile(r"(?:₹|\bRs\.?|\bINR)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|inr\b)", re.I)
+_AMOUNT = re.compile(
+    r"(?:₹|\bRs\.?|\bINR)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|inr\b)", re.I
+)
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,9 @@ def check_proposal(
 
     safe_message = mask_text(proposal.customer_message or "")
     if safe_message != (proposal.customer_message or ""):
-        findings.append(Finding("message_personal_data", "warn", "Personal data in the customer message was masked."))
+        findings.append(
+            Finding("message_personal_data", "warn", "Personal data in the customer message was masked.")
+        )
 
     if set(types) == {ActionType.ESCALATE_TO_HUMAN}:
         return GuardrailResult(
@@ -104,7 +108,10 @@ def check_proposal(
         block("no_transaction", "Actions need a transaction that was looked up and assessed.")
         return GuardrailResult(False, tuple(findings), (), safe_message)
     if assessment.txn_id != proposal.txn_id:
-        block("assessment_mismatch", f"The proposal is for {proposal.txn_id} but the assessment is for {assessment.txn_id}.")
+        block(
+            "assessment_mismatch",
+            f"The proposal is for {proposal.txn_id} but the assessment is for {assessment.txn_id}.",
+        )
     if not txn_owned_by_customer:
         block("not_customers_transaction", "This transaction does not belong to the customer on the case.")
 
@@ -127,7 +134,10 @@ def check_proposal(
                     f"{a.action.value} proposes {rupees(a.amount_paise)} but the policy computes {rupees(expected)}.",
                 )
             if expected > ceiling_paise:
-                block("over_ceiling", f"{rupees(expected)} is above the automation ceiling of {rupees(ceiling_paise)}.")
+                block(
+                    "over_ceiling",
+                    f"{rupees(expected)} is above the automation ceiling of {rupees(ceiling_paise)}.",
+                )
         elif a.amount_paise not in (0, expected):
             block("amount_on_non_money_action", f"{a.action.value} must not carry an amount.")
 
@@ -150,7 +160,9 @@ def check_proposal(
     if promised:
         block(
             "message_amount_mismatch",
-            "The customer message mentions " + ", ".join(rupees(p) for p in promised) + ", which matches no computed amount.",
+            "The customer message mentions "
+            + ", ".join(rupees(p) for p in promised)
+            + ", which matches no computed amount.",
         )
 
     ok = not any(f.severity == "block" for f in findings)

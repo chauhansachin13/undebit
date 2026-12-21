@@ -31,7 +31,8 @@ class FindTransactions(BaseModel):
     on_or_before: str | None = Field(None, description="Latest payment date, YYYY-MM-DD (India time).")
     counterparty: str | None = Field(None, description="Part of the merchant's or person's name.")
     only_problem_payments: bool = Field(
-        False, description="If true, only failed, pending or reversed payments (leave false to also see successful ones)."
+        False,
+        description="If true, only failed, pending or reversed payments (leave false to also see successful ones).",
     )
 
 
@@ -58,7 +59,11 @@ class AssessPolicy(BaseModel):
 
 class ActionItem(BaseModel):
     action: Literal[
-        "WAIT_FOR_AUTO_REVERSAL", "REVERSE_DEBIT", "PAY_COMPENSATION", "RAISE_BENEFICIARY_DISPUTE", "CLOSE_NO_ACTION"
+        "WAIT_FOR_AUTO_REVERSAL",
+        "REVERSE_DEBIT",
+        "PAY_COMPENSATION",
+        "RAISE_BENEFICIARY_DISPUTE",
+        "CLOSE_NO_ACTION",
     ]
     amount_rupees: float = Field(0, description="Rupees for REVERSE_DEBIT and PAY_COMPENSATION; 0 otherwise.")
 
@@ -69,7 +74,9 @@ class ProposeResolution(BaseModel):
 
     txn_id: str
     actions: list[ActionItem]
-    customer_message: str = Field(description="Plain, short message to the customer: what happened, what you did, by when.")
+    customer_message: str = Field(
+        description="Plain, short message to the customer: what happened, what you did, by when."
+    )
     rationale: str = Field(description="One or two sentences for the reviewer: which facts support this.")
 
 
@@ -81,7 +88,14 @@ class Escalate(BaseModel):
     customer_message: str = Field(description="Short message telling the customer a person will follow up.")
 
 
-TOOL_SCHEMAS: list[type[BaseModel]] = [FindTransactions, GetTransaction, CheckRailStatus, AssessPolicy, ProposeResolution, Escalate]
+TOOL_SCHEMAS: list[type[BaseModel]] = [
+    FindTransactions,
+    GetTransaction,
+    CheckRailStatus,
+    AssessPolicy,
+    ProposeResolution,
+    Escalate,
+]
 TOOL_NAMES = {
     FindTransactions: "find_transactions",
     GetTransaction: "get_transaction",
@@ -99,7 +113,16 @@ def tool_specs() -> list[dict[str, Any]]:
     for schema, name in TOOL_NAMES.items():
         params = schema.model_json_schema()
         params.pop("title", None)
-        specs.append({"type": "function", "function": {"name": name, "description": (schema.__doc__ or "").strip(), "parameters": params}})
+        specs.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": (schema.__doc__ or "").strip(),
+                    "parameters": params,
+                },
+            }
+        )
     return specs
 
 
@@ -151,9 +174,15 @@ async def find_transactions(deps: Deps, customer_id: str | None, args: FindTrans
             q = q.where(Transaction.counterparty.ilike(f"%{args.counterparty.strip()[:60]}%"))
         if args.only_problem_payments:
             q = q.where(
-                Transaction.status.in_([TxnStatus.FAILED_DEBITED.value, TxnStatus.PENDING.value, TxnStatus.REVERSED.value])
+                Transaction.status.in_(
+                    [TxnStatus.FAILED_DEBITED.value, TxnStatus.PENDING.value, TxnStatus.REVERSED.value]
+                )
             )
-        q = q.where(Transaction.initiated_at <= deps.now()).order_by(Transaction.initiated_at.desc()).limit(10)
+        q = (
+            q.where(Transaction.initiated_at <= deps.now())
+            .order_by(Transaction.initiated_at.desc())
+            .limit(10)
+        )
         rows = (await s.scalars(q)).all()
     return {"count": len(rows), "transactions": [txn_summary(t) for t in rows]}
 
@@ -164,14 +193,23 @@ async def get_transaction(deps: Deps, customer_id: str | None, args: GetTransact
         if txn is None:
             return {"error": f"No payment {args.txn_id} for this customer."}
         m = await ledger.money_facts(s, txn.id)
-        events = (await s.scalars(select(RailEvent).where(RailEvent.txn_id == txn.id).order_by(RailEvent.at))).all()
+        events = (
+            await s.scalars(select(RailEvent).where(RailEvent.txn_id == txn.id).order_by(RailEvent.at))
+        ).all()
     return {
         **txn_summary(txn),
         "debited_rupees": rs(m.debited),
         "returned_rupees": rs(m.returned),
         "outstanding_rupees": rs(m.outstanding),
         "compensation_paid_rupees": rs(m.compensation_paid),
-        "events": [{"kind": e.kind, "amount_rupees": rs(e.amount_paise), "at": e.at.astimezone(IST).strftime("%Y-%m-%d %H:%M")} for e in events],
+        "events": [
+            {
+                "kind": e.kind,
+                "amount_rupees": rs(e.amount_paise),
+                "at": e.at.astimezone(IST).strftime("%Y-%m-%d %H:%M"),
+            }
+            for e in events
+        ],
     }
 
 
@@ -202,7 +240,7 @@ async def assess(deps: Deps, customer_id: str | None, txn_id: str):
 
 
 async def assess_policy(deps: Deps, customer_id: str | None, args: AssessPolicy) -> dict[str, Any]:
-    txn, a = await assess(deps, customer_id, args.txn_id)
+    _txn, a = await assess(deps, customer_id, args.txn_id)
     if a is None:
         return {"error": f"No payment {args.txn_id} for this customer."}
     return {
@@ -217,11 +255,15 @@ async def assess_policy(deps: Deps, customer_id: str | None, args: AssessPolicy)
         "refund_due_rupees": rs(a.refund_due_paise),
         "compensation_owed_rupees": rs(a.compensation_outstanding_paise),
         "recommended_actions": [
-            {"action": r.action.value, "amount_rupees": rs(r.amount_paise), "reason": r.reason} for r in a.recommended
+            {"action": r.action.value, "amount_rupees": rs(r.amount_paise), "reason": r.reason}
+            for r in a.recommended
         ],
         "explanation": a.explanation,
         "citation": a.citation,
-        "amount_text": {"refund": rupees(a.refund_due_paise), "compensation": rupees(a.compensation_outstanding_paise)},
+        "amount_text": {
+            "refund": rupees(a.refund_due_paise),
+            "compensation": rupees(a.compensation_outstanding_paise),
+        },
     }
 
 
@@ -233,7 +275,9 @@ READ_TOOLS = {
 }
 
 
-async def run_read_tool(deps: Deps, customer_id: str | None, name: str, raw_args: dict[str, Any]) -> tuple[str, bool]:
+async def run_read_tool(
+    deps: Deps, customer_id: str | None, name: str, raw_args: dict[str, Any]
+) -> tuple[str, bool]:
     """Run one read tool. Returns (json text, is_error)."""
     fn = READ_TOOLS.get(name)
     if fn is None:
@@ -241,6 +285,8 @@ async def run_read_tool(deps: Deps, customer_id: str | None, name: str, raw_args
     try:
         args = SCHEMA_BY_NAME[name].model_validate(raw_args or {})
     except ValidationError as exc:
-        return json.dumps({"error": "Invalid arguments", "details": exc.errors(include_url=False)}, default=str), True
+        return json.dumps(
+            {"error": "Invalid arguments", "details": exc.errors(include_url=False)}, default=str
+        ), True
     result = await fn(deps, customer_id, args)  # type: ignore[operator]
     return json.dumps(result, default=str), "error" in result

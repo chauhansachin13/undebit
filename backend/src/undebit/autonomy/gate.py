@@ -40,7 +40,9 @@ class GateResult:
     audit: bool = False
 
 
-def stratum_key(rule_id: str | None, action_types: list[str] | tuple[str, ...], money_total_paise: int) -> str:
+def stratum_key(
+    rule_id: str | None, action_types: list[str] | tuple[str, ...], money_total_paise: int
+) -> str:
     actions = "+".join(sorted(set(action_types))) or "NONE"
     return f"{rule_id or 'none'}|{actions}|{amount_band(money_total_paise)}"
 
@@ -67,13 +69,17 @@ def decide(
     if inp.injection_flagged:
         reasons.append("the message looks like an attempt to instruct the agent")
     if inp.money_total_paise > max_amount_paise:
-        reasons.append(f"{rupees(inp.money_total_paise)} is above the autonomy limit of {rupees(max_amount_paise)}")
+        reasons.append(
+            f"{rupees(inp.money_total_paise)} is above the autonomy limit of {rupees(max_amount_paise)}"
+        )
     if inp.risk_score is not None and inp.risk_score > risk_threshold:
         reasons.append(f"the risk model rates this {inp.risk_score:.2f} (limit {risk_threshold:.2f})")
     if not inp.escalate_only:
         s = inp.stratum
         if s.revoked and not s.certified:
-            reasons.append(f"autonomy for '{s.key}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)")
+            reasons.append(
+                f"autonomy for '{s.key}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)"
+            )
         elif not s.certified:
             need = decisions_needed(s.k, eps, alpha)
             more = f"about {max(0, need - s.n)} more correct decisions" if need else "a lower error rate"
@@ -81,4 +87,6 @@ def decide(
     if reasons:
         return GateResult(Decision.HUMAN, tuple(reasons))
     rng = rng or random.Random()
-    return GateResult(Decision.AUTO, ("all checks passed and the stratum is certified",), audit=rng.random() < audit_rate)
+    return GateResult(
+        Decision.AUTO, ("all checks passed and the stratum is certified",), audit=rng.random() < audit_rate
+    )

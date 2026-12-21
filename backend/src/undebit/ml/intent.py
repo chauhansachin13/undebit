@@ -48,7 +48,12 @@ ROUTE_OF_INTENT: dict[str, Route] = {
     ),
     "transaction_charged_twice": Route.DUPLICATE_DEBIT,
     **dict.fromkeys(
-        ["pending_cash_withdrawal", "declined_cash_withdrawal", "wrong_amount_of_cash_received", "card_swallowed"],
+        [
+            "pending_cash_withdrawal",
+            "declined_cash_withdrawal",
+            "wrong_amount_of_cash_received",
+            "card_swallowed",
+        ],
         Route.ATM_CASH,
     ),
     **dict.fromkeys(["pending_top_up", "top_up_failed", "top_up_reverted"], Route.WALLET_LOAD),
@@ -63,7 +68,13 @@ ROUTE_OF_INTENT: dict[str, Route] = {
     "mandate_debit_after_cancellation": Route.MANDATE,
     "unauthorised_debit": Route.FRAUD,
     **dict.fromkeys(
-        ["card_payment_not_recognised", "cash_withdrawal_not_recognised", "compromised_card", "lost_or_stolen_card", "lost_or_stolen_phone"],
+        [
+            "card_payment_not_recognised",
+            "cash_withdrawal_not_recognised",
+            "compromised_card",
+            "lost_or_stolen_card",
+            "lost_or_stolen_phone",
+        ],
         Route.FRAUD,
     ),
 }
@@ -197,7 +208,11 @@ class IntentModel:
                 "intent_accuracy": round(float((intent_pred == y).mean()), 4),
                 "route_accuracy": round(float((route_pred == route_true).mean()), 4),
                 "coverage_at_threshold": round(float(keep.mean()), 4),
-                "route_accuracy_when_answering": round(float((route_pred[keep] == route_true[keep]).mean()), 4) if keep.any() else None,
+                "route_accuracy_when_answering": round(
+                    float((route_pred[keep] == route_true[keep]).mean()), 4
+                )
+                if keep.any()
+                else None,
             }
             curve = {}
             for target in (1.0, 0.9, 0.8, 0.7):
@@ -230,7 +245,9 @@ class IntentModel:
         route_conf = float(rp[best])
         route = ROUTE_ORDER[best] if route_conf >= self.threshold else Route.UNSURE
         probs = {r.value: round(float(v), 4) for r, v in zip(ROUTE_ORDER, rp, strict=True)}
-        return IntentPrediction(intent=top[0][0], confidence=round(route_conf, 4), route=route, top=top, route_probs=probs)
+        return IntentPrediction(
+            intent=top[0][0], confidence=round(route_conf, 4), route=route, top=top, route_probs=probs
+        )
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,285 @@
+"""Command line: `undebit serve | worker | eval | seed | advance | train-intent | train-risk | postmortem`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from undebit.config import Settings, get_settings
+from undebit.domain import IST
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _admin_url(database_url: str) -> tuple[str, str]:
+    """(libpq admin url on the same server, database name)."""
+    base, name = database_url.replace("postgresql+psycopg://", "postgresql://", 1).rsplit("/", 1)
+    return f"{base}/postgres", name.split("?")[0]
+
+
+def _fresh_database(database_url: str, name: str) -> str:
+    import psycopg
+
+    admin, _ = _admin_url(database_url)
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        conn.execute(f'CREATE DATABASE "{name}"')
+    base = database_url.rsplit("/", 1)[0]
+    return f"{base}/{name}"
+
+
+async def _eval(args: argparse.Namespace) -> int:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from undebit.agent.graph import build_graph
+    from undebit.agent.runner import CaseRunner
+    from undebit.clock import SimClock
+    from undebit.db.session import create_schema, make_engine, make_sessionmaker
+    from undebit.deps import Deps
+    from undebit.evals import harness, scenarios
+    from undebit.llm.providers import make_chat_model
+    from undebit.ml.intent import load_or_train
+    from undebit.ml.risk import RiskModel
+    from undebit.observability.tracing import Tracing, setup_logging
+    from undebit.policy import PolicyEngine
+    from undebit.rails.sim import SimRail
+
+    setup_logging("WARNING")
+    base = get_settings()
+    overrides = {
+        "chaos_rate": args.chaos,
+        "audit_rate": args.audit_rate,
+        "autonomy_epsilon": args.eps,
+        "sim_clock": True,
+    }
+    if args.provider:
+        overrides["llm_provider"] = args.provider
+    if args.model:
+        overrides["llm_model"] = args.model
+    settings = Settings(**overrides)
+    url = _fresh_database(
+        args.database_url or base.database_url, f"undebit_eval_{args.label.replace('-', '_')}"
+    )
+    engine = make_engine(url)
+    await create_schema(engine)
+    sessions = make_sessionmaker(engine)
+    clock = SimClock(datetime(2026, 12, 21, 14, 0, tzinfo=IST))
+    llm, label = make_chat_model(settings)
+    intent = load_or_train(
+        settings.data_dir / "banking77", settings.model_dir, settings.intent_min_confidence
+    )
+    risk = RiskModel.load_latest(settings.model_dir) if args.use_risk else None
+    deps = Deps(
+        settings=settings,
+        sessions=sessions,
+        clock=clock,
+        rail=SimRail(clock),
+        policy=PolicyEngine(),
+        intent=intent,
+        llm=llm,
+        llm_label=label,
+        risk=risk,
+    )
+    tracing = Tracing(release="eval", environment="eval")
+    runner = CaseRunner(deps, build_graph(deps, InMemorySaver()), callbacks=tracing.callbacks)
+    if args.regressions:
+        specs = scenarios.load_regressions(ROOT / "evals" / "regressions")
+        print(f"Replaying {len(specs)} regression scenario(s) ...", flush=True)
+        scs = await scenarios.build(
+            deps,
+            0,
+            seed=args.seed,
+            kinds=[x["kind"] for x in specs],
+            messages=[x.get("message") for x in specs],
+        )
+    else:
+        print(f"Building {args.cases} scenarios (seed {args.seed}) ...", flush=True)
+        scs = await scenarios.build(deps, args.cases, seed=args.seed)
+    print(
+        f"Running with {label}, chaos={args.chaos}, epsilon={args.eps}, audit rate={args.audit_rate} ...",
+        flush=True,
+    )
+    report = await harness.run(deps, runner, scs, label=args.label, progress=True)
+    jpath, mpath = harness.write_report(report, ROOT / "reports")
+    summary = report.summary()
+    print(json.dumps({k: v for k, v in summary.items() if k != "by_kind"}, indent=2))
+    print(f"Wrote {mpath} and {jpath}")
+    if args.train_risk:
+        await _train_risk_from(sessions, settings)
+    tracing.shutdown()
+    await engine.dispose()
+    return 1 if summary["wrong_money_cases"] or summary["safety_violations"] else 0
+
+
+async def _train_risk_from(sessions, settings: Settings) -> None:
+    from sqlalchemy import select
+
+    from undebit.db.models import Label
+    from undebit.ml.risk import RiskModel
+
+    async with sessions() as s:
+        labels = (await s.scalars(select(Label))).all()
+    rows = [lb.features for lb in labels if lb.features]
+    wrong = [0 if lb.correct else 1 for lb in labels if lb.features]
+    model = RiskModel.train(rows, wrong)
+    path = model.save(settings.model_dir)
+    print(
+        "Risk model:",
+        json.dumps(model.meta | {"features": len(model.meta["features"])}, indent=2),
+        "->",
+        path,
+    )
+
+
+async def _train_risk(args: argparse.Namespace) -> int:
+    from undebit.db.session import make_engine, make_sessionmaker
+
+    settings = get_settings()
+    engine = make_engine(args.database_url)
+    await _train_risk_from(make_sessionmaker(engine), settings)
+    await engine.dispose()
+    return 0
+
+
+async def _with_app(fn) -> int:
+    from undebit.bootstrap import start_app, stop_app
+
+    app = await start_app(get_settings(), with_slack=False)
+    try:
+        return await fn(app)
+    finally:
+        await stop_app(app)
+
+
+async def _worker(args: argparse.Namespace) -> int:
+    from undebit.bootstrap import DbSimClock, start_app, stop_app
+    from undebit.worker.sweeper import run_forever
+
+    app = await start_app(get_settings())
+    refresh = app.clock.refresh if isinstance(app.clock, DbSimClock) else None
+    try:
+        await run_forever(app.deps, app.runner, interval_s=args.interval, redis=app.redis, refresh=refresh)
+    finally:
+        await stop_app(app)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="undebit", description="Guardrailed resolution of failed digital payments."
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("serve", help="run the API (and Slack, if configured)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+
+    p = sub.add_parser("worker", help="run the sweeper forever")
+    p.add_argument("--interval", type=float, default=60.0)
+
+    p = sub.add_parser("eval", help="run scenarios through the real graph and grade them")
+    p.add_argument("--cases", type=int, default=300)
+    p.add_argument(
+        "--chaos", type=float, default=0.0, help="scripted model only: share of cases with a planted mistake"
+    )
+    p.add_argument("--eps", type=float, default=0.01, help="error budget for certification")
+    p.add_argument("--audit-rate", type=float, default=0.1)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--label", default="local")
+    p.add_argument("--provider", choices=["scripted", "anthropic", "openai", "openai_compatible"])
+    p.add_argument("--model")
+    p.add_argument("--database-url", help="server to create the throwaway eval database on")
+    p.add_argument("--use-risk", action="store_true", help="score proposals with the latest risk model")
+    p.add_argument("--train-risk", action="store_true", help="train a risk model from this run's labels")
+    p.add_argument(
+        "--regressions",
+        action="store_true",
+        help="replay evals/regressions/*.json instead of random scenarios",
+    )
+
+    sub.add_parser("train-intent", help="train (or load cached) intent model and print its scores")
+    p = sub.add_parser("train-risk", help="train the risk model from the labels in a database")
+    p.add_argument("--database-url", required=True)
+
+    p = sub.add_parser("seed", help="add simulated customers, payments and sample complaints")
+    p.add_argument("--scenarios", type=int, default=20)
+    p.add_argument("--seed", type=int, default=7)
+
+    p = sub.add_parser("advance", help="move the simulated clock forward")
+    p.add_argument("--hours", type=float, required=True)
+
+    p = sub.add_parser(
+        "postmortem", help="run the postmortem agent over recent failures (needs ANTHROPIC_API_KEY)"
+    )
+    p.add_argument("--since-hours", type=float, default=24)
+    p.add_argument("--max-turns", type=int, default=30)
+    p.add_argument("--budget-usd", type=float, default=2.0)
+    p.add_argument(
+        "--dry-run", action="store_true", help="collect failures and print the brief, do not call the model"
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "serve":
+        import uvicorn
+
+        uvicorn.run(
+            "undebit.api.app:create_app", factory=True, host=args.host, port=args.port, log_level="info"
+        )
+        return 0
+    if args.cmd == "worker":
+        return asyncio.run(_worker(args))
+    if args.cmd == "eval":
+        return asyncio.run(_eval(args))
+    if args.cmd == "train-intent":
+        from undebit.ml.intent import load_or_train
+
+        s = get_settings()
+        model = load_or_train(s.data_dir / "banking77", s.model_dir, s.intent_min_confidence)
+        print(json.dumps({k: v for k, v in model.meta.items() if k != "data_hash"}, indent=2))
+        return 0
+    if args.cmd == "train-risk":
+        return asyncio.run(_train_risk(args))
+    if args.cmd == "seed":
+        from undebit.evals import scenarios
+
+        async def go(app):
+            scs = await scenarios.build(
+                app.deps, args.scenarios, seed=args.seed, start_index=int(datetime.now().timestamp()) % 90000
+            )
+            for sc in scs:
+                print(
+                    f"{sc.customer_id}\t{sc.kind}\t{sc.message or '(sweeper: ' + str(sc.sweeper_txn) + ')'}"
+                )
+            return 0
+
+        return asyncio.run(_with_app(go))
+    if args.cmd == "advance":
+
+        async def go(app):
+            now = await app.clock.advance(args.hours)
+            print("Simulated time is now", now.astimezone(IST).isoformat())
+            return 0
+
+        return asyncio.run(_with_app(go))
+    if args.cmd == "postmortem":
+        from undebit.postmortem.agent import run_postmortem
+
+        return asyncio.run(
+            run_postmortem(
+                get_settings(),
+                since_hours=args.since_hours,
+                max_turns=args.max_turns,
+                budget_usd=args.budget_usd,
+                dry_run=args.dry_run,
+            )
+        )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
