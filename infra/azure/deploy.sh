@@ -44,8 +44,9 @@ create() {
 update() {
   local ref=${1:-main}
   # One image at a time: the VM has 1 GB of memory.
-  on_vm "set -e; cd /opt/undebit; git fetch -q origin '$ref'; git checkout -q --detach FETCH_HEAD
-         git log -1 --format='now at %h %s'; cd infra/azure
+  on_vm "set -e; cd /opt/undebit; git fetch -q origin
+         if git rev-parse -q --verify 'origin/$ref' >/dev/null; then t='origin/$ref'; else t='$ref'; fi
+         git checkout -q --detach \"\$t\"; git log -1 --format='now at %h %s'; cd infra/azure
          docker compose build -q api && docker compose build -q caddy && docker compose up -d 2>&1 | tail -4
          docker image prune -f >/dev/null"
 }

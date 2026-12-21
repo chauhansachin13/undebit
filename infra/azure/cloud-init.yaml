@@ -29,7 +29,7 @@ write_files:
       WantedBy=timers.target
 runcmd:
   - [git, clone, -q, "https://github.com/chauhansachin13/undebit.git", /opt/undebit]
-  - [bash, -c, "cd /opt/undebit && git fetch -q origin __REF__ && git checkout -q --detach FETCH_HEAD"]
+  - [bash, -c, "cd /opt/undebit && if git rev-parse -q --verify origin/__REF__ >/dev/null; then git checkout -q --detach origin/__REF__; else git checkout -q --detach __REF__; fi"]
   - [install, -d, -m, "700", /opt/undebit-seed]
   - [install, -d, -m, "755", /opt/undebit-models]
   - [bash, -c, 'umask 077 && printf "UNDEBIT_SITE=%s\nPOSTGRES_PASSWORD=%s\n" "__SITE__" "$(openssl rand -hex 24)" > /opt/undebit/infra/azure/.env']
