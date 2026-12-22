@@ -10,17 +10,29 @@ tests/test_certify.py). Instead we use a one-sided beta-binomial mixture e-proce
         = B(a+k, b+n-k) I_eps(a+k, b+n-k) / ( B(a, b) I_eps(a, b) eps^k (1-eps)^(n-k) )
 
 Under H0 it is a non-negative supermartingale starting at 1, so by Ville's inequality
-P(E_n ever reaches 1/alpha) <= alpha, no matter how often we look.
+P(E_n ever reaches 1/alpha) <= alpha, no matter how often we look. That holds for any mixing prior
+fixed in advance: (a, b) only decides where the test is quickest. The default a = b = 1 is uniform on
+(0, eps). Beta(1, 3/eps), tuned to strata that run at about eps/3, needs 374 clean labels instead of 449
+at eps = 1%, alpha = 5%, and is slower when the true rate is close to eps.
 
 The mirror process (q over (eps, 1)) tests H0': error rate <= eps and is used to revoke autonomy.
+
+Both work on the counts since the last reset, so a long clean history hides a new, higher error rate.
+The drift alarm (esr_update, esr_statistic) is a mixture Shiryaev-Roberts e-detector fed by audit labels:
+it restarts its evidence at every label, so it reacts to a recent rise whatever the history, and it
+raises a false alarm only after c labels on average while the error rate stays within the budget.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 from scipy.special import betainc, betaln
+
+# Alternatives of the drift alarm: error rates q = m * eps, weighted equally.
+DRIFT_MULTIPLIERS: tuple[float, ...] = (2.0, 3.0, 5.0, 10.0)
 
 
 def log_e_value(k: float, n: float, eps: float, a: float = 1.0, b: float = 1.0) -> float:
@@ -62,9 +74,11 @@ def log_e_value_above(k: float, n: float, eps: float) -> float:
     )
 
 
-def certified(k: int, n: int, eps: float, alpha: float) -> bool:
-    """True when the evidence says the error rate is below eps (valid under continuous monitoring)."""
-    return log_e_value(k, n, eps) >= math.log(1.0 / alpha)
+def certified(k: int, n: int, eps: float, alpha: float, a: float = 1.0, b: float = 1.0) -> bool:
+    """True when the evidence says the error rate is below eps (valid under continuous monitoring).
+
+    (a, b) is the mixing prior, Beta(a, b) truncated to (0, eps); the default is uniform."""
+    return log_e_value(k, n, eps, a, b) >= math.log(1.0 / alpha)
 
 
 def should_revoke(k: int, n: int, eps: float, alpha: float) -> bool:
@@ -72,36 +86,100 @@ def should_revoke(k: int, n: int, eps: float, alpha: float) -> bool:
     return n > 0 and log_e_value_above(k, n, eps) >= math.log(1.0 / alpha)
 
 
-def anytime_upper_bound(k: int, n: int, alpha: float, tol: float = 1e-9) -> float:
+def anytime_upper_bound(
+    k: int, n: int, alpha: float, a: float = 1.0, b: float = 1.0, tol: float = 1e-9
+) -> float:
     """Time-uniform (1 - alpha) upper confidence bound on the error rate: the smallest eps that would be
-    certified. certified(k, n, eps, alpha) <=> anytime_upper_bound(k, n, alpha) <= eps."""
+    certified. certified(k, n, eps, alpha, a, b) <=> anytime_upper_bound(k, n, alpha, a, b) <= eps.
+
+    (a, b) stay fixed while eps moves (the prior is truncated to (0, eps) for each eps). Up to
+    eps = (k + 1) / (n + 1) the e-value stays below e (so below 1/alpha for alpha < 1/e), so the bisection
+    starts there; above it the e-value crosses log(1/alpha) once (tests/test_certify.py checks this on
+    random (k, n) for the uniform and the tuned prior)."""
     if n == 0 or k >= n:
         return 1.0
     target = math.log(1.0 / alpha)
     lo, hi = (k + 1.0) / (n + 1.0), 1.0 - 1e-12
-    if log_e_value(k, n, hi) < target:
+    if log_e_value(k, n, hi, a, b) < target:
         return 1.0
     while hi - lo > tol:
         mid = 0.5 * (lo + hi)
-        if log_e_value(k, n, mid) >= target:
+        if log_e_value(k, n, mid, a, b) >= target:
             hi = mid
         else:
             lo = mid
     return hi
 
 
-def decisions_needed(k: int, eps: float, alpha: float, n_max: int = 200_000) -> int | None:
+def decisions_needed(
+    k: int, eps: float, alpha: float, a: float = 1.0, b: float = 1.0, n_max: int = 200_000
+) -> int | None:
     """Smallest n at which a stratum with k errors would be certified (None if not within n_max)."""
     lo, hi = max(k, 1), n_max
-    if not certified(k, hi, eps, alpha):
+    if not certified(k, hi, eps, alpha, a, b):
         return None
     while lo < hi:  # E_n grows with n for fixed k once n is large enough; binary search the first n
         mid = (lo + hi) // 2
-        if certified(k, mid, eps, alpha):
+        if certified(k, mid, eps, alpha, a, b):
             hi = mid
         else:
             lo = mid + 1
     # guard against non-monotone small-n behaviour: step back while still certified
-    while lo > max(k, 1) and certified(k, lo - 1, eps, alpha):
+    while lo > max(k, 1) and certified(k, lo - 1, eps, alpha, a, b):
         lo -= 1
     return lo
+
+
+def esr_factors(
+    eps: float, multipliers: Sequence[float] = DRIFT_MULTIPLIERS
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Likelihood ratios of one label for each alternative q = min(m * eps, 0.999) against eps.
+
+    Returns (up, dn): up = q / eps for a wrong label, dn = (1 - q) / (1 - eps) for a correct one."""
+    if not 0 < eps < 1:
+        raise ValueError("eps must be in (0, 1)")
+    if not multipliers:
+        raise ValueError("need at least one alternative")
+    qs = [min(m * eps, 0.999) for m in multipliers]
+    if any(q <= eps for q in qs):
+        raise ValueError("every alternative error rate min(m * eps, 0.999) must be above eps")
+    return tuple(q / eps for q in qs), tuple((1.0 - q) / (1.0 - eps) for q in qs)
+
+
+def esr_update(
+    state: Sequence[float] | None,
+    wrong: bool,
+    eps: float,
+    multipliers: Sequence[float] = DRIFT_MULTIPLIERS,
+) -> list[float]:
+    """Feed one label (in decision order) to the drift alarm; returns the new state, one value per
+    alternative. None is a fresh detector (all zeros).
+
+    Each alternative q runs the Shiryaev-Roberts recursion M <- L * (M + 1), where L is the label's
+    likelihood ratio under q against eps (esr_factors). esr_statistic averages them; autonomy stops
+    when the average reaches the threshold c, a number of labels.
+
+    Why that is valid (Shin, Ramdas and Rinaldo 2023, "E-detectors: a nonparametric framework for
+    sequential change detection", numbering of arXiv:2203.03532v4):
+    - While the error rate p stays within the budget (p <= eps),
+      E[L] = p q/eps + (1 - p)(1 - q)/(1 - eps) <= 1, with equality at p = eps. Only this conditional
+      mean is used, so p may vary from label to label as long as it stays within the budget.
+    - So each recursion is an SR e-detector (Definition 2.11, equation 13): E[M_T] <= E[T] for every
+      stopping time T. The equal-weight mixture of e-detectors is again one (Proposition 2.3), and
+      stopping the first time it reaches c gives an average run length to a false alarm of at least c
+      labels (Theorem 2.4 with 1/alpha = c; the mixtures are Section 3).
+    - With all-correct labels each value settles at dn / (1 - dn): at eps = 1% the statistic settles at
+      45.06 (98.0, 48.5, 23.75 and 10.0). From there 2 wrong labels in a row give 645 (no alarm at
+      c = 2,000) and 3 give 4,095 (alarm).
+    """
+    up, dn = esr_factors(eps, multipliers)
+    factors = up if wrong else dn
+    previous = [0.0] * len(factors) if state is None else state
+    return [f * (m + 1.0) for f, m in zip(factors, previous, strict=True)]
+
+
+def esr_statistic(state: Sequence[float]) -> float:
+    """The drift alarm's value: the mean of the per-alternative e-SR values (see esr_update)."""
+    if not state:
+        raise ValueError("empty detector state")
+    return sum(state) / len(state)
