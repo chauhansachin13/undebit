@@ -164,6 +164,8 @@ class Assessment:
     incident: str | None = None
     remedy: str | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    # R: the day the money came back (resolved cases). The explanation quotes it, so a reply may cite it.
+    reversal_date: date | None = None
 
     def amount_for(self, action: ActionType) -> int:
         return sum(a.amount_paise for a in self.recommended if a.action == action)
@@ -177,6 +179,7 @@ class Assessment:
         d["t_date"] = self.t_date.isoformat()
         d["deadline"] = self.deadline.isoformat() if self.deadline else None
         d["as_of"] = self.as_of.isoformat()
+        d["reversal_date"] = self.reversal_date.isoformat() if self.reversal_date else None
         d["recommended"] = [
             {
                 "action": a.action.value,
@@ -332,6 +335,7 @@ class PolicyEngine:
                     f"(T+{rule.tat_days}), so the delay was {days} day(s)."
                     + (f" Compensation owed: {rupees(accrued)}, unpaid: {rupees(comp_out)}." if days else "")
                 ),
+                reversal_date=r_date,
             )
 
         if as_of <= deadline:

@@ -52,6 +52,7 @@ async def _eval(args: argparse.Namespace) -> int:
     base = get_settings()
     overrides = {
         "chaos_rate": args.chaos,
+        "reply_chaos_rate": args.reply_chaos,
         "audit_rate": args.audit_rate,
         "autonomy_epsilon": args.eps,
         "sim_clock": True,
@@ -192,6 +193,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cases", type=int, default=300)
     p.add_argument(
         "--chaos", type=float, default=0.0, help="scripted model only: share of cases with a planted mistake"
+    )
+    p.add_argument(
+        "--reply-chaos",
+        type=float,
+        default=0.0,
+        help="scripted model only: share of cases whose first customer message has a planted mistake "
+        "(a false refund promise, a wrong deadline, a phishing link, no reference)",
     )
     p.add_argument("--eps", type=float, default=0.01, help="error budget for certification")
     p.add_argument("--audit-rate", type=float, default=0.1)

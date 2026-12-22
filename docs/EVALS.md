@@ -47,6 +47,33 @@ People are played by an oracle that knows the right answer: it approves a propos
 resolution, takes over escalations, and answers audits truthfully. That makes a run a measure of the agent, the guardrails
 and the gate, not of reviewer quality. In production the labels come from real reviewers and audits.
 
+## Reply grading
+
+The oracle never reads replies, so the numbers above do not depend on wording. The reply each customer was actually sent
+is graded on its own, by code (`guardrails/reply_facts.py`, no model), against the facts recorded for the executed
+proposal and the actions that ran:
+
+- The case reference must be there, and so must the refund and compensation amounts that ran, and the deadline for a
+  case that waits.
+- Every amount must be one the rules computed, and none may be ₹0. Amounts are also read in Devanagari digits and with
+  Hindi currency words ("50000 rupaye").
+- Every date must be one of the case's dates: the payment date, the deadline, today, or the day the money came back.
+- No claim that money was paid unless a payment ran ("we have refunded" on a case that waits).
+- No link, no request for an OTP, PIN, password or card number, no amount written in words, no number written with
+  look-alike letters (5O,OOO), no internal rule id.
+
+Escalated and handed-off cases get a holding reply, so only its reference is checked. A missing reply is a finding. The
+report gives `replies with findings` (it should be 0) and the findings by code.
+
+The model's own wording of every proposal that passed the guardrails is checked the same way at review time and stored
+with the proposal (`draft_findings`). It is shown to approvers and never sent. The report gives how many drafts had a
+finding, with a 95% Wilson interval, and how many of those a person approved.
+
+`--reply-chaos R` (scripted model only) plants a wording mistake in the first proposal of a share R of cases: a refund
+promised on a case that waits, a deadline two days late, a phishing link, or no reference number. Each one passes the
+guardrails' amount check, so it reaches the gate and the approver. It draws from its own random stream, so the actions,
+the other planted mistakes and every run without it stay the same.
+
 ## Models
 
 - `--provider scripted` (default): a deterministic investigator that walks the same tools a real model would.

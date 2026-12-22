@@ -44,10 +44,11 @@ from undebit.autonomy.gate import GateInput, decide, stratum_key
 from undebit.cases import add_event, set_status
 from undebit.db.models import Approval, Case, Execution, Notification, Proposal, Transaction
 from undebit.deps import Deps
-from undebit.domain import MONEY_ACTIONS, ActionType, CaseStatus, Decision, Route, rupees
+from undebit.domain import MONEY_ACTIONS, ActionType, CaseStatus, Decision, Route, ist_date, rupees
 from undebit.guardrails.actions import ProposalIn, ProposedAction, check_proposal
 from undebit.guardrails.injection import screen
 from undebit.guardrails.pii import mask_text
+from undebit.guardrails.reply_facts import ReplyFacts, finding_codes, reply_facts_for
 from undebit.ledger import new_id
 from undebit.ml.intent import route_from_transaction
 from undebit.policy import Assessment
@@ -126,6 +127,7 @@ def _assessment_view(a: Assessment) -> dict[str, Any]:
 
 def build_graph(deps: Deps, checkpointer: Any = None):
     settings = deps.settings
+    rule_ids = tuple(r.id for r in deps.policy.pack.rules)  # internal codes a reply must not show
 
     # ------------------------------------------------------------------------------------ triage
     async def triage(state: CaseState) -> dict[str, Any]:
@@ -465,6 +467,24 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 rng=deps.rng,
             )
             decision, reasons = gate.decision, list(gate.reasons)
+            reference = (await s.get(Case, state["case_id"])).reference
+            facts = (
+                reply_facts_for(assessment, executable, reference, txn.amount_paise)
+                if assessment is not None and txn is not None
+                else None
+            )
+            if facts is not None:  # what a reply may say (the eval grades sent replies with it)
+                features["reply_facts"] = facts.to_json()
+            if result.ok:
+                # The model's own wording, split into atomic facts and checked against what code computed
+                # (amounts, dates, reference, claims that money was paid, links, requests for an OTP or PIN).
+                # Recorded for approvers and the eval; it decides nothing.
+                features["draft_findings"] = finding_codes(
+                    result.safe_message,
+                    facts or ReplyFacts(reference),
+                    year=facts.as_of.year if facts and facts.as_of else ist_date(now).year,
+                    rule_ids=rule_ids,
+                )
             message = result.safe_message or proposal.customer_message
             code_reply = False
             if (
@@ -502,6 +522,13 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         txn_summary(txn),
                         case_ref,
                     )
+                    # The agent's features, with the reply facts of the fix that runs instead.
+                    policy_features = {
+                        **features,
+                        "reply_facts": reply_facts_for(
+                            assessment, executable, case_ref, txn.amount_paise
+                        ).to_json(),
+                    }
                     policy_row = Proposal(
                         id=new_id("prop"),
                         case_id=state["case_id"],
@@ -519,7 +546,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         decision=Decision.HUMAN.value,
                         gate_reasons=reasons,
                         stratum=None,
-                        features=features,
+                        features=policy_features,
                         created_at=now,
                     )
                 else:
@@ -833,7 +860,13 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         decision=Decision.HUMAN.value,
                         gate_reasons=reasons,
                         stratum=None,
-                        features={},
+                        features={
+                            "reply_facts": reply_facts_for(
+                                fresh, redo, case.reference, txn.amount_paise
+                            ).to_json()
+                        }
+                        if fresh is not None and txn is not None
+                        else {},
                         created_at=now,
                     )
                     s.add(again)

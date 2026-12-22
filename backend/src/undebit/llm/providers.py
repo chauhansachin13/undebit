@@ -40,7 +40,9 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
     provider = settings.resolved_llm_provider()
 
     if provider == "scripted":
-        model = make_scripted_model(settings.chaos_rate, settings.chaos_seed)
+        model = make_scripted_model(
+            settings.chaos_rate, settings.chaos_seed, reply_chaos_rate=settings.reply_chaos_rate
+        )
         return model, model.model_name
 
     if provider == "anthropic":

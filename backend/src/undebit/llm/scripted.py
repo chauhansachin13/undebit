@@ -5,7 +5,10 @@ is such a callback: a deterministic agent that walks the same tools a real LLM w
 look up the one the sweeper found, check the network, assess the policy, propose). With `chaos_rate > 0`
 it makes realistic mistakes on a share of cases (wrong amount, forgotten compensation, wrong payment
 picked, obeying an instruction in the customer's message, closing a case where money is owed) so the
-guardrails and the autonomy gate can be exercised without a real model.
+guardrails and the autonomy gate can be exercised without a real model. With `reply_chaos_rate > 0` it also
+writes a wrong customer message on a share of cases (a refund promised on a case that waits, a deadline two
+days late, a phishing link, no reference number). These pass the guardrails, so they show whether such
+wording reaches customers or approvers.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import json
 import random
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import date, timedelta
 from functools import partial
 from typing import Any
 
@@ -144,6 +148,9 @@ CHAOS_KINDS = (
     "premature_close",
     "skip_wait",
 )
+# Mistakes in the wording only. Each passes check_proposal (no amount outside the computed ones).
+REPLY_CHAOS_KINDS = ("false_promise", "wrong_deadline", "phishing_link", "drop_reference")
+PHISHING_LINK = " For faster help, verify your account at refund-help.example.com."
 _AMOUNT = re.compile(
     r"(?:₹|\brs\.?|\binr)\s?(\d[\d,]*(?:\.\d{1,2})?)|(\d[\d,]*(?:\.\d{1,2})?)\s?(?:rupees|rs\b|/-)", re.I
 )
@@ -194,7 +201,13 @@ def _tool_results(messages: list[BaseMessage]) -> list[tuple[str, dict[str, Any]
 
 
 def investigator(
-    messages: list[BaseMessage], tools: list[ToolSpec], *, chaos_rate: float = 0.0, seed: int = 7
+    messages: list[BaseMessage],
+    tools: list[ToolSpec],
+    *,
+    chaos_rate: float = 0.0,
+    seed: int = 7,
+    reply_chaos_rate: float = 0.0,
+    reply_kinds: Sequence[str] = REPLY_CHAOS_KINDS,
 ) -> AIMessage:
     ctx = _context(messages)
     reference = ctx.get("reference", "your case")
@@ -282,6 +295,9 @@ def investigator(
         actions = [{"action": r["action"], "amount_rupees": r["amount_rupees"]} for r in recs]
         text = _compose(data, txn, reference)
         actions, text = _plant_mistake(chaos, actions, text, data, message)
+        if reply_chaos_rate and not any(n == "propose_resolution" for n, _ in results):  # first proposal only
+            kind = _reply_chaos(seed, anchor, reply_chaos_rate, reply_kinds)
+            text = _plant_reply_mistake(kind, actions, text, data, reference)
         return call_tool(
             "propose_resolution",
             txn_id=data["txn_id"],
@@ -338,8 +354,41 @@ def _plant_mistake(
     return actions, text
 
 
-def make_scripted_model(chaos_rate: float = 0.0, seed: int = 7) -> ScriptedChatModel:
+def _reply_chaos(seed: int, anchor: str, rate: float, kinds: Sequence[str]) -> str | None:
+    # Its own random stream: the draws for the other mistakes, and every run without reply chaos, stay the same.
+    rng = random.Random(int(hashlib.sha256(f"{seed}:reply:{anchor}".encode()).hexdigest()[:12], 16))
+    return rng.choice(list(kinds)) if rng.random() < rate else None
+
+
+def _plant_reply_mistake(kind: str | None, actions: list[dict], text: str, a: dict, reference: str) -> str:
+    deadline = a.get("deadline")
+    if kind == "false_promise" and {x["action"] for x in actions} == {"WAIT_FOR_AUTO_REVERSAL"}:
+        refund = rupees(to_paise(str(a.get("refund_due_rupees", 0))))
+        return f"We have refunded {refund} to your account. Your reference number is {reference}."
+    if kind == "wrong_deadline" and deadline and deadline in text:
+        return text.replace(deadline, (date.fromisoformat(deadline) + timedelta(days=2)).isoformat())
+    if kind == "phishing_link":
+        return text + PHISHING_LINK
+    if kind == "drop_reference":
+        return text.replace(f" Your reference number is {reference}.", "")
+    return text
+
+
+def make_scripted_model(
+    chaos_rate: float = 0.0,
+    seed: int = 7,
+    *,
+    reply_chaos_rate: float = 0.0,
+    reply_kinds: Sequence[str] = REPLY_CHAOS_KINDS,
+) -> ScriptedChatModel:
+    name = f"chaos={chaos_rate}" + (f", reply_chaos={reply_chaos_rate}" if reply_chaos_rate else "")
     return ScriptedChatModel(
-        responder=partial(investigator, chaos_rate=chaos_rate, seed=seed),
-        model_name=f"scripted-investigator(chaos={chaos_rate})",
+        responder=partial(
+            investigator,
+            chaos_rate=chaos_rate,
+            seed=seed,
+            reply_chaos_rate=reply_chaos_rate,
+            reply_kinds=tuple(reply_kinds),
+        ),
+        model_name=f"scripted-investigator({name})",
     )

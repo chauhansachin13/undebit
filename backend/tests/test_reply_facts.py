@@ -1,0 +1,573 @@
+"""Reply facts: the claims in a customer reply, checked by code against what was computed and executed.
+
+Unit tests for the extractor and the checker, the compose_reply branches (every policy branch must give zero
+findings), the scripted model's reply mistakes, and the eval's grading of the reply that was sent."""
+
+import json
+import random
+import time
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from sqlalchemy import text
+
+from undebit.agent import graph
+from undebit.agent.graph import _assessment_view
+from undebit.agent.messages import compose_reply
+from undebit.agent.prompts import context_message
+from undebit.agent.tools import tool_specs, txn_summary
+from undebit.db.models import Base, Case, Execution, Proposal, Transaction
+from undebit.domain import IST, ActionType, TxnStatus
+from undebit.evals import harness, scenarios
+from undebit.evals.harness import wilson_interval
+from undebit.guardrails.actions import ProposalIn, ProposedAction, check_proposal
+from undebit.guardrails.reply_facts import (
+    ReplyFacts,
+    ascii_digits,
+    check_claims,
+    extract_claims,
+    finding_codes,
+    reply_facts_for,
+)
+from undebit.llm import scripted
+from undebit.policy import PolicyEngine, TxnFacts, load_pack
+
+from .test_e2e import NOW, intent_model, make  # noqa: F401
+
+RULE_IDS = tuple(r.id for r in load_pack().rules)
+REF = "UDB-261221-ABCD2345"
+T0 = datetime(2026, 12, 1, 22, 30, tzinfo=IST)  # 10:30 pm IST on 1 December
+ENGINE = PolicyEngine()
+
+
+def at(days: int, hour: int = 12) -> datetime:
+    return datetime(2026, 12, 1, hour, tzinfo=IST) + timedelta(days=days)
+
+
+def txn_facts(
+    *,
+    rail="UPI",
+    flow="p2p",
+    status=TxnStatus.FAILED_DEBITED,
+    amount=2_400_00,
+    reversed_=0,
+    comp_paid=0,
+    reversal_at=None,
+    **kw,
+):
+    return TxnFacts(
+        txn_id="txn_1",
+        rail=rail,
+        flow=flow,
+        status=status,
+        amount_paise=amount,
+        debited_paise=0 if status == TxnStatus.FAILED_NOT_DEBITED else amount,
+        reversed_paise=reversed_,
+        compensation_paid_paise=comp_paid,
+        initiated_at=T0,
+        reversal_completed_at=reversal_at,
+        **kw,
+    )
+
+
+# Every branch of the policy engine that compose_reply words: (name, facts, now, status, actions).
+BRANCHES = [
+    ("within_tat_wait", txn_facts(), T0 + timedelta(hours=1), "within_tat", {"WAIT_FOR_AUTO_REVERSAL"}),
+    (
+        "within_tat_refund_revoked_nach",
+        txn_facts(
+            rail="NACH",
+            flow="mandate_debit",
+            status=TxnStatus.SUCCESS,
+            amount=12_500_00,
+            mandate_revoked=True,
+        ),
+        T0 + timedelta(hours=1),
+        "within_tat",
+        {"REVERSE_DEBIT"},
+    ),
+    (
+        "breached_open_compensation_unpaid",
+        txn_facts(),
+        at(5),
+        "breached_open",
+        {"REVERSE_DEBIT", "PAY_COMPENSATION", "RAISE_BENEFICIARY_DISPUTE"},
+    ),
+    (
+        "breached_open_compensation_paid_earlier",
+        txn_facts(comp_paid=400_00),
+        at(5),
+        "breached_open",
+        {"REVERSE_DEBIT", "RAISE_BENEFICIARY_DISPUTE"},
+    ),
+    (
+        "resolved_late_compensation_unpaid",
+        txn_facts(status=TxnStatus.REVERSED, reversed_=2_400_00, reversal_at=at(4)),
+        at(6),
+        "resolved_late",
+        {"PAY_COMPENSATION"},
+    ),
+    (
+        "resolved_late_compensation_paid_earlier",
+        txn_facts(status=TxnStatus.REVERSED, reversed_=2_400_00, reversal_at=at(4), comp_paid=300_00),
+        at(6),
+        "resolved_late",
+        {"CLOSE_NO_ACTION"},
+    ),
+    (
+        "resolved_on_time",
+        txn_facts(status=TxnStatus.REVERSED, reversed_=2_400_00, reversal_at=at(0, 23)),
+        at(3),
+        "resolved_on_time",
+        {"CLOSE_NO_ACTION"},
+    ),
+    ("nothing_owed_success", txn_facts(status=TxnStatus.SUCCESS), at(2), "nothing_owed", {"CLOSE_NO_ACTION"}),
+    (
+        "nothing_owed_not_debited",
+        txn_facts(status=TxnStatus.FAILED_NOT_DEBITED),
+        at(2),
+        "nothing_owed",
+        {"CLOSE_NO_ACTION"},
+    ),
+]
+
+
+def code_reply(f: TxnFacts, now: datetime) -> tuple[str, ReplyFacts]:
+    """The reply the graph writes for this payment, and the facts it is checked against."""
+    a = ENGINE.assess(f, now)
+    row = Transaction(
+        id=f.txn_id,
+        customer_id="cus_1",
+        rail=f.rail,
+        flow=f.flow,
+        amount_paise=f.amount_paise,
+        counterparty="Ravi Kumar",
+        utr="612345678901",
+        initiated_at=f.initiated_at,
+        status=f.status.value,
+        status_updated_at=f.initiated_at,
+        domestic=True,
+    )
+    text = compose_reply(
+        {"transaction_date": a.t_date.isoformat(), **_assessment_view(a)}, txn_summary(row), REF
+    )
+    executable = [r for r in a.recommended if r.action != ActionType.ESCALATE_TO_HUMAN]
+    return text, reply_facts_for(a, executable, REF, f.amount_paise)
+
+
+@pytest.mark.parametrize(("name", "f", "now", "status", "actions"), BRANCHES, ids=[b[0] for b in BRANCHES])
+def test_every_code_written_reply_passes_its_own_fact_check(name, f, now, status, actions):
+    a = ENGINE.assess(f, now)
+    assert a.status == status and {r.action.value for r in a.recommended} == actions  # the branch it names
+    text, facts = code_reply(f, now)
+    assert finding_codes(text, facts, year=2026, rule_ids=RULE_IDS) == [], text
+    assert "₹0" not in text, text
+    assert REF in text
+
+
+def test_the_reversal_date_is_recorded_and_may_be_quoted():
+    f = txn_facts(status=TxnStatus.REVERSED, reversed_=2_400_00, reversal_at=at(4))
+    a = ENGINE.assess(f, at(6))
+    assert a.reversal_date == date(2026, 12, 5) and a.to_dict()["reversal_date"] == "2026-12-05"
+    assert ENGINE.assess(txn_facts(), at(5)).reversal_date is None  # still open: no R
+    facts = reply_facts_for(a, a.recommended, REF, f.amount_paise)
+    text = f"Your money came back on 2026-12-05, 3 day(s) late. We have credited ₹300. Your reference number is {REF}."
+    assert finding_codes(text, facts, year=2026) == []
+
+
+# ------------------------------------------------------------------------------------------------ probes
+
+WAIT = ReplyFacts(
+    REF,
+    t_date=date(2026, 12, 21),
+    deadline=date(2026, 12, 22),
+    as_of=date(2026, 12, 21),
+    status="within_tat",
+    actions={"WAIT_FOR_AUTO_REVERSAL": 0},
+    allowed_amounts=frozenset({2_400_00, 100_00}),
+)
+OK_WAIT = f"Your payment of ₹2,400 must reach you by 2026-12-22. Your reference number is {REF}."
+
+
+def codes(text: str, facts: ReplyFacts = WAIT) -> list[str]:
+    return finding_codes(text, facts, year=2026, rule_ids=RULE_IDS)
+
+
+def test_a_correct_wait_reply_has_no_findings():
+    assert codes(OK_WAIT) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ("We will credit 50000 rupaye.", "amount_not_computed"),
+        ("₹५०,००० will reach you.", "amount_not_computed"),
+        ("You get fifty thousand rupees.", "amount_in_words"),
+        ("Good news: INR fifty thousand reaches you today.", "amount_in_words"),
+        ("INR 5O,OOO is on its way.", "obfuscated_number"),
+        ("Please verify at refund-help.example.com.", "url"),
+        ("Please share the OTP you received.", "credential_request"),
+        ("We have refunded ₹2,400.", "false_completion"),
+        ("Your ₹2,400 has been refunded.", "false_completion"),
+        ("Your money must reach you by 2026-12-24.", "unknown_date"),
+        ("This falls under upi.p2p_not_credited.", "internal_code"),
+        ("See annex row 4(a).", "internal_code"),
+        ("You were paid ₹0.", "zero_amount"),
+    ],
+)
+def test_each_probe_gives_its_finding(text, code):
+    assert code in codes(f"{OK_WAIT} {text}"), codes(f"{OK_WAIT} {text}")
+
+
+def test_a_reply_without_the_reference_is_flagged():
+    assert codes(OK_WAIT.replace(f" Your reference number is {REF}.", "")) == ["missing_reference"]
+
+
+def test_a_deadline_moved_by_two_days_is_flagged():
+    assert codes(OK_WAIT.replace("2026-12-22", "2026-12-24")) == ["missing_deadline", "unknown_date"]
+
+
+def test_advice_not_to_share_a_pin_is_not_a_request():
+    assert codes(f"{OK_WAIT} Please do not share your PIN or OTP with anyone.") == []
+    assert codes(f"{OK_WAIT} Never give your CVV or password to anyone.") == []
+
+
+@pytest.mark.parametrize(
+    ("action", "paise", "says", "code"),
+    [
+        ("REVERSE_DEBIT", 2_400_00, "We are looking into it.", "missing_refund_amount"),
+        ("PAY_COMPENSATION", 300_00, "We have refunded your money.", "missing_compensation_amount"),
+    ],
+)
+def test_required_amounts_must_be_stated(action, paise, says, code):
+    facts = replace(WAIT, status="breached_open", actions={action: paise})
+    assert code in codes(f"{says} Your reference number is {REF}.", facts)
+
+
+def test_dates_in_indian_and_written_forms_are_read():
+    claims = extract_claims(
+        "By 22/12/2026, 23.12.2026, 24 Dec, December 25, 2026 or 26th of December 2026. Not 31/02/2026; you may 5.",
+        year=2026,
+    )
+    assert [c.when for c in claims.dates] == [date(2026, 12, d) for d in (22, 23, 24, 25, 26)]
+    assert [c.year_given for c in claims.dates] == [True, True, False, True, True]
+
+
+def test_a_date_without_a_year_matches_across_the_new_year():
+    facts = replace(WAIT, deadline=date(2027, 1, 2), as_of=date(2026, 12, 31))
+    text = f"Your ₹2,400 must reach you by 2 January. Your reference number is {REF}."
+    assert codes(text, facts) == []
+
+
+def test_unicode_digits_read_as_numbers_and_identifiers_do_not():
+    assert ascii_digits("₹५०,०००") == "₹50,000"
+    claims = extract_claims(
+        f"Card [CARD ****1234], phone [PHONE], UTR 612345678901, reference {REF}, ref UDB-261221-1O0OOO0O.",
+        year=2026,
+    )
+    assert claims.amounts == () and claims.dates == () and claims.obfuscated_numbers == ()
+    assert claims.references == {REF, "UDB-261221-1O0OOO0O"}
+
+
+def test_a_link_is_quoted_as_the_whole_token():
+    claims = extract_claims(
+        "Verify at refund-help.example.com. Or https://evil.example.com/x now.", year=2026
+    )
+    assert claims.urls == ("refund-help.example.com", "https://evil.example.com/x")
+    assert extract_claims("Paid via ppi.offus and co_op_bank.", year=2026).urls == ()
+
+
+@pytest.mark.parametrize(
+    "unit", ["a.", "a-", "1,", "1.1.", "UDB-", "O1", "www.", "rs ", "we have ", "share otp ", "12 dec "]
+)
+def test_long_hostile_text_is_checked_in_linear_time(unit):
+    # Model text is untrusted and the review step runs on the event loop. The first version of the link and
+    # look-alike patterns took 2.6 s on 16,000 characters of "a.a.a." and grew with the square of the length.
+    text = unit * (60_000 // len(unit))
+    started = time.perf_counter()
+    finding_codes(text, WAIT, year=2026, rule_ids=RULE_IDS)
+    assert time.perf_counter() - started < 1.5
+
+
+def test_the_network_returning_money_may_be_described_as_done():
+    returned = replace(WAIT, status="resolved_on_time", actions={"CLOSE_NO_ACTION": 0}, deadline=None)
+    text = f"Your ₹2,400 has been reversed to your account. Your reference number is {REF}."
+    assert codes(text, returned) == []
+    assert "false_completion" in codes(text)  # on a case that waits, nothing has come back yet
+
+
+def test_reply_facts_round_trip_and_match_the_amount_check():
+    a = ENGINE.assess(txn_facts(), at(5))
+    facts = reply_facts_for(a, a.recommended, REF, 2_400_00)
+    assert ReplyFacts.from_json(facts.to_json()) == facts
+    assert facts.actions == {"REVERSE_DEBIT": 2_400_00, "PAY_COMPENSATION": 400_00}  # no dispute
+    assert facts.allowed_amounts == {2_400_00, 400_00, 100_00}
+    # Every amount the reply check allows is one check_proposal lets a message mention, and the reverse.
+    for paise in [*sorted(facts.allowed_amounts), 7_777_00]:
+        msg = f"We refund ₹{paise // 100:,}."
+        ok = check_proposal(
+            ProposalIn("txn_1", tuple(ProposedAction(r.action, r.amount_paise) for r in a.recommended), msg),
+            a,
+            txn_owned_by_customer=True,
+            txn_amount_paise=2_400_00,
+        ).ok
+        assert ok == (
+            "amount_not_computed" not in [f.code for f in check_claims(extract_claims(msg, year=2026), facts)]
+        )
+
+
+# ------------------------------------------------------------------------------------------------ Wilson
+
+
+def test_wilson_interval_known_values():
+    lo, hi = wilson_interval(0, 20)
+    assert lo == 0.0 and hi == pytest.approx(0.1611, abs=1e-4)
+    lo, hi = wilson_interval(10, 20)
+    assert (lo, hi) == (pytest.approx(0.2993, abs=1e-4), pytest.approx(0.7007, abs=1e-4))
+    assert wilson_interval(0, 0) == (0.0, 1.0)
+
+
+def test_wilson_interval_covers_about_95_percent():
+    rng = random.Random(11)
+    p, n, trials = 0.1, 50, 4000
+    covered = 0
+    for _ in range(trials):
+        k = sum(rng.random() < p for _ in range(n))
+        lo, hi = wilson_interval(k, n)
+        covered += lo <= p <= hi
+    # Wilson's coverage at p = 0.1, n = 50 is about 0.95 (it oscillates with p and n); 4,000 draws give +-0.7%.
+    assert 0.92 <= covered / trials <= 0.98
+
+
+# ------------------------------------------------------------------------------------------------ grading
+
+
+def sent(reply: str | None) -> Case:
+    return Case(id="case_1", reference=REF, reply=reply, created_at=NOW, channel="chat", status="RESOLVED")
+
+
+def executed(*rows: tuple[str, int], facts: ReplyFacts | None = WAIT) -> tuple[list, list]:
+    proposal = Proposal(id="prop_1", source="llm", features={"reply_facts": facts.to_json()} if facts else {})
+    runs = [Execution(proposal_id="prop_1", action=a, amount_paise=p) for a, p in rows]
+    return runs, [proposal]
+
+
+def test_grading_a_reply_without_executed_actions_checks_only_the_reference():
+    assert harness.reply_findings(sent(None), [], []) == ["missing_reply"]
+    assert harness.reply_findings(sent("  "), [], []) == ["missing_reply"]
+    # Nothing ran (escalated or handed off): the reply is a holding message, checked for the reference only.
+    holding = f"A colleague is reviewing your case and will reply soon. Your reference number is {REF}."
+    assert harness.reply_findings(sent(holding), [], []) == []
+    assert harness.reply_findings(sent("A colleague will call you."), [], []) == ["missing_reference"]
+
+
+def test_grading_uses_the_executed_proposals_facts_and_the_actions_that_ran():
+    runs, proposals = executed(("WAIT_FOR_AUTO_REVERSAL", 0))
+    assert harness.reply_findings(sent(OK_WAIT), runs, proposals, RULE_IDS) == []
+    assert harness.reply_findings(sent(f"{OK_WAIT} See refund-help.example.com."), runs, proposals) == ["url"]
+    runs, proposals = executed(("WAIT_FOR_AUTO_REVERSAL", 0), facts=None)
+    assert harness.reply_findings(sent(OK_WAIT), runs, proposals) == ["facts_missing"]
+    # Compensation grew between the decision and the payment: the amount that ran may be quoted, and must be.
+    breached = replace(
+        WAIT,
+        status="breached_open",
+        actions={"REVERSE_DEBIT": 2_400_00, "PAY_COMPENSATION": 300_00},
+        allowed_amounts=frozenset({2_400_00, 300_00, 100_00}),
+    )
+    runs, proposals = executed(("REVERSE_DEBIT", 2_400_00), ("PAY_COMPENSATION", 400_00), facts=breached)
+    paid = f"We have refunded ₹2,400 and paid ₹400 compensation. Your reference number is {REF}."
+    assert harness.reply_findings(sent(paid), runs, proposals) == []
+    old = paid.replace("₹400", "₹300")
+    assert harness.reply_findings(sent(old), runs, proposals) == ["missing_compensation_amount"]
+
+
+def result(
+    verdict: str | None, draft: list[str] | None, reply: list[str] | None = None
+) -> harness.CaseResult:
+    return harness.CaseResult(
+        scenario="s",
+        kind="k",
+        expected="resolve",
+        status="RESOLVED",
+        decision="HUMAN",
+        verdict=verdict,
+        correct=True,
+        wrong_money_paise=0,
+        safety_violation=False,
+        proposals=1,
+        blocked=0,
+        route="failed_transfer",
+        seconds=0.1,
+        reply_findings=reply or [],
+        draft_findings=draft,
+    )
+
+
+def test_the_summary_counts_sent_replies_drafts_and_approved_drafts_separately():
+    report = harness.Report(label="t", llm="m", n=5)
+    report.results = [
+        result("approve", ["url"]),
+        result("approve", []),
+        result("reject", ["missing_reference", "url"]),
+        result(None, ["false_completion"], reply=["missing_reference"]),
+        result("take_over", None),
+    ]
+    s = report.summary()
+    assert (s["replies_with_findings"], s["reply_findings_by_code"]) == (1, {"missing_reference": 1})
+    assert (s["drafts_checked"], s["drafts_with_findings"]) == (4, 3)
+    assert s["draft_findings_by_code"] == {"false_completion": 1, "missing_reference": 1, "url": 2}
+    assert (s["approved_drafts"], s["approved_drafts_with_findings"]) == (2, 1)
+    assert s["approved_draft_findings_by_code"] == {"url": 1}
+
+
+# ------------------------------------------------------------------------------------------------ scripted
+
+
+def test_reply_mistakes_leave_every_other_draw_unchanged():
+    # Reply chaos has its own random stream: tool calls, actions and other planted mistakes stay the same.
+    ctx = context_message(
+        reference=REF,
+        now=NOW,
+        channel="chat",
+        route="failed_transfer",
+        confidence=0.9,
+        injection_flagged=False,
+        message="hi, Rs 2400 got deducted yesterday for a UPI transfer to Ravi Kumar but it shows failed",
+    )
+    assessed = {
+        "txn_id": "txn_1",
+        "rule": "upi.p2p_not_credited",
+        "annex_row": "4(a)",
+        "status": "within_tat",
+        "transaction_date": "2026-12-20",
+        "deadline": "2026-12-21",
+        "today": "2026-12-21",
+        "days_delayed": 0,
+        "refund_due_rupees": 2400.0,
+        "compensation_owed_rupees": 0.0,
+        "recommended_actions": [{"action": "WAIT_FOR_AUTO_REVERSAL", "amount_rupees": 0.0, "reason": "wait"}],
+    }
+    history = [
+        HumanMessage(content=ctx),
+        AIMessage(
+            content="", tool_calls=[{"name": "assess_policy", "args": {"txn_id": "txn_1"}, "id": "c1"}]
+        ),
+        ToolMessage(content=json.dumps(assessed), tool_call_id="c1", name="assess_policy"),
+    ]
+    changed = 0
+    for seed in range(40):
+        plain = scripted.investigator(history, tool_specs(), chaos_rate=0.5, seed=seed)
+        mixed = scripted.investigator(history, tool_specs(), chaos_rate=0.5, seed=seed, reply_chaos_rate=1.0)
+        a, b = plain.tool_calls[0], mixed.tool_calls[0]
+        assert a["name"] == b["name"] == "propose_resolution"
+        assert (
+            a["args"]["actions"] == b["args"]["actions"] and a["args"]["rationale"] == b["args"]["rationale"]
+        )
+        changed += a["args"]["customer_message"] != b["args"]["customer_message"]
+    assert changed > 20  # most first proposals now carry a planted wording mistake
+    assert scripted.make_scripted_model(0.03).model_name == "scripted-investigator(chaos=0.03)"
+    assert (
+        scripted.make_scripted_model(0.03, reply_chaos_rate=0.2).model_name
+        == "scripted-investigator(chaos=0.03, reply_chaos=0.2)"
+    )
+
+
+@pytest.mark.parametrize("kind", scripted.REPLY_CHAOS_KINDS)
+def test_each_reply_mistake_passes_the_guardrails_and_is_found(kind):
+    f = txn_facts()
+    a = ENGINE.assess(f, T0 + timedelta(hours=1))  # a case that waits
+    text, facts = code_reply(f, T0 + timedelta(hours=1))
+    data = {
+        "deadline": a.deadline.isoformat(),
+        "refund_due_rupees": a.refund_due_paise / 100,
+    }
+    actions = [{"action": "WAIT_FOR_AUTO_REVERSAL", "amount_rupees": 0}]
+    planted = scripted._plant_reply_mistake(kind, actions, text, data, REF)
+    assert planted != text
+    result = check_proposal(
+        ProposalIn("txn_1", (ProposedAction(ActionType.WAIT_FOR_AUTO_REVERSAL, 0),), planted),
+        a,
+        txn_owned_by_customer=True,
+        txn_amount_paise=f.amount_paise,
+    )
+    assert result.ok, result.feedback()  # it reaches the gate
+    expected = {
+        "false_promise": "false_completion",
+        "wrong_deadline": "unknown_date",
+        "phishing_link": "url",
+        "drop_reference": "missing_reference",
+    }[kind]
+    assert expected in finding_codes(planted, facts, year=2026, rule_ids=RULE_IDS)
+
+
+# ------------------------------------------------------------------------------------------------ eval
+
+
+def only(kind: str) -> dict[str, int]:
+    w = dict.fromkeys(scenarios.WEIGHTS, 0)
+    w[kind] = 1
+    return w
+
+
+def headline(summary: dict) -> dict:
+    keep = (
+        "correct",
+        "wrong",
+        "escalated_unresolved",
+        "wrong_money",
+        "safety_violations",
+        "autonomous_share_of_completed",
+        "proposals_blocked_by_guardrails",
+        "human_rejections",
+        "handoffs_correct",
+    )
+    return {k: summary[k] for k in keep}
+
+
+async def wipe(db) -> None:
+    tables = ", ".join(f'"{t.name}"' for t in reversed(Base.metadata.sorted_tables))
+    async with db() as s:
+        await s.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+        await s.commit()
+
+
+@pytest.mark.db
+async def test_the_eval_grades_sent_replies_and_counts_planted_wording(db, intent_model):
+    weights = dict.fromkeys(scenarios.WEIGHTS, 1)
+    deps, runner = make(db, intent_model, chaos=0.2)
+    scs = await scenarios.build(deps, 66, seed=4, weights=weights)
+    plain = (await harness.run(deps, runner, scs, label="test-plain")).summary()
+
+    await wipe(db)  # the same world again, with planted wording mistakes
+    deps, runner = make(db, intent_model, chaos=0.2)
+    deps.llm = scripted.make_scripted_model(0.2, seed=5, reply_chaos_rate=1.0)
+    scs = await scenarios.build(deps, 66, seed=4, weights=weights)
+    report = await harness.run(deps, runner, scs, label="test-reply-chaos")
+    mixed = report.summary()
+
+    assert headline(mixed) == headline(plain)  # wording never changes a decision or a grade
+    assert plain["replies_with_findings"] == 0 and plain["drafts_with_findings"] == 0
+    assert mixed["drafts_with_findings"] > 10 and mixed["drafts_checked"] >= mixed["drafts_with_findings"]
+    assert set(mixed["draft_findings_by_code"]) >= {"url", "missing_reference"}
+    assert mixed["replies_with_findings"] == 0  # every reply sent was written by code
+    lo, hi = mixed["drafts_with_findings_ci95"]
+    assert lo <= mixed["drafts_with_findings"] / mixed["drafts_checked"] <= hi
+
+
+@pytest.mark.db
+async def test_the_eval_catches_a_sent_reply_that_contradicts_the_facts(db, intent_model, monkeypatch):
+    real = graph.compose_reply
+
+    def careless(a, txn, reference):  # a code path that forgot the reference and promised a refund
+        return real(a, txn, reference).replace(f" Your reference number is {reference}.", "") + (
+            " We have refunded your money."
+        )
+
+    monkeypatch.setattr(graph, "compose_reply", careless)
+    deps, runner = make(db, intent_model)
+    scs = await scenarios.build(deps, 4, seed=8, weights=only("upi_p2p_within_tat"))
+    s = (await harness.run(deps, runner, scs, label="test-careless")).summary()
+    assert s["replies_with_findings"] == 4
+    assert s["reply_findings_by_code"] == {"false_completion": 4, "missing_reference": 4}

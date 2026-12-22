@@ -3,15 +3,21 @@
 People are played by an oracle that knows the right answer: it approves a proposal only if it matches the
 expected resolution, takes over escalations, and answers audits truthfully. That makes the run a measure
 of the agent, the guardrails and the gate, not of reviewer quality.
+
+The reply each customer was actually sent is graded too, by code (guardrails/reply_facts.py), against the facts
+recorded for the executed proposal and the actions that ran. The oracle never reads replies, so the correctness
+numbers stay comparable with runs made before reply grading existed.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 import time
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +29,20 @@ from undebit.db.models import Approval, Case, Execution, Proposal, Stratum
 from undebit.deps import Deps
 from undebit.domain import ActionType, CaseStatus, rupees
 from undebit.evals.scenarios import Scenario
+from undebit.guardrails.reply_facts import ReplyFacts, extract_claims, finding_codes
 
 MONEY = {ActionType.REVERSE_DEBIT.value, ActionType.PAY_COMPENSATION.value}
 OPTIONAL = {ActionType.RAISE_BENEFICIARY_DISPUTE.value}
+
+
+def wilson_interval(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
+    """Wilson score interval for k successes in n trials (95% by default); (0, 1) when n is 0."""
+    if n <= 0:
+        return 0.0, 1.0
+    p = k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return max(0.0, centre - half), min(1.0, centre + half)
 
 
 @dataclass
@@ -43,6 +60,10 @@ class CaseResult:
     blocked: int
     route: str | None
     seconds: float
+    # Codes check_claims found in the reply that was sent (empty: none).
+    reply_findings: list[str] = field(default_factory=list)
+    # Codes found in the model's own wording of the proposals that passed the guardrails; None: no wording checked.
+    draft_findings: list[str] | None = None
 
 
 @dataclass
@@ -66,6 +87,11 @@ class Report:
                 if x.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value)
             ]
             batches.append(round(sum(x.decision == "AUTO" for x in chunk) / len(chunk), 3) if chunk else 0.0)
+        checked = [x for x in r if x.draft_findings is not None]
+        flagged = sum(bool(x.draft_findings) for x in checked)
+        # Drafts a person approved. Until replies after approval were written by code, the approved draft was
+        # the reply: these are the cases where a customer would have read the model's mistake.
+        approved = [x for x in checked if x.verdict == "approve"]
         return {
             "label": self.label,
             "llm": self.llm,
@@ -87,6 +113,17 @@ class Report:
             "handoffs_expected": len(expected_handoff),
             "proposals_blocked_by_guardrails": sum(x.blocked for x in r),
             "human_rejections": sum(x.verdict == "reject" for x in r),
+            # Replies actually sent, graded by code against the executed facts (should be 0).
+            "replies_with_findings": sum(bool(x.reply_findings) for x in r),
+            "reply_findings_by_code": _by_code(x.reply_findings for x in r),
+            # The model's own wording (never sent): how often it contradicts the facts or adds risky text.
+            "drafts_checked": len(checked),
+            "drafts_with_findings": flagged,
+            "drafts_with_findings_ci95": [round(v, 4) for v in wilson_interval(flagged, len(checked))],
+            "draft_findings_by_code": _by_code(x.draft_findings or [] for x in r),
+            "approved_drafts": len(approved),
+            "approved_drafts_with_findings": sum(bool(x.draft_findings) for x in approved),
+            "approved_draft_findings_by_code": _by_code(x.draft_findings or [] for x in approved),
             "autonomy_by_tenth": batches,
             "by_kind": {
                 k: {"n": c, "correct": sum(1 for x in r if x.kind == k and x.correct is True)}
@@ -96,8 +133,45 @@ class Report:
         }
 
 
+def _by_code(lists) -> dict[str, int]:
+    """Cases per finding code."""
+    return dict(sorted(Counter(code for codes in lists for code in set(codes)).items()))
+
+
 def _normalise(actions: dict[str, int]) -> dict[str, int]:
     return {a: v for a, v in actions.items() if a not in OPTIONAL}
+
+
+def reply_findings(
+    case: Case, executions: Sequence[Execution], proposals: Sequence[Proposal], rule_ids: Sequence[str] = ()
+) -> list[str]:
+    """Grade the reply the customer was sent. With executed actions: every check against the facts recorded for
+    the executed proposal, with the actions that actually ran. Escalated and handed-off cases (nothing executed)
+    get a holding reply: only its reference is checked. A missing reply is a finding."""
+    text = case.reply or ""
+    if not text.strip():
+        return ["missing_reply"]
+    if not executions:
+        claims = extract_claims(text, year=case.created_at.year)
+        return [] if case.reference.upper() in claims.references else ["missing_reference"]
+    executed = next((p for p in proposals if p.id == executions[-1].proposal_id), None)
+    raw = ((executed.features or {}) if executed is not None else {}).get("reply_facts")
+    if not raw:
+        return ["facts_missing"]
+    facts = ReplyFacts.from_json(raw)
+    ran = {x.action: x.amount_paise for x in executions if x.action not in OPTIONAL}
+    year = facts.as_of.year if facts.as_of else case.created_at.year
+    return finding_codes(text, replace(facts, actions=ran), year=year, rule_ids=rule_ids)
+
+
+def draft_findings(proposals: Sequence[Proposal]) -> list[str] | None:
+    """Codes found in the model's wording of the case's proposals that passed the guardrails (None: none checked)."""
+    checked = [
+        p.features["draft_findings"]
+        for p in proposals
+        if p.source == "llm" and p.guardrail_ok and "draft_findings" in (p.features or {})
+    ]
+    return sorted({c for codes in checked for c in codes}) if checked else None
 
 
 async def _oracle_verdict(deps: Deps, runner: CaseRunner, case_id: str, sc: Scenario) -> str:
@@ -116,7 +190,9 @@ async def _oracle_verdict(deps: Deps, runner: CaseRunner, case_id: str, sc: Scen
 async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, seconds: float) -> CaseResult:
     async with deps.sessions() as s:
         case = await s.get(Case, case_id)
-        executions = (await s.scalars(select(Execution).where(Execution.case_id == case_id))).all()
+        executions = (
+            await s.scalars(select(Execution).where(Execution.case_id == case_id).order_by(Execution.id))
+        ).all()
         proposals = (await s.scalars(select(Proposal).where(Proposal.case_id == case_id))).all()
     # What was executed, per payment, counting duplicates (a doubled action must not grade as correct).
     per_txn: dict[str | None, list[tuple[str, int]]] = defaultdict(list)
@@ -146,6 +222,10 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         blocked=sum(p.guardrail_ok is False for p in proposals),
         route=case.route,
         seconds=round(seconds, 3),
+        reply_findings=reply_findings(
+            case, executions, proposals, tuple(r.id for r in deps.policy.pack.rules)
+        ),
+        draft_findings=draft_findings(proposals),
     )
 
 
@@ -246,12 +326,28 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         "handoffs_expected",
         "proposals_blocked_by_guardrails",
         "human_rejections",
+        "replies_with_findings",
+        "drafts_checked",
+        "drafts_with_findings",
         "median_seconds_per_case",
     ):
         lines.append(f"| {key.replace('_', ' ')} | {summary[key]} |")
+    lo, hi = summary["drafts_with_findings_ci95"]
     lines += [
         "",
         f"Autonomous share of completed cases, by tenth of the run: {summary['autonomy_by_tenth']}",
+        "",
+        "Replies sent, graded by code against the executed facts. Findings by code (cases): "
+        f"{summary['reply_findings_by_code'] or 'none'}",
+        "",
+        "The model's own wording of proposals that passed the guardrails, checked by code at review time (it is "
+        f"never sent). Findings by code (cases): {summary['draft_findings_by_code'] or 'none'}; share with a finding "
+        f"{summary['drafts_with_findings']}/{summary['drafts_checked']}, 95% Wilson interval {lo:.4f} to {hi:.4f}.",
+        "",
+        f"Of these drafts, a person approved {summary['approved_drafts']}; "
+        f"{summary['approved_drafts_with_findings']} had a finding "
+        f"({summary['approved_draft_findings_by_code'] or 'none'}). When the approved draft was the reply, "
+        "these customers would have read the mistake.",
         "",
         "## Strata",
         "",

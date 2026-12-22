@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     chaos_rate: float = Field(
         0.0, ge=0.0, le=1.0, description="scripted model only: share of proposals with a planted mistake"
     )
+    reply_chaos_rate: float = Field(
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description="scripted model only: share of first proposals whose customer message has a planted mistake",
+    )
     chaos_seed: int = 7
 
     # Autonomy and guardrails
