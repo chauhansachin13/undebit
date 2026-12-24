@@ -113,8 +113,9 @@ comparison.
 ## Running it on another machine
 
 `evals/run_remote.sh` sets up a fresh Ubuntu 24.04 machine (a temporary cloud container, a VM or a Colab terminal), checks
-out one or more commits and runs a list of evaluations a few at a time. The large runs in `reports/` were made this way,
-in Azure Container Instances.
+out one or more commits and runs a list of evaluations a few at a time. It can upload the reports to a storage container,
+each round into a folder of its own, so a run that failed never shows the report of an earlier one. The large runs in
+`reports/` were made this way, in Azure Container Instances.
 
 The scenarios of a run follow from its seed alone, so a risk model must be trained on another seed than the one it is
 evaluated on. The script trains on seed 7 when it is given no model; the evaluations here use seed 42.

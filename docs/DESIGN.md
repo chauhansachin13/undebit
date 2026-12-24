@@ -112,8 +112,8 @@ system must earn autonomy, kind of case by kind of case, with evidence.
   with another.
 - Each stratum keeps two counters: answers `n` and wrong ones `k`. Answers come from human verdicts while a person
   approves everything (shadow mode), and afterwards from a random 10% audit of the agent's own decisions and from the
-  decisions the gate still sends to a person. Rejected, audited wrong or taken over by a person counts as wrong. So does
-  a request the system had to close because the run behind it failed for good: nobody accepted that proposal.
+  decisions the gate still sends to a person. Rejected, audited wrong or taken over by a person counts as wrong. What the
+  guardrails refused is not counted either way: it could not have run.
 - Answers count in the order the decisions were **asked for**, stopping at the first one still waiting. Counted in the
   order people answer, a slow answer about a wrong proposal would make a certificate easier to earn: in simulated strata
   exactly at the budget, wrong answers that come 200 decisions late raise false certificates from 5% to 23%
@@ -203,26 +203,34 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
 
 - **Decisions are claimed in the database.** A person's click runs
   `UPDATE approvals SET status = 'CLAIMED', verdict = ... WHERE id = :seen AND status = 'PENDING'`. Only one click can
-  win, the click must name the request the person saw, and the graph reads the verdict from that row, not from the
-  resume payload (LangGraph can replay an earlier resume value after a failed step).
+  win, the click must name the request the person saw, and the step that waited reads the verdict from that row.
+  LangGraph is only told to go on: an answer that it held itself could be replayed after a failed step.
 - **Runs heal themselves.** A failed step is retried from its checkpoint; after three failures the case goes to a person
   with a holding reply. A run in flight is marked on the case (`run_started_at`), and the mark is refreshed every
   minute, so a slow run (a model that takes its time) is not taken for a dead one. A run that ends clears the mark; a
   run that is cut off (a killed process, or a task cancelled when the server stops) leaves it, and once it is 30 minutes
-  old the sweeper re-drives the case from its last checkpoint. The mark also says whose run it is: a process that wakes
-  up after another one has taken its case over stops, and cannot rewrite a proposal that somebody was asked about or
-  that was carried out. On shutdown the API first waits up to 20 seconds for runs in flight.
+  old the sweeper re-drives the case from its last checkpoint. A sweep takes a case over only if the mark is still the
+  one it saw when it looked for dead runs, so a run that shows a sign of life in between keeps its case. On shutdown the
+  API first waits up to 20 seconds for runs in flight.
+- **Two runs of a case can overlap.** A machine that was suspended wakes up long after another process went on with its
+  case. So every step looks at the case, under its row lock, before it writes. A run that comes to a step the case has
+  left behind joins the other run at the request that waits for a person, or stops. It cannot ask a second time, rewrite
+  a proposal that somebody was asked about, put a settled case back into the queue, or pay again.
 - **Every step is safe to run twice.** A proposal has one approval request and one audit, however often the step that
   asks for them runs. The transaction that settles a case also stores its reply and its status, so a case cannot be paid
   and then told something else. Once a payment is committed, a repeated step neither judges nor pays it again: it only
   finishes what comes after. A Slack post that was cut off is sent again (one that Slack refused is recorded on the
   case; the console shows every open request in any case), and every money movement has an idempotency key.
-- **One owner at a time.** A case that a person has is never paid by a later run or sweep. When a run fails for good, a
-  request that nobody answered is closed, and a decision that was given but could not be carried out is counted and
-  handed over with the case: left open, either would stop the counters of its stratum, which read answers in order.
+- **One owner at a time.** A case that a person has is never paid by a later run or sweep.
+- **An open request can always be answered.** If a run fails for good after it has asked a person, the request stays open,
+  and the answer starts the case again at that point, from what is stored with the request: what the approver was shown
+  is what runs. A decision that was given but cannot be carried out is counted and handed over with the case. Without
+  that the counters of its stratum would stop, because they read answers in order.
 - **Starting up is quiet.** The schema check reads the catalog first and changes only what is missing, one statement per
   transaction, so a new version can start while another one is still working on the same database. An advisory lock lets
-  one process check at a time, so two that start together do not both create the same column.
+  one process check at a time, so two that start together do not both create the same column. LangGraph's own tables are
+  set up one process at a time as well, and the first rows (the ledger's own accounts, the simulated clock) are written by
+  whichever process comes first.
 - **Every reply a customer gets is written by code.** After executed actions (an autonomous decision, or a proposal a
   person approved) the reply is composed from the facts and amounts that run. While a person owns the case the customer
   gets a holding reply with the reference. No text the model wrote is sent on any path, so a promise in words ("fifty
@@ -238,7 +246,8 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   text, with links made unclickable.
 - **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
   choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
-  only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.
+  only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again, always
+  with that day's amounts and reply.
 - **The sweeper only scans what can still be owed.** Payments are marked settled when nothing more can be owed, so the
   scan does not grow with history, and a payment that a person owns is never reopened automatically. It also waits
   while a complaint from the same customer has not yet worked out which payment it is about.

@@ -91,8 +91,8 @@ Phase B (this section's second commit):
 - `approval_view` (Slack, the console, `GET /v1/approvals`): `reply` is the outgoing reply (`customer_message` on rows
   made before the column existed), `reply_source` is `code` or `model`, `model_draft` is the model's wording,
   `draft_findings` what code found in it, `rationale_source` is `model` for the agent's proposals, and
-  `customer_message_source` is `customer`. The case view's proposals add `source`, `outgoing_reply` and
-  `draft_findings`.
+  `customer_message_source` is `customer` (`code` where nobody complained and code says so). The case view's proposals
+  add `source`, `outgoing_reply` and `draft_findings`.
 - Slack (`channels/slack.py`): "Reply the customer will get (written by code from the amounts above)"; below it a
   context line "Agent's own wording (model text, unverified, not sent)" with its first 300 characters, links made
   unclickable (`example[.]com`), and one bullet per finding.
@@ -101,6 +101,21 @@ Phase B (this section's second commit):
   (model text, unverified):".
 - Unchanged: hand-offs and failure messages (already code text), the policy's fix (already code), and the reply
   written again at execution when the compensation grew.
+
+After three independent reviews of all five upgrades:
+
+- Every text says who wrote it and whether the customer got it, in Slack, the console, the API and the MCP tools. Once a
+  request is decided, the card shows what the customer was really told (`customer_got`), which after a rejection is not
+  the reply that was asked for. A text that code put in the place of a model that gave up is no longer shown, or graded,
+  as the model's.
+- The transaction that settles a case stores its reply too, so a crash between the two cannot leave a customer with the
+  wrong one.
+- `reply_facts.py` was rewritten around clauses: who did what to the money, in which tense, under which condition. Its
+  first version did well on the example sentences written beside it and badly on others. `undebit reply-bench` now scores
+  it on sentences by a writer who had not seen it.
+- The checker reads text that a customer can influence, on the thread that runs every other case. A message that repeated
+  the case reference a thousand times kept it busy for about a minute; the same text now takes a few milliseconds, and
+  a test holds its running time linear in the length of the text.
 
 ### How it was measured
 
@@ -129,7 +144,7 @@ proposals that passed the guardrails (5,676 cases have one); 3,988 of those prop
 
 | Run | Code | Correct | Wrong | Wrong money | Safety violations | Autonomous | Blocked | Rejections | Handoffs | Replies sent with a finding | Drafts with a finding | Flagged drafts a person approved |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `final` (published) | 206f524 | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | not graded | not checked | - |
+| `final`, first version (`reports/eval-final.md` as of 206f524) | 206f524 | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | not graded | not checked | - |
 | `final-pre206` | 238fb17 + the grader only | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | **1** | 1 | 1 |
 | `replychaos-pre206` (`--reply-chaos 0.2`) | 238fb17 + the grader only | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | **607** | 827 | 607 |
 | `final-replyA` | phase A | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | 0 | 1 | 1 |
@@ -166,25 +181,47 @@ proposals that passed the guardrails (5,676 cases have one); 3,988 of those prop
   "We have refunded ₹4,600 to your account" and its two findings. After "Approve and execute" the customer got the
   code reply.
 
+**The checker on sentences it had not seen** (`reports/reply-bench.md`). A language model that knew the situation, but not
+the checker, wrote labelled sentences: false claims that the money was paid, requests for a secret, and harmless ones with
+the same words. First run of each version of the checker on a set:
+
+| Checker | Sentences | False claims found | Requests for a secret found | Harmless sentences flagged |
+|---|---|---|---|---|
+| first version | set 1, hard and varied | 3 of 40 | 8 of 40 | 14 of 80 |
+| first version | set 2, usual wording | 6 of 50 | 21 of 50 | 9 of 100 |
+| rewritten, with what set 1 had shown | set 2, usual wording | 40 of 50 | 43 of 50 | 2 of 100 |
+
+The misses on set 2 were fixed afterwards, so what the checker finds today should be a little better, but only a third
+set could show it.
+
+**A real model's wording** (`reports/eval-azure-gpt-4.1-mini-100.md`: GPT-4.1 mini on Azure OpenAI, 100 cases, seed 11).
+The check looked at 95 drafts and found something in 24 (25%, 95% Wilson interval 18% to 35%).
+
+- A person approved 77 of them. 6 (8%, interval 4% to 16%) promised the money by a date that the model had made up, such
+  as "by December 24" for money that is paid as soon as the case is approved. The first version sent
+  approved drafts as they were, so customers would have read those promises.
+- The other 18 were written for cases the agent handed to a person. 17 leave out the reference, and in 11 cases the
+  model says that it could not find a payment that was there. The customer gets the holding reply.
+- All 95 texts were then read one by one beside the facts of their cases. The 71 approved drafts without a finding had no
+  wrong amount or date and no false claim that money was paid. One gave a reason that nobody knows ("an issue on the
+  beneficiary end"). So the check missed none of the mistakes it looks for in this run, but 71 texts are too few to say
+  that it never does.
+
 ### Limits
 
 - Runs with the scripted model test the plumbing. Its drafts are `compose_reply` text plus planted mistakes, so
-  "drafts with a finding" measures the planted rate and the grader's recall on four planted kinds, not a real model.
-  The plan's real-model run (Qwen3 8B on the Colab notebook, 20 cases, drafts with a finding with a 95% Wilson
-  interval) was not run in this round: it needs the notebook and a GPU.
+  "drafts with a finding" measures the planted rate and the grader's recall on four planted kinds, not a real model. The
+  numbers for a real one are above.
 - Sent replies already had no findings on phase A, because 206f524 changed the approved path before this work began.
   The runs on the older code show what that change prevented: every flagged draft a person approved.
-- The checker reads patterns. It catches the listed amounts, dates, references and phrasings. It misses paraphrases
-  ("your money is back"), other languages beyond the listed Hindi currency words, social engineering without a link or
-  a secret word ("call this number"), and relative dates ("next Monday"). It can also misfire: "we have sent your
-  complaint" counts as a payment claim (the verb list follows the plan), and a missing space after a full stop
-  ("credited.In") reads as a link. Findings are warnings and decide nothing; once every reply is written by code, the
-  grader is mainly a regression test for `compose_reply` and the fixed texts.
+- The checker reads patterns, so a claim in words it does not know is missed, and so are other languages beyond the listed
+  Hindi currency words, social engineering without a link or a secret word ("call this number") and relative dates ("next
+  Monday"). A name like "Booking.com" reads as a link. "Nothing found" is no proof that a text is right, and the cards do
+  not say it is. Findings are warnings and decide nothing.
 - Escalation wording is checked against an empty set of facts, so any amount or date in it is a finding.
 - Rows made before `outgoing_reply` existed show `customer_message` as the reply, labelled as model text, even where
-  206f524 stored the code's text there. An approval requested by a version before 206f524 and decided after this change
-  still sends the reply kept in its LangGraph checkpoint, which can be the model's draft. The public sandbox resets
-  every night.
+  206f524 stored the code's text there. When such a request is approved after this change, code writes the reply at that
+  moment; until dbdf33f the reply kept in its LangGraph checkpoint was sent, which could be the model's draft.
 - Updates sent to an earlier waiting case about the same payment, and the sweeper's own messages, are code text but
   are not graded: the eval grades each case once, when its run ends.
 - The `compose_reply` branches for compensation paid earlier and for a payment that never debited the customer do not
@@ -307,14 +344,24 @@ after thousands of clean answers, a new error rate three times the budget hides 
   each answer's chance of being wrong, given the ones before it, stays within the budget, false alarms come after at
   least 2,000 audited decisions on average.
 - `autonomy/strata.py`: the detector reads only audits of decisions made after certification, which are a uniform
-  random sample drawn when the decision is made, in decision order, up to the first audit still unanswered. The older
-  rules stay, and autonomy stops when any of them fires.
+  random sample drawn when the decision is made, in decision order, up to the first audit still unanswered. Two older
+  rules stay: an audited wrong payout ends autonomy at once, and so does a certificate that no longer holds. The third, a
+  separate test that the rate is above the budget, is gone. It could not fire before the certificate lapsed: after 1,000
+  answers that takes 3 wrong ones, the test needed 25.
 - An overdue-answer rule: more than 25 open audits, or a request older than 72 hours, and the stratum waits for a person
   (fail closed).
-- Found while wiring this in, and fixed for the certificate too: answers now count in decision order; a proposal a person
-  takes over counts as wrong (it used to leave no answer at all); answers about decisions made before a revocation no
-  longer count towards the next attempt; and only a certified stratum can be revoked (an uncertified one used to be
-  started afresh when its first answers were wrong, a free extra attempt).
+- Found while wiring this in, and fixed for the certificate too: answers now count in decision order; a proposal a
+  person takes over counts as wrong (it used to leave no answer at all); answers about decisions made before a
+  revocation no longer count towards the next attempt; and only a certified stratum can be revoked (an uncertified one
+  used to be started afresh when its first answers were wrong, a free extra attempt). The order matters: in simulated
+  strata whose true error rate is exactly the budget, wrong answers that arrive 200 decisions late raise false
+  certificates from 5% to 23% when answers count as they arrive (`reports/drift-bench.md`).
+- An alarm threshold at or below 45 (at a 1% budget) is refused: correct audits alone settle the detector there, so a
+  perfect agent would set it off.
+- Independent reviews of this change found more gaps, all closed: a decision the gate had already allowed still ran if
+  the certificate or the kill switch changed before it executed; a request left behind by a failed run blocked the
+  counters for ever; an answer about a proposal that the guardrails had refused was counted for the agent; and a
+  certificate from before its settings were stored could outlive a wrong answer.
 - `undebit drift-bench` runs the Monte Carlo below; `undebit eval --switch-after N` changes the agent part way through a
   run.
 
@@ -344,7 +391,19 @@ median time to a false alarm is about 27,600 at 0.5% and 7,900 at 0.7%. The olde
 more often than that: 45% of strata that run at 0.3% lose a fresh certificate within 200 answers (they keep their
 answers, so they can earn it back).
 
-DRIFT_ROWS
+Through the whole system (`reports/agent-change/eval-drift-on.md` and `eval-drift-off.md`): the same 26,000 cases twice,
+with every autonomous decision audited. After case 20,000 the agent starts to pick the wrong one of two payments now and
+then. That shows in one certified kind of case, small UPI transfers closed as "nothing owed": 3 of its 2,079 answers
+were wrong before the change, 21 of the next 600 after it.
+
+| | Drift alarm | Without it |
+|---|---|---|
+| The agent stops deciding this kind of case alone | at case 20,117: the alarm | at case 20,489: the certificate lapses |
+| Decided alone until then | 9 | 51 |
+| Of these wrong | 3 | 7 |
+
+The other ten certified kinds of case kept their autonomy in both runs. This is one example, not a measurement: the
+delays to expect are those of the Monte Carlo above.
 
 ### Limits
 
@@ -375,19 +434,36 @@ alone from its first case on answers it had never given.
 
 ### What changed
 
-`agent/version.py` makes a fingerprint of the model, its effort settings, the prompt, the tools, the limits, the rule
-pack and the certificate's own settings (or takes a release name from `UNDEBIT_AGENT_VERSION`). Stratum keys end in it,
-so a new agent starts in shadow mode and earns its own certificates. Proposals, traces and the risk model's metadata
-record the version; the console shows it and says when it has earned nothing yet. Changing the certificate's budget, risk
-or prior starts new counters too, since testing old answers against a new rule would break the guarantee.
+`agent/version.py` makes a fingerprint of the model and the server it runs on, its effort settings, the prompt, the
+tools, the limits, the rule pack and the certificate's own settings. Stratum keys end in it, so a new agent starts in
+shadow mode and earns its own certificates. Proposals, traces and the risk model's metadata record the version; the
+console shows it and says when it has earned nothing yet. Changing the certificate's budget, risk or prior starts new
+counters too, since testing old answers against a new rule would break the guarantee. For the same reason a release
+named with `UNDEBIT_AGENT_VERSION` still carries a fingerprint of those settings after its name.
+
+An answer can arrive for a decision of the version before. It is counted for that version and tested with the settings that
+version ran with, which are stored with its counters. So after a rollback the old version finds the certificate it really
+has: not one it lost in the meantime, and not a missing one because of a single wrong answer.
 
 ### Results
 
-Two-phase runs on the same 7,000 cases (seed 42, chaos 0.03 before case 5,000, no risk model, so that only the
-certificate stands in the way). "Bad" swaps in an agent that picks the wrong one of two payments in half the ambiguous
-cases; "same" swaps in the same quality of agent.
+Runs of 7,000 cases each in which another agent takes over after case 5,000 (chaos 0.03 before that, no risk model, so
+that only the certificate stands in the way). "Bad" is an agent that picks the wrong one of two payments in half the
+ambiguous cases; "same" is as good as the one before. The 2,000 cases after the change (`reports/agent-change/`,
+`eval-vb-*.md`):
 
-VB_ROWS
+| New agent | Certificates | Runs | Decided alone | Of these wrong | Decided by a person |
+|---|---|---|---|---|---|
+| bad | kept (before) | 7 (seeds 42 and 1 to 6) | 7,090 | 34 (0 to 21 per run) | 6,119 |
+| bad | one set per version (now) | the same 7 | 5 | 0 | 13,204 |
+| same | kept (before) | 1 (seed 42) | 1,253 | 1 | 631 |
+| same | one set per version (now) | the same 1 | 24 | 0 | 1,860 |
+
+All 34 wrong decisions closed a case as "nothing owed" because the agent looked at the wrong one of two payments; no
+money moved wrongly. The test on all answers ended that certificate in each of the five runs with a mistake, after 1 to
+153 decisions of the new agent. The five decisions that the new version made alone came after it had earned a
+certificate of its own. The last two rows are the price: after a release that made nothing worse, people decide about
+three times as many cases until the certificates are earned again.
 
 ### Limits
 
@@ -432,9 +508,16 @@ Correct answers needed for a certificate at a 1% budget and 5% risk (exact), by 
 
 Certifying a stratum whose true error rate is exactly 1% within 20,000 answers happens in 4.8% of streams (computed
 exactly; 4.1% with the uniform prior), inside the promised 5%. The price is speed near the budget: at a true 0.7% the
-median stratum needs 7,267 answers instead of 6,032.
+median stratum needs about 7,300 answers instead of 6,000.
 
-PRIOR_ROWS
+End to end, on the same 6,000 cases (seed 42, chaos 0.03, `--use-risk`):
+
+| Prior | Correct | Wrong | Decided alone | First decisions alone | Asked a person who approved |
+|---|---|---|---|---|---|
+| uniform (`reports/eval-trust-uniform.md`) | 5,966 | 0 | 1,441 (26.5% of completed cases) | in the 5th tenth of the run | 3,988 |
+| Beta(1, 300) (`reports/eval-final.md`) | 5,966 | 0 | **1,806 (33.3%)** | in the 4th tenth | 3,623 |
+
+The same five strata earn a certificate in both runs, and the same four keep it to the end.
 
 ### Limits
 

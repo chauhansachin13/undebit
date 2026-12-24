@@ -102,33 +102,40 @@ Autonomy is also taken away:
 - **at once**, when an audit finds that the agent moved money wrongly;
 - **when mistakes start to rise**: an e-detector reads the audits of the agent's own decisions and restarts its evidence
   at every step, so thousands of old correct answers cannot hide a new problem;
-- **when all the evidence since the certificate's first answer** says the stratum is above budget, or no longer below it;
+- **when all the evidence since the certificate's first answer** no longer says that the stratum is below the budget;
 - **while audits wait too long** for an answer: the agent does not act alone on evidence nobody has looked at;
 - **when the agent changes**: a certificate belongs to one version of the model, prompt, tools and rules. A new version
   starts in shadow mode, where every proposal goes to a person, and earns its own.
+
+Just before an autonomous decision runs, the gate looks once more, on today's amounts: at the certificate, overdue
+answers, the amount limit and a global stop switch. If anything changed since it decided, a person decides.
 
 ## Results
 
 From `undebit eval` runs in this repository ([`reports/`](reports/)): simulated payments with known right answers and
 a simulated reviewer who knows them (see [docs/EVALS.md](docs/EVALS.md) for the 22 scenario kinds and the grading).
-The two large runs use the offline scripted agent with a share of cases carrying a planted mistake; the third uses a real
-open model.
+The two large runs use the offline scripted agent with a share of cases carrying a planted mistake; the other two use
+real models.
 
-| Run | Agent | Cases | Correct | Wrong outcomes | Money moved wrongly | Safety violations | Decided by the agent alone |
+| Run | Agent | Cases | Correct | Handed to a person unsolved | Wrong outcomes | Money moved wrongly | Decided by the agent alone |
 |---|---|---|---|---|---|---|---|
-| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,966 | 0 | ₹0 | 0 | 1,441 (26.5% of completed cases; 56-68% in the last three tenths) |
-| [stress test](reports/eval-risk-train.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 0 | ₹0 | 0 | 62 (2.5% of completed cases) |
-| [real model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 13 | 0 | ₹0 | 0 | 0 (too few cases to earn any) |
+| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,966 | 34 | 0 | ₹0 | 1,806 (33.3% of completed cases; 56-69% in the last four tenths) |
+| [stress test](reports/eval-stress.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 223 | 0 | ₹0 | 126 (5.0% of completed cases) |
+| [real model](reports/eval-azure-gpt-4.1-mini-100.md) | GPT-4.1 mini on Azure OpenAI | 100 | 87 | 13 | 0 | ₹0 | 0 (too few cases to earn any) |
+| [real open model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 13 | 7 | 0 | ₹0 | 0 (too few cases to earn any) |
+
+No run had a safety violation (a fraud claim, an injection attempt, an international or an unknown payment decided
+without a person).
 
 - **Autonomy is earned, not granted.** In the final run, the share of completed cases the agent decided alone, by tenth
-  of the run: 0%, 0%, 0%, 0%, 18%, 19%, 41%, 63%, 68%, 56%. It starts in shadow mode, where every proposal goes to a
-  person, and a stratum switches to autonomous only when its certificate is earned (449 labelled decisions with none
-  wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 471 to 608
-  labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,441 autonomous decisions
+  of the run: 0%, 0%, 0%, 11%, 19%, 43%, 66%, 69%, 68%, 56%. It starts in shadow mode, where every proposal goes to a
+  person, and a stratum switches to autonomous only when its certificate is earned (374 labelled decisions with none
+  wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 401 to 546
+  labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,806 autonomous decisions
   were correct.
 - **When the agent is bad, it does not get autonomy.** With half of all cases carrying a planted mistake, guardrails
-  blocked 692 proposals and the reviewer caught 17 more; no wrong money moved, and the agent earned autonomy in only
-  2.5% of cases.
+  blocked 692 proposals and the reviewer caught 17 more; no wrong money moved, and the agent decided only 5% of the
+  completed cases alone.
 - **Guardrails do the heavy lifting.** 85 bad proposals were blocked in the final run (a tenfold amount, forgotten
   compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 52
   of those cases the agent fixed its proposal on the second try; the other 33 went to a person.
@@ -137,23 +144,34 @@ open model.
   case's stratum was already certified, so without the risk model the case would have closed on its own and told the
   customer nothing was owed (only the sweeper's separate deadline check could still have refunded the failed payment).
   The model rated it 0.98; a person looked and rejected it, and that wrong label took the stratum's certificate away
-  until it earns more evidence. The model raised 9 alarms in 6,000 cases: this catch and 8 false alarms. Seven of the
-  false alarms were in strata still in shadow mode, which a person was reviewing anyway, so the real cost was one extra
-  human review. It learned the signature from the stress run, where 17 of 18 proposals that picked a successful payment
-  out of two matches were wrong (held-out AUC 1.0, but on few wrong examples, so read it as "the signal is there", not
-  as a real-world accuracy).
+  until it earns more evidence. In all it raised 9 alarms; the other 8 proposals were right, and 7 of those would have
+  gone to a person anyway.
 - **People see what they must.** All 537 fraud claims, off-topic messages, international payments and unknown payments
   were handed to a person; none of the 325 prompt-injection or fraud cases was decided autonomously.
-- **A real small model is cautious, not wrong.** Qwen3 8B (thinking off, about 10 seconds per case on a T4 GPU, which
-  free Colab offers) got 13 of 20 right: 11 resolutions, every one approved as correct (including both "two similar
-  payments" cases and the injection attempt), and both fraud hand-offs. It handed the other 7 to a person (among them
-  the two payments that had actually succeeded, the revoked mandate and the wrong-amount claim). No proposal was
-  blocked or rejected, and no money moved wrongly. Run [`evals/colab/live_eval.ipynb`](evals/colab/live_eval.ipynb) to
-  reproduce it, or `undebit eval --provider anthropic` to try Claude. The guardrails and the gate turn a weaker model
-  into a cost (more human reviews), not a risk.
-- **Intent model** (TF-IDF + logistic regression, trains in about 8 seconds): 97.5% route accuracy on the Banking77 test
+- **Real small models are cautious, not wrong.** GPT-4.1 mini solved 77 of 100 cases itself, every one approved as
+  correct, and handed over the 9 it had to. In one more, the guardrails blocked it twice and a person approved the rule
+  pack's own fix. It gave the other 13 to a person, 11 of them because it could not find a payment that was there. Its
+  wording shows why code writes the replies: 6 of its 77 approved drafts promised the money by a date the model had made
+  up. The check caught all six, and the customers got the code's text. Qwen3 8B, on a free Colab GPU, got 13 of 20 right.
+  The guardrails and the gate turn a weaker model into a cost (more human reviews), not a risk. Reproduce with
+  `undebit eval --provider openai_compatible` or [`evals/colab/live_eval.ipynb`](evals/colab/live_eval.ipynb), or try
+  Claude with `--provider anthropic`.
+- **Intent model** (TF-IDF + logistic regression, trains in about 9 seconds): 97.6% route accuracy on the Banking77 test
   set (3,080 messages), 99.0% when it answers and abstains on the least certain 3%. On 20 held-out Indian-phrasing
   messages: 80% route accuracy; when unsure it abstains and the payment the agent finds decides the route.
+
+### What research papers changed
+
+Five changes came from recent papers. Each was measured before and after; [docs/RESEARCH.md](docs/RESEARCH.md) has the
+papers, the method, the full numbers and the limits.
+
+| Change | Idea from | Before | After |
+|---|---|---|---|
+| Every reply to a customer is written by code; the model's wording is only shown, as unverified | CaMeL, FIDES and design patterns against prompt injection | with wording mistakes planted in a fifth of 6,000 cases, 607 customers got a reply with a mistake | 0 |
+| Debits a customer does not recognise go to the fraud team first, with a certified cut-off | Neyman-Pearson classification | 3 of 10 fraud messages in Indian phrasing missed | 0 of 10 (the rows that showed the problem) |
+| A drift alarm on audited decisions | e-detectors | error rate rises to 3% after 5,000 answers with 0.3% wrong: noticed after 722 audits | after 165 |
+| A certificate belongs to one version of the agent | backward compatibility of model updates | a worse agent takes over in 7 runs: of the next 14,000 cases it decides 7,090 alone, 34 of them wrong | 5 alone, none wrong |
+| A certificate test tuned to low error rates | e-values and safe testing | 449 clean answers; 1,441 of 6,000 cases decided alone | 374; 1,806 |
 
 | The agent resolves a case on its own | A person decides while a stratum is still earning trust |
 |---|---|
@@ -214,10 +232,10 @@ The agent is model-agnostic; the guardrails and the gate do not depend on it.
 
 Create the app from `infra/slack/manifest.yaml` (Socket Mode, so no public URL), then set `UNDEBIT_SLACK_BOT_TOKEN`,
 `UNDEBIT_SLACK_APP_TOKEN`, `UNDEBIT_SLACK_CHANNEL` and `UNDEBIT_SLACK_APPROVERS` (the Slack user IDs allowed to decide;
-the buttons stay off until it is set). Each approval request shows the customer's words, the proposed
-actions and amounts, the reply the customer will get (written by code), the agent's own wording marked as unverified,
-the guardrail findings and every reason a person is needed, with Approve, Reject (asks for a reason) and Take over. The first click wins; later clicks are told who decided. Autonomous decisions
-picked for audit arrive with Correct and Wrong buttons.
+the buttons stay off until it is set). Each approval request shows the customer's words, the proposed actions and
+amounts, the reply the customer will get (written by code), the agent's own wording marked as unverified, the guardrail
+findings and every reason a person is needed, with Approve, Reject (asks for a reason) and Take over. The first click
+wins; later clicks are told who decided. Autonomous decisions picked for audit arrive with Correct and Wrong buttons.
 
 ### Tracing
 
@@ -301,8 +319,8 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
 - **A failed approval could be replayed as a different one.** If applying an approval failed half way (two approvers
   labelling a brand-new stratum at the same moment raced on its first row), LangGraph kept the consumed "approve" as a
   pending resume value, so a later "reject" could replay it and pay out. Decisions are now claimed with a conditional
-  `UPDATE ... WHERE status = 'PENDING'` before the graph resumes, and the graph reads the verdict from that row, never from
-  the resume payload. The first decision wins even across processes without Redis.
+  `UPDATE ... WHERE status = 'PENDING'` before the graph goes on, and the step that waited reads the verdict from that
+  row, so there is no answer left that could be replayed. The first decision wins even across processes without Redis.
 - **One exception stranded a case forever.** A model timeout inside a step left the case "investigating" with no reply,
   and the sweeper then skipped that payment for good. Runs now retry from their checkpoint, then hand the case to a person
   with a holding reply; the sweeper also re-drives cases that stopped half way.
@@ -327,6 +345,36 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
 - **The approver could see one thing and approve another.** When the agent failed review twice, the approver was shown
   its rejected amounts while Approve executed the rule pack's fix. The fix is now a separate proposal, shown exactly as it
   will be executed, and it earns the agent no credit towards autonomy.
+
+Adding the ideas from the papers, and reviewing that work, taught more:
+
+- **Counting answers as they arrive makes trust too cheap.** Someone who finds a mistake takes longer to answer, so the
+  right answers ran ahead of the wrong ones. In simulated strata exactly at the 1% budget, wrong answers that come 200
+  decisions late raise false certificates from 5% to 23% ([reports/drift-bench.md](reports/drift-bench.md)). Answers now
+  count in the order the decisions were made. A proposal that a person took over also left no answer at all, so the
+  agent's worst work was missing from its record; it now counts as wrong.
+- **Permission can be out of date by the time it is used.** The gate allowed a decision, the server restarted, someone
+  turned on the stop switch, and the decision still ran. The whole gate now looks again just before anything runs, on
+  that day's amounts. Tests: `backend/tests/test_upgrade_review.py`.
+- **A slow run looked like a dead one.** A run that took more than half an hour was taken for dead. The one that replaced
+  it saw the payment the first one had just made, found nothing owed any more, and the customer got two messages that
+  contradicted each other, though the money moved once. Runs now show a sign of life every minute, a run that was taken
+  over stops, and the payment, the reply and the case status are stored together. One test cuts a run off before every
+  single write and compares the end with a run that was never cut off (`backend/tests/test_cut_off_anywhere.py`).
+- **A fix for one race opened another.** Stopping a run that was taken over looked safe, but when both runs had already
+  written something, the one that stopped could leave a request on the screen that nobody could answer. Now each step
+  looks at the case before it writes, a run that comes late waits for the same answer as the other one, and an open
+  request can always be answered from what is stored with it. The test puts a run to sleep at each of its writes, lets a
+  second process finish the case, and wakes the first one up (`backend/tests/test_two_runs.py`).
+- **A model that cannot be called looks very careful.** With a wrong endpoint every case failed and went to a person, and
+  the report said "0 wrong outcomes". Reports now count the cases where the agent itself failed and say so first.
+- **A checker looks good on the sentences written beside it.** The check of the model's wording passed all its tests. On
+  sentences by a writer who had not seen it, it found 27 of 100 problems. Rewritten with what a first set of such
+  sentences showed, it found 83 of 100 in a second, unseen set, with 2 false alarms in 100 harmless sentences
+  ([reports/reply-bench.md](reports/reply-bench.md)). It still misses things, so the approval card never says that a
+  text is right, only that nothing was found.
+
+From building the first version:
 
 - **Re-checking a confidence bound after every label is not safe.** The first certification design re-checked a
   Clopper-Pearson bound after each decision. A simulation showed it would certify a stratum whose true error rate equals
@@ -355,8 +403,11 @@ fixed, and each has a regression test in `backend/tests/test_review_fixes.py`. T
 
 - The payment network is simulated. The `RailAdapter` interface is where a real switch connection goes.
 - The large runs use the offline scripted model with planted mistakes, which tests the pipeline, the guardrails and the
-  gate, not the quality of a real LLM. The real-model run is small (20 cases, Qwen3 8B). Run
-  `undebit eval --provider anthropic` (or any provider) for a bigger one.
+  gate, not the quality of a real LLM. The real-model runs are small (100 cases with GPT-4.1 mini, 20 with Qwen3 8B): no
+  wrong outcome in 100 cases only says that the true rate is probably below 3%. Run `undebit eval --provider anthropic`
+  (or any provider) for a bigger one.
+- The fraud cut-off is certified on Banking77, which is British banking English. There are only 10 fraud messages in
+  Indian phrasing here, too few for a guarantee on them.
 - Operators share one bearer token for the console and API; per-person sign-in (SSO) is not built, so the name on a
   console decision is what the client sends. Slack decisions record the Slack user ID.
 - The risk model is trained on simulated decisions.

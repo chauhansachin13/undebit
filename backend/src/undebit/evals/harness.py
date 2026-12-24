@@ -434,7 +434,7 @@ async def run(
                 flush=True,
             )
     async with deps.sessions() as s:
-        rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc()))).all()
+        rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc(), Stratum.key))).all()
         report.strata = [
             {
                 "stratum": r.key,
