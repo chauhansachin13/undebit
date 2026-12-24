@@ -82,6 +82,35 @@ the other planted mistakes and every run without it stay the same.
   TAT. This tests the guardrails and the gate under a known error rate. It says nothing about how good a real model is.
 - `--provider anthropic | openai | openai_compatible`: a real model. `evals/colab/live_eval.ipynb` runs Qwen3 8B through
   Ollama on a free Colab GPU.
+- A case whose agent run failed (for example every call to the model was refused) goes to a person, and the report names
+  how many there were: their results say nothing about the model. If they are a tenth of the cases or more, the command
+  fails.
+
+## Changing the agent part way through a run
+
+Certificates belong to the agent that earned them, so a run can also swap the agent half way and measure what happens
+next (scripted model only):
+
+```bash
+undebit eval --cases 7000 --chaos 0.03 --switch-after 5000 --switch-chaos 0.5 --switch-chaos-kinds wrong_txn \
+  --switch-mode release
+```
+
+From case 5,001 on, the new agent makes that kind of mistake in that share of cases. `--switch-mode release` gives it a
+version of its own, as a real change of model or prompt would, so it starts without certificates. `--switch-mode drift`
+keeps the version: the agent got worse and nobody released anything, which is what the drift alarm is for. The report
+gets a section about the cases after the switch: how many the agent decided alone, how many of those were wrong, and
+when and why each certified stratum stopped. `UNDEBIT_AUTONOMY_DRIFT_THRESHOLD=0` turns the drift alarm off for
+comparison.
+
+`undebit drift-bench` measures the certificate and the drift alarm on simulated answers alone, without the agent
+(`reports/drift-bench.md`).
+
+## Running it on another machine
+
+`evals/run_remote.sh` sets up a fresh Ubuntu 24.04 machine (a temporary cloud container, a VM or a Colab terminal), checks
+out one or more commits and runs a list of evaluations a few at a time. The large runs in `reports/` were made this way,
+in Azure Container Instances.
 
 ## Regressions
 
