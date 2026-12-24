@@ -149,6 +149,9 @@ def main():
     if name == "flock":
         return cfg.get("flock_exit", 0)
     if name == "curl":
+        if "-o" in args and "download" in cfg:
+            Path(args[args.index("-o") + 1]).write_text(cfg["download"])
+            return cfg.get("download_exit", 0)
         print("203.0.113.7" if "https://api.ipify.org" in args else '{"ok":true}')
         return 0
     if name == "ssh":
@@ -253,7 +256,7 @@ class ResetTest(unittest.TestCase):
         r = box.run("reset.sh")
         self.assertEqual(r.returncode, 0, r.stderr)
         order = ["flock -w 600 9", "pg_isready", "compose stop api", "DROP DATABASE", "pg_restore",
-                 "compose start api", "/health"]  # fmt: skip
+                 "INSERT INTO sim_state", "compose start api", "/health"]  # fmt: skip
         positions = [box.index(c) for c in order]
         self.assertNotIn(-1, positions, box.calls())
         self.assertEqual(positions, sorted(positions))
@@ -415,6 +418,42 @@ class SeedTest(unittest.TestCase):
         self.assertIn("WARNING", r.stderr)
         self.assertIn("ssh-seed", r.stderr)
         self.assertEqual(list(box.tmp.iterdir()), [])
+
+
+class SeedFromUrlTest(unittest.TestCase):
+    URL = "https://account.blob.core.windows.net/runs/final.dump?sp=r&se=2026-12-24T18%3A00%3A00Z&sig=a%2Bb%3D"
+
+    def seed(self, box: Box, url: str = URL) -> subprocess.CompletedProcess[str]:
+        (box.root / "opt/undebit-seed/seed.dump").write_text("old dump")
+        return box.run("deploy.sh", "seed", url)
+
+    def test_the_vm_fetches_the_dump_itself(self) -> None:
+        box = Box(self, download="PGDMP new dump")
+        box.model("vm", "intent-v3-old.joblib", "risk-100.joblib")
+        r = self.seed(box)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SEED OK", r.stdout)
+        self.assertEqual((box.root / "opt/undebit-seed/seed.dump").read_text(), "PGDMP new dump")
+        self.assertTrue(any(c.startswith("curl ") and c.endswith(self.URL) for c in box.calls()), box.calls())
+        self.assertTrue(box.ran("reset.sh"))
+        self.assertFalse(box.ran("ssh") or box.ran("scp"), "nothing should pass through this computer")
+        on_vm = sorted(p.name for p in (box.root / "opt/undebit-models").iterdir())
+        self.assertEqual(on_vm, ["intent-v3-old.joblib", "risk-100.joblib"])
+
+    def test_anything_but_a_complete_dump_changes_nothing(self) -> None:
+        for config in ({"download": "<html>expired link</html>"}, {"download": "PGDMP", "download_exit": 22}):
+            box = Box(self, **config)
+            r = self.seed(box)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("the reset point was not changed", r.stdout)
+            self.assertEqual((box.root / "opt/undebit-seed/seed.dump").read_text(), "old dump")
+            self.assertFalse(box.ran("reset.sh"))
+
+    def test_an_address_that_could_carry_a_command_is_refused(self) -> None:
+        box = Box(self, download="PGDMP")
+        r = self.seed(box, "https://example.com/x'; reboot; '")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(box.calls(), [])
 
 
 class StatusAndDestroyTest(unittest.TestCase):

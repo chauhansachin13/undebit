@@ -4,7 +4,9 @@
 #   infra/azure/deploy.sh seed <database>    copy the models and a local database (e.g. undebit_eval_final) in
 #                                            as the reset point; needed after create, as the API cannot start
 #                                            without the models
-#   infra/azure/deploy.sh update [ref]       move the VM to a git ref (default main), rebuild, restart
+#   infra/azure/deploy.sh seed <https URL>   the VM downloads a database dump (pg_dump -Fc) itself and makes it
+#                                            the reset point; the models on the VM stay as they are
+#   infra/azure/deploy.sh update [ref]      move the VM to a git ref (default main), rebuild, restart
 #   infra/azure/deploy.sh status | logs | reset | destroy
 # The VM has no SSH port open; `seed` opens port 22 to this computer's address only, and closes it again.
 set -euo pipefail
@@ -18,10 +20,11 @@ KEY=${UNDEBIT_AZ_SSH_KEY:-$HOME/.ssh/undebit_azure_ed25519}
 SITE="$LABEL.$LOCATION.cloudapp.azure.com"
 HERE=$(cd "$(dirname "$0")" && pwd)
 # Values that are pasted into commands run on Azure or the VM: git refs (branch, tag, commit), model file
-# names and this computer's address.
+# names, this computer's address and the address of a dump.
 REF_OK='^[A-Za-z0-9._/-]+$'
 FILE_OK='^[A-Za-z0-9._-]+$'
 IP_OK='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+URL_OK='^https://[A-Za-z0-9._~:/?&=%+-]+$'
 export PYTHONWARNINGS=ignore
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -144,7 +147,7 @@ $script" "UPDATE OK"
 
 seed() {
   local db=${1:?give the name of a local database, e.g. undebit_eval_final}
-  local copy=undebit_sandbox_seed out f ip script
+  local out f ip script
   local files=() names=()
   # The trained intent model and the newest risk model (the VM cannot train the intent model: 1 GB memory).
   out=$("$HERE/../../.venv/bin/python" -m undebit.cli model-files)
@@ -155,13 +158,7 @@ seed() {
     names+=("$(basename "$f")")
   done <<<"$out"
   [[ ${#files[@]} -gt 0 ]] || { echo "model-files listed no files" >&2; exit 1; }
-  dropdb --if-exists "$copy"
-  createdb -T "$db" "$copy"
-  # Start the sandbox's simulated clock just after the seed's last event.
-  psql -q -d "$copy" -c "INSERT INTO sim_state (id, now) SELECT 1, max(updated_at) + interval '5 minutes'
-                          FROM cases ON CONFLICT (id) DO UPDATE SET now = excluded.now"
-  pg_dump -Fc --no-owner --no-privileges -d "$copy" -f "$tmp/seed.dump"
-  dropdb "$copy"
+  pg_dump -Fc --no-owner --no-privileges -d "$db" -f "$tmp/seed.dump"
   ip=$(curl -fsS https://api.ipify.org)
   [[ $ip =~ $IP_OK ]] || { echo "could not find this computer's public IPv4 address" >&2; exit 1; }
   # The clean-up goes in before the rule exists: an interrupted create can still leave the rule behind, and
@@ -203,10 +200,34 @@ EOF
 $script"
 }
 
+seed_url() { # e.g. a blob in Azure Storage with a read-only SAS token that ends within the hour
+  local url=$1 script
+  [[ $url =~ $URL_OK ]] || { echo "not an https address this script can pass on" >&2; exit 2; }
+  # Runs on the VM. The old reset point stays unless a PostgreSQL dump has arrived.
+  IFS= read -r -d '' script <<'EOF' || true
+set -eo pipefail
+new=/opt/undebit-seed/seed.dump.new
+if ! curl -fsS --proto '=https' --retry 3 -m 900 -o "$new" "$url"; then
+  echo "the download failed; the reset point was not changed"
+  exit 1
+fi
+if [ "$(head -c 5 "$new" | tr -d '\0')" != PGDMP ]; then
+  echo "that file is not a pg_dump -Fc dump; the reset point was not changed"
+  exit 1
+fi
+chmod 600 "$new"
+mv -f "$new" /opt/undebit-seed/seed.dump
+/opt/undebit/infra/azure/reset.sh
+echo "SEED OK"
+EOF
+  on_vm "url='$url'
+$script" "SEED OK"
+}
+
 case ${1:-} in
 create) create "${2:-}" ;;
 update) update "${2:-}" ;;
-seed) seed "${2:-}" ;;
+seed) if [[ ${2:-} == https://* ]]; then seed_url "$2"; else seed "${2:-}"; fi ;;
 status)
   az vm get-instance-view -g "$RG" -n "$VM" --query 'instanceView.statuses[1].displayStatus' -o tsv
   # seed removes this rule when it ends; if it is still there, port 22 is open to one address.
@@ -226,5 +247,5 @@ destroy)
   read -r -p "Delete resource group $RG and everything in it? Type its name: " answer
   if [[ $answer == "$RG" ]]; then az group delete -n "$RG" --yes; else echo "Nothing deleted." && exit 1; fi
   ;;
-*) sed -n '2,9p' "$0" && exit 2 ;;
+*) sed -n '2,11p' "$0" && exit 2 ;;
 esac

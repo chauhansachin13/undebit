@@ -61,6 +61,7 @@ prints a warning, and `deploy.sh status` warns while the rule (`ssh-seed`) is st
 ```bash
 infra/azure/deploy.sh create          # resource group, network, VM; the first boot builds the images
 infra/azure/deploy.sh seed undebit_eval_final   # required next: copies the models and the reset point in
+infra/azure/deploy.sh seed "https://..."        # or: the VM downloads a dump as the reset point
 infra/azure/deploy.sh status          # VM state, /health, and a warning if seed's SSH rule is still open
 infra/azure/deploy.sh update          # move the VM to main: fresh base images, rebuild, check, restart
 infra/azure/deploy.sh logs
@@ -79,9 +80,13 @@ restarting it. `seed` copies the trained intent model and the newest risk model 
 `/opt/undebit-models` on the VM: the exact files listed by `undebit model-files`, into a new folder first, and
 then in place of the old ones (risk models that were not copied are removed; an older intent model stays, as
 the code still running may need it until the next update). It also copies a local database (for the demo: the
-6,000-case evaluation run behind the README numbers) as the reset point, with the simulated clock just after
-its last event, and resets the sandbox. Each night the sandbox goes back to that database and gets 12 fresh
-simulated customers: those with a complaint file it, and the others only have a failed payment for the sweeper
+6,000-case evaluation run behind the README numbers) as the reset point, and resets the sandbox. `seed` with an
+`https://` address instead makes the VM download the dump itself (for example from Azure Storage, with a
+read-only token that ends within the hour), so a run made in the cloud never passes through this computer; the
+models on the VM stay as they are. A certificate belongs to one agent version, so the seed must come from a run
+of the version that is deployed; otherwise the console's Autonomy page says that this agent has not earned any.
+A reset puts the simulated clock just after the seed's last event. Each night the sandbox goes back to that
+database and gets 12 fresh simulated customers: those with a complaint file it, and the others only have a failed payment for the sweeper
 to find, so a visitor finds work in progress. A reset waits for PostgreSQL (the nightly timer catches up at
 boot after a night with the VM off), runs one at a time, and always starts the API again, even when it fails.
 

@@ -29,6 +29,10 @@ docker compose exec -T postgres psql -q -U undebit -d postgres -v ON_ERROR_STOP=
   -c 'DROP DATABASE IF EXISTS undebit WITH (FORCE)' -c 'CREATE DATABASE undebit'
 if [[ -f $seed ]]; then
   docker compose exec -T postgres pg_restore -U undebit -d undebit --no-owner --no-privileges <"$seed"
+  # The simulated clock starts just after the seed's last event.
+  docker compose exec -T postgres psql -q -U undebit -d undebit -v ON_ERROR_STOP=1 -c \
+    "INSERT INTO sim_state (id, now) SELECT 1, coalesce(max(updated_at), now()) + interval '5 minutes' FROM cases
+     ON CONFLICT (id) DO UPDATE SET now = excluded.now"
 fi
 docker compose start api
 trap - EXIT
