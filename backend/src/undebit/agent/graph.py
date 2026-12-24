@@ -59,7 +59,6 @@ from undebit.ml.intent import route_from_transaction
 from undebit.policy import Assessment
 
 MAX_AGENT_STEPS = 10
-FRAUD_THRESHOLD = 0.25
 
 
 class CaseState(TypedDict, total=False):
@@ -142,6 +141,12 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             assert case is not None
             route, source, confidence, top, fraud_p = Route.UNSURE.value, "none", None, [], 0.0
             verdict = screen(case.message or "")
+            fraud_cut, fraud_certified = settings.fraud_threshold_max, False
+            if deps.intent is not None:
+                fraud_cut = deps.intent.fraud_threshold(settings.fraud_threshold_max)
+                fraud_certified = bool(
+                    ((deps.intent.meta.get("thresholds") or {}).get("fraud") or {}).get("certified")
+                )
             if state.get("sweeper_txn"):
                 txn = await s.get(Transaction, state["sweeper_txn"])
                 route, source = route_from_transaction(txn.rail, txn.flow).value, "sweeper"
@@ -154,7 +159,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     pred.top,
                     pred.fraud_probability,
                 )
-                if fraud_p >= FRAUD_THRESHOLD:
+                if fraud_p >= fraud_cut:  # certified (see ml/intent.py), and never above the configured cap
                     route = Route.FRAUD.value
             case.route, case.intent_confidence = route, confidence
             case.intent = top[0][0] if top else None
@@ -172,6 +177,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     "source": source,
                     "top_intents": top,
                     "fraud_probability": fraud_p,
+                    "fraud_threshold": fraud_cut,
+                    "fraud_threshold_certified": fraud_certified,
                     "injection": {
                         "flagged": verdict.flagged,
                         "score": verdict.score,

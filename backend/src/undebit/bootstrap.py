@@ -225,6 +225,9 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
         settings.model_dir,
         settings.intent_min_confidence,
         train_if_missing=settings.intent_train_if_missing,
+        fraud_miss_target=settings.fraud_miss_target,
+        abstain_error_target=settings.intent_abstain_error_target,
+        delta=settings.threshold_delta,
     )
     risk = RiskModel.load_latest(settings.model_dir)
     if risk is None and settings.require_risk_model:

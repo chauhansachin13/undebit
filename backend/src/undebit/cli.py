@@ -72,7 +72,12 @@ async def _eval(args: argparse.Namespace) -> int:
     clock = SimClock(datetime(2026, 12, 21, 14, 0, tzinfo=IST))
     llm, label = make_chat_model(settings)
     intent = load_or_train(
-        settings.data_dir / "banking77", settings.model_dir, settings.intent_min_confidence
+        settings.data_dir / "banking77",
+        settings.model_dir,
+        settings.intent_min_confidence,
+        fraud_miss_target=settings.fraud_miss_target,
+        abstain_error_target=settings.intent_abstain_error_target,
+        delta=settings.threshold_delta,
     )
     risk = RiskModel.load_latest(settings.model_dir) if args.use_risk else None
     deps = Deps(
@@ -216,7 +221,14 @@ def main(argv: list[str] | None = None) -> int:
         help="replay evals/regressions/*.json instead of random scenarios",
     )
 
-    sub.add_parser("train-intent", help="train (or load cached) intent model and print its scores")
+    p = sub.add_parser(
+        "train-intent", help="train (or load cached) intent model; print its scores and certified thresholds"
+    )
+    p.add_argument(
+        "--cv",
+        action="store_true",
+        help="also cross-validate on the Indian-phrasing rows, before and after the fraud remap (5 fits, ~2.5 GB)",
+    )
     sub.add_parser(
         "model-files",
         help="print the model files a deployment needs: the intent model and the newest risk model",
@@ -261,11 +273,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "eval":
         return asyncio.run(_eval(args))
     if args.cmd == "train-intent":
-        from undebit.ml.intent import load_or_train
+        from undebit.ml.intent import cross_validate_indian, load_or_train
 
         s = get_settings()
-        model = load_or_train(s.data_dir / "banking77", s.model_dir, s.intent_min_confidence)
+        model = load_or_train(
+            s.data_dir / "banking77",
+            s.model_dir,
+            s.intent_min_confidence,
+            fraud_miss_target=s.fraud_miss_target,
+            abstain_error_target=s.intent_abstain_error_target,
+            delta=s.threshold_delta,
+        )
         print(json.dumps({k: v for k, v in model.meta.items() if k != "data_hash"}, indent=2))
+        fraud = model.meta["thresholds"]["fraud"]
+        if fraud["certified"]:
+            print(
+                f"Fraud stop: {model.fraud_threshold(s.fraud_threshold_max):.4g} (certified at {fraud['threshold']:.4g} "
+                f"or below: misses <= {fraud['miss_target']:.0%} of fraud messages like Banking77's, with "
+                f"{1 - s.threshold_delta:.0%} confidence; {fraud['calibration_fraud_rows']} calibration rows, "
+                f"{fraud['rows_needed']} needed)."
+            )
+        else:
+            print(
+                f"Fraud stop: {s.fraud_threshold_max:.4g} (not certified: needs {fraud.get('rows_needed', '?')} rows)."
+            )
+        if args.cv:
+            report = cross_validate_indian(
+                s.data_dir / "banking77",
+                threshold=s.intent_min_confidence,
+                fraud_cap=s.fraud_threshold_max,
+                fraud_miss_target=s.fraud_miss_target,
+                delta=s.threshold_delta,
+            )
+            print(json.dumps(report, indent=2))
         return 0
     if args.cmd == "model-files":
         from undebit.ml.intent import load_or_train, model_path

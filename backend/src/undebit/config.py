@@ -56,6 +56,15 @@ class Settings(BaseSettings):
     intent_min_confidence: float = 0.55
     # Training the intent model needs about 2.5 GB; small machines get a trained file and switch this off.
     intent_train_if_missing: bool = True
+    # The fraud stop: a message goes to the fraud team when its fraud probability reaches the certified threshold
+    # (Neyman-Pearson on Banking77's held-out rows: with 1 - threshold_delta confidence it misses at most
+    # fraud_miss_target of fraud messages written like that), but never above this cap, the value used before
+    # thresholds were certified. A lower threshold only sends more messages to the fraud team.
+    fraud_threshold_max: float = Field(0.25, gt=0, lt=1)
+    fraud_miss_target: float = Field(0.05, gt=0, lt=1)
+    # Learn-then-Test abstention threshold, reported by `undebit train-intent`; intent_min_confidence decides.
+    intent_abstain_error_target: float = Field(0.01, gt=0, lt=1)
+    threshold_delta: float = Field(0.05, gt=0, lt=1)
     max_replans: int = 1
     kill_switch: bool = False
 
