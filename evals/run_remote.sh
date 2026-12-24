@@ -52,11 +52,21 @@ run() { # run <label> <dir> <args...>: undebit from that checkout (its code shad
     shift
   done
   local key=${UNDEBIT_LLM_API_KEY:-}
-  if [[ " ${settings[*]} " == *".openai.azure.com"* && -n ${IDENTITY_ENDPOINT:-} ]]; then
-    # An Azure container with a managed identity allowed to call this Azure OpenAI resource: no key to store.
-    key=$(curl -fsS -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
-      "$IDENTITY_ENDPOINT?resource=https://cognitiveservices.azure.com&api-version=2019-08-01" |
-      python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+  if [[ " ${settings[*]} " == *".openai.azure.com"* && -z $key ]]; then
+    # An Azure container signs in with its managed identity (allowed to call this Azure OpenAI resource only), so no
+    # key exists to be stored. A new role assignment can take a few minutes to work, so a tiny call is tried first.
+    local base model tries=0
+    base=$(printf '%s\n' "${settings[@]}" | sed -n 's/^UNDEBIT_LLM_BASE_URL=//p')
+    model=$(printf '%s\n' "${settings[@]}" | sed -n 's/^UNDEBIT_LLM_MODEL=//p')
+    until key=$(curl -fsS -m 10 -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fcognitiveservices.azure.com" |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])') &&
+      curl -fsS -m 60 -o /dev/null "${base%/}/chat/completions" -H "Authorization: Bearer $key" \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}],\"max_completion_tokens\":16}"; do
+      tries=$((tries + 1))
+      if ((tries >= 20)); then echo "$label: no working sign-in for $base; not running it"; return 1; fi
+      sleep 20
+    done
   fi
   (cd "$dir/backend" && env PYTHONPATH="$dir/backend/src" UNDEBIT_LLM_API_KEY="$key" "${settings[@]}" \
     /opt/venv/bin/python -m undebit.cli "$@") >"$log" 2>&1 || rc=$?

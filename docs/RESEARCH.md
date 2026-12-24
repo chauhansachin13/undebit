@@ -275,3 +275,165 @@ What they give this change:
   aside before anyone tunes against them, is the next step.
 - Calibration assumes the messages the bank will get are drawn like the calibration rows. New kinds of fraud, or a new
   way of writing about it, void it.
+
+## 3. A drift alarm: an error rate that rises after certification is caught within a few hundred audits
+
+### Papers
+
+- Shin, J., Ramdas, A., Rinaldo, A. (2023). E-detectors: A Nonparametric Framework for Sequential Change Detection. The
+  New England Journal of Statistics in Data Science, 229-260. https://doi.org/10.51387/23-NEJSDS51 (arXiv:2203.03532)
+- Podkopaev, A., Ramdas, A. (2022). Tracking the risk of a deployed model and detecting harmful distribution shifts.
+  ICLR 2022. https://arxiv.org/abs/2110.06177
+- Chen, L., Zaharia, M., Zou, J. (2024). How Is ChatGPT's Behavior Changing over Time? Harvard Data Science Review 6(2).
+  https://doi.org/10.1162/99608f92.5317da47
+
+What they give this change: Shin et al. build a detector out of e-values that restarts its evidence at every step and
+prove that its false alarms are at least a chosen number of observations apart on average, whatever the data look like
+while the rate stays within the limit. Podkopaev and Ramdas monitor a deployed model's risk for harmful shifts, which is
+this problem. Chen et al. measured the same-named model service changing behaviour between versions, one reason an
+error rate can rise with nothing changed on the bank's side.
+
+### What Undebit did before
+
+A certified stratum lost autonomy when an audited payout moved money wrongly, when a test on all its answers since
+certification said the rate was above budget, or when its certificate no longer held. The last two add up everything:
+after thousands of clean answers, a new error rate three times the budget hides behind the old ones for a long time.
+
+### What changed
+
+- `certify.esr_update`: a Shiryaev-Roberts e-detector for each of four alternatives (2, 3, 5 and 10 times the budget),
+  averaged with equal weights fixed in advance. It fires when the average reaches 20/epsilon (2,000 at 1%), so while
+  each answer's chance of being wrong, given the ones before it, stays within the budget, false alarms come after at
+  least 2,000 audited decisions on average.
+- `autonomy/strata.py`: the detector reads only audits of decisions made after certification, which are a uniform
+  random sample drawn when the decision is made, in decision order, up to the first audit still unanswered. The older
+  rules stay, and autonomy stops when any of them fires.
+- An overdue-answer rule: more than 25 open audits, or a request older than 72 hours, and the stratum waits for a person
+  (fail closed).
+- Found while wiring this in, and fixed for the certificate too: answers now count in decision order; a proposal a person
+  takes over counts as wrong (it used to leave no answer at all); answers about decisions made before a revocation no
+  longer count towards the next attempt; and only a certified stratum can be revoked (an uncertified one used to be
+  started afresh when its first answers were wrong, a free extra attempt).
+- `undebit drift-bench` runs the Monte Carlo below; `undebit eval --switch-after N` changes the agent part way through a
+  run.
+
+### Results
+
+Monte Carlo (`undebit drift-bench`, 2,000 streams per row, `reports/drift-bench.md`; the older rules without the
+money-moved rule, so for strata where no money moves). Median audited decisions from the moment the error rate rises to
+the moment autonomy stops:
+
+| Error rate rises to | Clean history | Older rules | Drift alarm |
+|---|---|---|---|
+| 3% | 500 | 24 | 181 |
+| 3% | 2,000 | 383 | 172 |
+| 3% | 5,000 | 1,390 | 174 |
+| 3% | 20,000 | 7,468 | 176 |
+| 5% | 5,000 | 725 | 79 |
+| 2% | 5,000 | 2,513 | 344 |
+
+One audited decision stands for about ten the agent made alone (10% audits). At 3% after 5,000 clean answers that is
+about 1,740 decisions before the alarm stops the agent, about 52 of them wrong, against about 13,900 and 417 with the
+older rules. These figures are for strata where no money moves; where it does, one audited wrong payout stops autonomy at
+once, whatever the history. After a short history the older rules are faster, and both run. Without any change, the
+alarm fires within 100,000 audited decisions in 33% of streams at a true rate of 0.3%; the median time to a false alarm
+is about 27,600 at 0.5% and 7,900 at 0.7%. That counts the alarm alone: the older rules, which stay, also stop healthy
+strata now and then.
+
+DRIFT_ROWS
+
+### Limits
+
+- The Monte Carlo is about labels, not agents: errors are independent and the rate jumps at once.
+- A provider's change that moves the error rate by less than twice the budget may take long to show, and one that leaves
+  the rate alone will not show at all.
+- The alarm only sees what audits see: 10% of what the agent does alone, answered by people who can be wrong.
+
+## 4. Certificates belong to one agent version
+
+### Papers
+
+- Bansal, G., Nushi, B., Kamar, E., Weld, D. S., Lasecki, W. S., Horvitz, E. (2019). Updates in Human-AI Teams:
+  Understanding and Addressing the Performance/Compatibility Tradeoff. AAAI 2019, 33(01): 2429-2437.
+  https://doi.org/10.1609/aaai.v33i01.33012429
+- Srivastava, M., Nushi, B., Kamar, E., Shah, S., Horvitz, E. (2020). An Empirical Analysis of Backward Compatibility in
+  Machine Learning Systems. KDD 2020, 3272-3280. https://doi.org/10.1145/3394486.3403379
+- Chen, L., Zaharia, M., Zou, J. (2024), as in section 3.
+
+What they give this change: an update that is better on average can still fail where the old model did not, and people
+who relied on the old one are caught out (Bansal et al., Srivastava et al.). Trust earned by one model is not evidence
+about the next.
+
+### What Undebit did before
+
+A certificate belonged to a kind of case, whoever earned it. Changing the model or the prompt let the new agent act
+alone from its first case on answers it had never given.
+
+### What changed
+
+`agent/version.py` makes a fingerprint of the model, its effort settings, the prompt, the tools, the limits, the rule
+pack and the certificate's own settings (or takes a release name from `UNDEBIT_AGENT_VERSION`). Stratum keys end in it,
+so a new agent starts in shadow mode and earns its own certificates. Proposals, traces and the risk model's metadata
+record the version; the console shows it and says when it has earned nothing yet. Changing the certificate's budget, risk
+or prior starts new counters too, since testing old answers against a new rule would break the guarantee.
+
+### Results
+
+Two-phase runs on the same 7,000 cases (seed 42, chaos 0.03 before case 5,000, no risk model, so that only the
+certificate stands in the way). "Bad" swaps in an agent that picks the wrong one of two payments in half the ambiguous
+cases; "same" swaps in the same quality of agent.
+
+VB_ROWS
+
+### Limits
+
+- The price is real: after every release each stratum starts again at zero answers.
+- A provider changing the model behind the same name is invisible to a fingerprint; the audits and the drift alarm are
+  there for that.
+- The intent and risk models are not part of the version. They choose which cases the agent decides alone, not what it
+  proposes; a retrained risk model is reported at start when it learned from another version.
+
+## 5. A prior tuned to where certified strata run: 374 clean answers instead of 449
+
+### Papers
+
+- Howard, S. R., Ramdas, A., McAuliffe, J., Sekhon, J. (2021). Time-uniform, nonparametric, nonasymptotic confidence
+  sequences. Annals of Statistics 49(2): 1055-1080. https://doi.org/10.1214/20-AOS1991 (arXiv:1810.08240; Lemma 2 for
+  validity, Section 3.5 for tuning)
+- Grünwald, P., de Heide, R., Koolen, W. (2024). Safe Testing. Journal of the Royal Statistical Society Series B 86(5):
+  1091-1128. https://doi.org/10.1093/jrsssb/qkae011
+
+What they give this change: any mixture fixed in advance keeps the test valid at every look, and where the mixture puts
+its weight decides at which error rates the test is fastest, so it should be tuned to where the evidence is expected.
+
+### What Undebit did before
+
+The certificate averaged over error rates below the budget with a uniform prior. Half its weight sat between half the
+budget and the budget, where evidence builds slowly.
+
+### What changed
+
+The prior is Beta(1, 3/epsilon) cut off at the budget (Beta(1, 300) at 1%), which puts most of its weight below a third
+of the budget, where certified strata are meant to run. It comes from that target and is fixed before the first
+answer; `autonomy_prior_b=1` restores the uniform prior.
+
+### Results
+
+Correct answers needed for a certificate at a 1% budget and 5% risk (exact), by the number of wrong ones among them:
+
+| Wrong answers | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| Uniform prior | 449 | 683 | 882 | 1,065 | 1,238 | 1,404 |
+| Beta(1, 300) | **374** | **629** | **845** | 1,042 | 1,228 | 1,405 |
+
+Certifying a stratum whose true error rate is exactly 1% within 20,000 answers happens in 4.8% of streams (computed
+exactly; 4.1% with the uniform prior), inside the promised 5%. The price is speed near the budget: at a true 0.7% the
+median stratum needs 7,267 answers instead of 6,032.
+
+PRIOR_ROWS
+
+### Limits
+
+- Certificates near the budget come later than before, and the displayed upper bound for a stratum with errors is
+  wider.
+- The 5% is per attempt: a stratum that loses autonomy after a revocation starts a new one.

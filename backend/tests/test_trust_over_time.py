@@ -378,3 +378,24 @@ async def test_an_evaluation_can_swap_the_agent_part_way(db, intent_model, monke
 def test_unknown_planted_mistakes_are_refused():
     with pytest.raises(ValueError, match="unknown planted mistakes"):
         make_scripted_model(0.1, kinds=("typo",))
+
+
+@pytest.mark.db
+async def test_a_model_that_cannot_be_called_is_not_reported_as_a_careful_one(db, intent_model, tmp_path):
+    # Seen live: every call to a hosted model failed with 401 and the report read "0 wrong", as if the model were
+    # merely cautious.
+    class Unreachable:
+        def bind_tools(self, *_args, **_kwargs):
+            return self
+
+        async def ainvoke(self, *_args, **_kwargs):
+            raise RuntimeError("401 Access denied")
+
+    deps, runner = make(db, intent_model)
+    deps.llm = Unreachable()
+    scs = await scenarios.build(deps, 12, seed=8)
+    report = await harness.run(deps, runner, scs, label="unreachable")
+    failed = [r for r in report.results if r.agent_failed]
+    assert failed and all(r.status == "ESCALATED" for r in failed)
+    assert report.summary()["agent_failures"] == len(failed)
+    assert "The agent itself failed" in harness.write_report(report, tmp_path)[1].read_text()

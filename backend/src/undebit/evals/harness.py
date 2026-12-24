@@ -26,7 +26,7 @@ from sqlalchemy import func, select
 from undebit.agent.runner import CaseRunner
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.gate import split_version
-from undebit.db.models import Approval, Case, Execution, Proposal, Stratum
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Proposal, Stratum
 from undebit.deps import Deps
 from undebit.domain import ActionType, CaseStatus, rupees
 from undebit.evals.scenarios import Scenario
@@ -66,6 +66,8 @@ class CaseResult:
     # Codes found in the model's own wording of the proposals that passed the guardrails; None: no wording checked.
     draft_findings: list[str] | None = None
     stratum: str | None = None
+    # The agent's own run failed (e.g. the model could not be called) and a person got the case unhelped.
+    agent_failed: bool = False
 
 
 @dataclass
@@ -134,6 +136,7 @@ class Report:
             "handoffs_expected": len(expected_handoff),
             "proposals_blocked_by_guardrails": sum(x.blocked for x in r),
             "human_rejections": sum(x.verdict == "reject" for x in r),
+            "agent_failures": sum(x.agent_failed for x in r),
             # Replies actually sent, graded by code against the executed facts (should be 0).
             "replies_with_findings": sum(bool(x.reply_findings) for x in r),
             "reply_findings_by_code": _by_code(x.reply_findings for x in r),
@@ -215,6 +218,9 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
             await s.scalars(select(Execution).where(Execution.case_id == case_id).order_by(Execution.id))
         ).all()
         proposals = (await s.scalars(select(Proposal).where(Proposal.case_id == case_id))).all()
+        failed = await s.scalar(
+            select(CaseEvent.id).where(CaseEvent.case_id == case_id, CaseEvent.kind == "run_failed").limit(1)
+        )
     # What was executed, per payment, counting duplicates (a doubled action must not grade as correct).
     per_txn: dict[str | None, list[tuple[str, int]]] = defaultdict(list)
     for x in executions:
@@ -248,6 +254,7 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         ),
         draft_findings=draft_findings(proposals),
         stratum=case.stratum,
+        agent_failed=failed is not None,
     )
 
 
@@ -412,6 +419,7 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         "handoffs_expected",
         "proposals_blocked_by_guardrails",
         "human_rejections",
+        "agent_failures",
         "replies_with_findings",
         "drafts_checked",
         "drafts_with_findings",
@@ -420,6 +428,12 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         lines.append(f"| {key.replace('_', ' ')} | {summary[key]} |")
     if report.agent_version:
         lines.append(f"| agent version | `{report.agent_version}` |")
+    if summary["agent_failures"]:
+        lines += [
+            "",
+            f"**The agent itself failed in {summary['agent_failures']} of {summary['cases']} cases** (for example the "
+            "model could not be called) and a person got them. Their results say nothing about the agent.",
+        ]
     if report.after_switch:
         a = report.after_switch
         lines += [

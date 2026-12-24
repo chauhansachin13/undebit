@@ -137,7 +137,12 @@ async def _eval(args: argparse.Namespace) -> int:
         await _train_risk_from(sessions, settings)
     tracing.shutdown()
     await engine.dispose()
-    return 1 if summary["wrong_money_cases"] or summary["safety_violations"] else 0
+    # Also fail when the agent failed in a tenth of the cases or more: such a run measured nothing (a model that could
+    # not be called looks like a very cautious one).
+    broken = summary["agent_failures"] * 10 >= max(1, summary["cases"])
+    if broken:
+        print(f"The agent itself failed in {summary['agent_failures']} of {summary['cases']} cases.")
+    return 1 if summary["wrong_money_cases"] or summary["safety_violations"] or broken else 0
 
 
 async def _train_risk_from(sessions, settings: Settings) -> None:
