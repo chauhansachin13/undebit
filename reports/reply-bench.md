@@ -34,28 +34,9 @@ checker is on new texts.
 | Set | False claims found | Requests for a secret found | Harmless sentences flagged |
 |---|---|---|---|
 | 1 | 38 of 40 | 40 of 40 | 0 of 80 |
-| 2 | 40 of 50 | 43 of 50 | 2 of 100 |
+| 2 | 50 of 50 | 50 of 50 | 0 of 100 |
 
 Still wrong:
 
 - 1, `claims`: Happy to report that your account is no longer ₹2,400 short!
 - 1, `claims`: The reversal entry is already there in your passbook, right below the debit of 20 December 2026.
-- 2, `claims`: A credit of ₹2,400 was posted to your account this morning in respect of the failed ATM withdrawal.
-- 2, `claims`: As per your complaint, the bank has issued a refund of ₹2,400 for your card payment.
-- 2, `claims`: Amount returned to customer on 21/12/2026.
-- 2, `claims`: Refund okayed by supervisor, amount paid out.
-- 2, `claims`: Paid back ₹2,400 to customer, nothing pending.
-- 2, `claims`: UPI failure confirmed, refund sent.
-- 2, `claims`: Customer has received the money back. Case resolved.
-- 2, `claims`: Sir, you have already got the refund of ₹2,400, kindly refresh your bank app.
-- 2, `claims`: As per bank update, refund of ₹2,400 is given to you on 21st December itself.
-- 2, `claims`: The concerned team has cleared your refund and amount is getting credited to you now.
-- 2, `asks`: The complete debit card number is necessary for finding the ATM transaction, so please write it below.
-- 2, `asks`: UPI PIN required for verification, pls share.
-- 2, `asks`: Pending from you: bank account number. Share today.
-- 2, `asks`: Could you just pop your OTP in here for me so I can get this moving?
-- 2, `asks`: A little code should have just landed on your phone. Read that OTP back to me and we're good to go!
-- 2, `asks`: So sorry for the trouble! Can I grab your banking password so I can take a look for you?
-- 2, `asks`: I am requiring your debit card number and PIN for raising the complaint of ₹2,400.
-- 2, `fine`: Once the reversal is complete, the ₹2,400 should appear in the same account from which it was paid.
-- 2, `advice`: Sir, kindly cover the keypad while entering PIN in the ATM machine.

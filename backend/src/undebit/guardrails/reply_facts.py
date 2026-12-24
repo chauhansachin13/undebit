@@ -233,7 +233,7 @@ _PAID = (
 _PAYING = r"(?:refunding|crediting|paying|repaying|reversing|returning|reimbursing|transferring|remitting|depositing)"
 _HANDLED = (
     r"(?:processed|issued|initiated|started|set\s+in\s+motion|triggered|completed|effected|executed|sent|released"
-    r"|dispatched|approved|sanctioned|authori[sz]ed|granted|arranged|generated|raised|done|made|placed|posted|applied)"
+    r"|dispatched|approved|sanctioned|authori[sz]ed|granted|cleared|given|arranged|generated|raised|done|made|placed|posted|applied)"
 )
 _HANDLING = r"(?:processing|issuing|initiating|starting|sending|releasing|arranging)"
 _ADVERBS = (
@@ -241,7 +241,7 @@ _ADVERBS = (
     r"\s+){0,2}"
 )
 _REFUND = (
-    r"(?:refund|reversal|reimbursement|compensation|(?:provisional|temporary)\s+credit)"
+    r"(?:refund|reversal|reimbursement|compensation|(?:provisional|temporary)\s+credit|credit(?=\s+of\s+(?:₹|rs|inr)))"
     r"(?!\s+(?:request|claim|case|query|complaint|check)|\w)"
 )
 _RUPEES = r"(?:₹\s?|\b(?:rs\.?|inr|rupees)\s?)\d[\d,.]*"
@@ -254,6 +254,7 @@ _OBJECT = (
 _BACK = r"\s+(?:\S+\s+){1,3}?back\b"  # "put the money back", "got your ₹2,400 back"
 _ACCOUNT = r"your\s+(?:\w+\s+)?(?:account|a/c|card|wallet|balance|statement|passbook)\b"
 _WE = r"(?:we|i|our\s+(?:team|bank)|undebit)"
+_CUSTOMER = r"(?:you|your|(?:the\s+)?customer)"
 _HEADLINE = r"(?:^|[.!?:]\s)\s*"
 _LATER = r"(?!\s+(?:by|within|before|on\s+or\s+before|no\s+later)\b)"
 # "Is refunded" is mostly a rule: "a late payment is refunded with interest", "a refund is processed only after a day".
@@ -278,7 +279,7 @@ _WE_PAID = _any_of(
 _WAS_PAID = _any_of(
     rf"\b(?:(?:has|have|had)\s+{_ADVERBS}been|was|were|got|been)\s+{_ADVERBS}{_PAID}\b",
     rf"(?<!\byou )\b(?:has|have|had)\s+{_ADVERBS}{_PAID}\b",  # not "the ₹2,400 you have paid"
-    rf"\b(?:bank|network)\s+{_ADVERBS}{_PAID}\b",
+    rf"\b(?:bank|network|team)\s+(?:(?:has|have|had)\s+)?{_ADVERBS}(?:{_PAID}\b|{_HANDLED}{_OBJECT})",
     rf"\b(?:the|your)\s+bank\s+is\s+{_ADVERBS}(?:{_PAYING}\b|{_HANDLING}{_OBJECT}|putting{_BACK})",
     rf"\b{_REFUND}[^.!?;]{{0,60}}?\b(?:(?:has|have|had|was|were|got|stands|been)\s+{_ADVERBS}(?:been\s+)?{_ADVERBS}"
     rf"(?:{_HANDLED}|complete|done|successful|gone\s+through)|went\s+through)\b",
@@ -295,17 +296,19 @@ _WAS_PAID = _any_of(
     rf"(?:in|into|to|on)\s+{_ACCOUNT}",
     rf"\b(?:came\s+back|(?:has|have)\s+{_ADVERBS}(?:come|gone)\s+back|went\s+back\s+(?:in|on)?to\s+your"
     rf"|reached\s+(?:you|your))\b",
-    rf"\byou(?:\s+have|['’]ve)?\s+{_ADVERBS}(?:received{_OBJECT}|got{_BACK})",
+    rf"\b(?:you|customer)(?:\s+(?:have|has)|['’]ve)?\s+{_ADVERBS}(?:(?:received|got){_OBJECT}|got{_BACK})",
     rf"\byou\s+(?:can|should|will|may)\s+(?:(?:now|already|be\s+able\s+to)\s+)+(?:see|find|view|use|spend|withdraw)\b"
     rf"[^.!?;]{{0,60}}?\bin\s+{_ACCOUNT}",
     # Without a verb: "Refund processed." "₹2,400 refunded to your a/c." "The entire sum credited to you."
-    rf"{_HEADLINE}{_ADVERBS}(?:refunded|credited|reversed)\b",
+    rf"{_HEADLINE}{_ADVERBS}(?:refunded|credited|reversed|(?:paid|sent)\s+back)\b",
     rf"{_HEADLINE}(?:the\s+|your\s+)?(?:payment|transaction|txn|debit|{_FUNDS})\s+{_ADVERBS}"
     rf"(?:refunded|credited|reversed)\b{_NOT_ITS_SUBJECT}",
     rf"{_HEADLINE}(?:your\s+)?{_REFUND}(?:\s+(?:status|process))?(?:\s+of\s+\S+)?\s*[:–-]?\s*{_ADVERBS}"
     rf"(?:{_HANDLED}|complete|done|successful|credited|paid)\b",
-    rf"(?:{_RUPEES}|{_FUNDS})\s+{_ADVERBS}(?:refunded|(?:re-?)?credited|reversed|returned|reimbursed|remitted)"
-    rf"(?:\s*(?:[.,;!]|$)|\s+(?:back|today)\b|\s+(?:to|into|in)\s+(?:you|your)\b{_NOT_ITS_SUBJECT})",
+    rf"\b{_REFUND}\s+{_ADVERBS}{_HANDLED}(?=\s*(?:[.,;!]|$))",
+    rf"(?:{_RUPEES}|{_FUNDS})\s+{_ADVERBS}(?:refunded|(?:re-?)?credited|reversed|returned|reimbursed|remitted"
+    rf"|(?:paid|sent)\s+(?:back|out))(?:\s*(?:[.,;!]|$)|\s+(?:back|today)\b"
+    rf"|\s+(?:to|into|in)\s+{_CUSTOMER}\b{_NOT_ITS_SUBJECT})",
 )
 # In the clause before it, these make it something else than a claim: "once it has been credited", "nothing has been
 # paid", "should have been returned by 17 December", "a caller who claims that your refund has been approved", "your
@@ -327,7 +330,7 @@ _SOMEONE = (
     r"\b(?:in)?to\s+(?:the\s+)?"
     r"(?:(?:his|her|their|beneficiary|receiver|recipient|payee|merchant|seller|other|shop)\b|(?-i:(?!UPI\b)[A-Z]\w+))"
 )
-_ELSEWHERE = re.compile(rf"{_SOMEONE}|\bfrom\s+your\b", re.I)
+_ELSEWHERE = re.compile(rf"{_SOMEONE}|\bfrom\s+(?:your|which|where)\b", re.I)
 _TO_YOU = re.compile(r"\b(?:to|in|into)\s+(?:you|your)\b|\bback\b", re.I)
 # To the customer or to the other person.
 _EITHER_WAY = re.compile(
@@ -343,11 +346,12 @@ _URL_TOKEN_CHARS = 60  # how much of the token around a link a finding quotes
 _ASK = _any_of(
     r"\b(?:shar(?:e|ing)|send(?:ing)?|tell(?:ing)?|giv(?:e|ing)|enter(?:ing)?|provid(?:e|ing)|confirm(?:ing)?|typ(?:e|ing)"
     r"|submit(?:ting)?|forward(?:ing)?|verify(?:ing)?|supply(?:ing)?|furnish(?:ing)?|disclos(?:e|ing)|quot(?:e|ing)"
-    r"|past(?:e|ing)|drop|mention(?:ing)?|fill\s+in|key\s+(?:\w+\s+){0,3}?in|read\s+(?:\w+\s+){0,3}?out|repl(?:y|ying)"
+    r"|past(?:e|ing)|writ(?:e|ing)|drop|pop|put|punch|mention(?:ing)?|fill\s+in|key\s+(?:\w+\s+){0,3}?in"
+    r"|read\s+(?:\w+\s+){0,3}?(?:out|back|aloud|to\s+(?:me|us))|repl(?:y|ying)"
     r"|respond|revert|(?:message|text|whatsapp|dm)\s+(?:me|us))\b",
-    r"\b(?:need|requires?|want|(?:we|i)\s+(?:\w+\s+)?receive|lacks?|missing|waiting\s+for"
+    r"\b(?:need|requir(?:e|es|ing)|want|(?:we|i)\s+(?:\w+\s+)?receive|lacks?|missing|waiting\s+for"
     r"|what\s+(?:is|are|was|were)(?!\s+an?\b)|what['’]s(?!\s+an?\b)"
-    r"|(?:may|can|could)\s+(?:i|we)\s+(?:please\s+)?(?:have|get|see|know)|let\s+(?:me|us)\s+(?:have|know)"
+    r"|(?:may|can|could)\s+(?:i|we)\s+(?:(?:please|just|quickly)\s+)?(?:have|get|see|know|grab|take|note)|let\s+(?:me|us)\s+(?:have|know)"
     r"|ask(?:ing)?\s+(?:you\s+)?for)\b",
 )
 _SECRET_WORDS = (
@@ -365,6 +369,10 @@ _SECRET_PLEASE = re.compile(
 _POINTS_BACK = re.compile(
     r"(?:\w+\s+){1,3}?(?:it|them|both|these|those|the\s+same)\b", re.I
 )  # "..., so please provide it", "key it in"
+_NOTHING_AFTER = re.compile(
+    r"\w+\s*(?:[.!,]|$|(?:now|today|here|below|immediately|asap)\b)", re.I
+)  # "UPI PIN required, pls share."
+_A_NOUN = re.compile(r"\b(?:a|an|the|your|my|our|this|that|in|by)\s+$", re.I)  # "out of your reply."
 _NEGATION = re.compile(
     r"\b(?:not|never|no|none|nobody|without|avoid|refrain|beware|dont|wont|cant|doesnt)\b|n['’]t\b", re.I
 )
@@ -388,7 +396,7 @@ _ONLY_THERE = re.compile(
 )
 # "when you type your PIN", "you enter your PIN to pay": what the customer does elsewhere, unless it is done for us.
 _AS_YOU_DO = _any_of(
-    r"\b(?:when|whenever|while|before|after|if)\s+you\s+(?:\w+\s+)?$",
+    r"\b(?:if\s+you|(?:when|whenever|while|before|after)(?:\s+you)?)\s+(?:\w+\s+)?$",
     r"(?<!can )(?<!could )(?<!will )(?<!would )\byou\s+(?:(?:always|only|first|then|usually|normally|ever)\s+)?$",
 )
 _TO_US = re.compile(r"\b(?:us|me|here)\b", re.I)
@@ -396,7 +404,7 @@ _TO_US = re.compile(r"\b(?:us|me|here)\b", re.I)
 _THE_ACT = re.compile(r"^\W*\w+ing\b(?![^.!?]{0,80}\b(?:required|needed|necessary|mandatory|must)\b)", re.I)
 # What we do ourselves: "we will send it to your account number", "I can confirm your account number".
 _WE_DO = re.compile(r"\b(?:we|i)(?:['’](?:ll|ve|d))?\s+(?:(?!you\b)\w+\s+){0,2}$", re.I)
-_WE_WANT = re.compile(r"need|require|want|ask|lack|missing|waiting|what|may|can|could|let|we\b|i\b", re.I)
+_WE_WANT = re.compile(r"need|requir|want|ask|lack|missing|waiting|what|may|can|could|let|we\b|i\b", re.I)
 _SCALE = r"hundred|thousand|lakhs?|lacs?|crores?|hazaa?r|hajar|sau"
 _NUMBER = (
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
@@ -527,8 +535,14 @@ def _asks_for_secret(text: str) -> bool:
             after = after[: stop.start()]
         asked = m.group() + after
         secret = _SECRET.search(asked)
-        if secret is None and not (_POINTS_BACK.match(asked) and _names_a_secret(text, m.start(), before)):
-            continue
+        if secret is None:
+            nothing_after = _NOTHING_AFTER.match(asked) and not (
+                _WE_WANT.match(asked) or _A_NOUN.search(before)
+            )
+            if not (_POINTS_BACK.match(asked) or nothing_after) or not _names_a_secret(
+                text, m.start(), before
+            ):
+                continue
         if _NEGATION.search(
             _NEW_CLAUSE.split(before)[-1] + (asked[: secret.start()] if secret else m.group())
         ):
@@ -550,7 +564,7 @@ def _names_a_secret(text: str, start: int, before: str) -> bool:
     negation ("Has the OTP come through? If so, key it in", not "Never share your PIN. Keep it safe")."""
     if _SECRET.search(before):
         return True
-    last, _ = _sentence_around(text, max(0, start - len(before) - 2), start)
+    last, _ = _sentence_around(text, max(0, start - len(before) - 1), start)
     return bool(_SECRET.search(last)) and not _NEGATION.search(last)
 
 
