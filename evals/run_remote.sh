@@ -14,6 +14,7 @@
 #                         (the risk model from a 3,000-case stress run).
 #   DUMP                  labels whose evaluation database is uploaded as results/<label>.dump (pg_dump -Fc)
 #   PARALLEL              jobs at once (default: the number of CPUs)
+#   A job whose settings point UNDEBIT_LLM_BASE_URL at Azure OpenAI signs in with the container's managed identity.
 set -euo pipefail
 REPO=https://github.com/chauhansachin13/undebit.git
 REF=${REF:-main}
@@ -50,8 +51,15 @@ run() { # run <label> <dir> <args...>: undebit from that checkout (its code shad
     settings+=("$1")
     shift
   done
-  (cd "$dir/backend" &&
-    env PYTHONPATH="$dir/backend/src" "${settings[@]}" /opt/venv/bin/python -m undebit.cli "$@") >"$log" 2>&1 || rc=$?
+  local key=${UNDEBIT_LLM_API_KEY:-}
+  if [[ " ${settings[*]} " == *".openai.azure.com"* && -n ${IDENTITY_ENDPOINT:-} ]]; then
+    # An Azure container with a managed identity allowed to call this Azure OpenAI resource: no key to store.
+    key=$(curl -fsS -H "X-IDENTITY-HEADER: $IDENTITY_HEADER" \
+      "$IDENTITY_ENDPOINT?resource=https://cognitiveservices.azure.com&api-version=2019-08-01" |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+  fi
+  (cd "$dir/backend" && env PYTHONPATH="$dir/backend/src" UNDEBIT_LLM_API_KEY="$key" "${settings[@]}" \
+    /opt/venv/bin/python -m undebit.cli "$@") >"$log" 2>&1 || rc=$?
   {
     echo "=== BEGIN $label ($(git -C "$dir" log -1 --format=%h) ${settings[*]})"
     grep -v '^{"' "$log" | tail -n 60 # structured app logs are JSON lines; the results are not
