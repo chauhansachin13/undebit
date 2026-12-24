@@ -84,7 +84,7 @@ jobs:
           cache: npm
           cache-dependency-path: mcp/package-lock.json
       - run: npm ci --no-audit --no-fund
-      - run: npm run build
+      - run: npm test
 
   docker:
     runs-on: ubuntu-latest
@@ -122,9 +122,11 @@ jobs:
         run: |
           docker compose -f infra/azure/compose.yaml config --quiet
           docker run --rm -e UNDEBIT_SITE undebit-console:ci caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-          shellcheck infra/azure/*.sh
+          shellcheck infra/azure/*.sh evals/*.sh
       - name: Azure sandbox scripts (deploy.sh and reset.sh, outside commands stubbed)
         run: python3 infra/azure/test_scripts.py
+      - name: Script for evaluations on another machine
+        run: python3 evals/test_run_remote.py
 
   terraform:
     runs-on: ubuntu-latest
