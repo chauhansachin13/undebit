@@ -2,7 +2,8 @@
 # Runs Undebit's evaluations on a fresh Ubuntu 24.04 machine (a temporary Azure container, a VM, a Colab terminal):
 # PostgreSQL, the pinned library versions, the code at one or more git refs, then the jobs, a few at a time.
 #
-#   JOBS lines are "label@ref|undebit arguments" (ref is optional, default REF). Example:
+#   JOBS lines are "label@ref|[SETTING=value ...] undebit arguments" (ref is optional, default REF; settings are
+#   environment variables for that job, e.g. UNDEBIT_AUTONOMY_PRIOR_B=1). Example:
 #     REF=main JOBS='reference|eval --cases 6000 --chaos 0.03 --use-risk --seed 42 --provider scripted --label reference' \
 #       bash run_remote.sh
 #
@@ -44,10 +45,15 @@ checkout() { # checkout <ref>: a copy of the repository at that ref in $ROOT/src
 run() { # run <label> <dir> <args...>: undebit from that checkout (its code shadows the installed package)
   local label=$1 dir=$2
   shift 2
-  local log=$ROOT/logs/$label.log rc=0
-  (cd "$dir/backend" && PYTHONPATH="$dir/backend/src" /opt/venv/bin/python -m undebit.cli "$@") >"$log" 2>&1 || rc=$?
+  local log=$ROOT/logs/$label.log rc=0 settings=()
+  while [[ $# -gt 0 && $1 =~ ^[A-Z][A-Z0-9_]*= ]]; do
+    settings+=("$1")
+    shift
+  done
+  (cd "$dir/backend" &&
+    env PYTHONPATH="$dir/backend/src" "${settings[@]}" /opt/venv/bin/python -m undebit.cli "$@") >"$log" 2>&1 || rc=$?
   {
-    echo "=== BEGIN $label ($(git -C "$dir" log -1 --format=%h))"
+    echo "=== BEGIN $label ($(git -C "$dir" log -1 --format=%h) ${settings[*]})"
     grep -v '^{"' "$log" | tail -n 60 # structured app logs are JSON lines; the results are not
     if [[ -f $dir/reports/eval-$label.md ]]; then cat "$dir/reports/eval-$label.md"; fi
     echo "=== END $label ($rc)"
