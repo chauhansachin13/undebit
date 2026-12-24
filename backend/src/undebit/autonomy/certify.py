@@ -203,3 +203,10 @@ def esr_statistic(state: Sequence[float]) -> float:
     if not state:
         raise ValueError("empty detector state")
     return sum(state) / len(state)
+
+
+def esr_clean_level(eps: float, multipliers: Sequence[float] = DRIFT_MULTIPLIERS) -> float:
+    """The value the statistic settles at while every label is correct (45.06 at eps = 1%). A threshold at or below it
+    would stop an agent that makes no mistakes."""
+    _, dn = esr_factors(eps, multipliers)
+    return sum(d / (1.0 - d) for d in dn) / len(dn)

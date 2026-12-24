@@ -508,14 +508,16 @@ def create_app(
         limit: int = Query(200, ge=1, le=500),
         offset: int = Query(0, ge=0, le=MAX_OFFSET),
     ) -> dict[str, Any]:
-        # One query for the whole page: each request with its proposal, case and payment (not four per row).
+        # One query for the whole page: each request with its proposal, case and payment (not four per row). Open
+        # requests come oldest first: the certificate counters read answers in that order and wait for the oldest.
+        order = Approval.seq.asc() if status == "PENDING" else Approval.requested_at.desc()
         q = (
             select(Approval, Proposal, Case, Transaction)
             .join(Proposal, Proposal.id == Approval.proposal_id)
             .join(Case, Case.id == Approval.case_id)
             .outerjoin(Transaction, Transaction.id == func.coalesce(Proposal.txn_id, Case.txn_id))
             .where(Approval.status == status)
-            .order_by(Approval.requested_at.desc(), Approval.id)
+            .order_by(order, Approval.id)
             .limit(limit)
             .offset(offset)
         )

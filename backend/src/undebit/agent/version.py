@@ -27,40 +27,54 @@ from undebit.policy.engine import pack_digest
 SCRIPTED = "scripted-investigator"
 
 
-def agent_version(settings: Settings, llm_label: str, *, pack: str = "rbi_tat_2019", salt: str = "") -> str:
-    """The configured release name, or a 12-character fingerprint of the agent. `salt` lets an evaluation make a new
-    version of the same agent."""
-    if settings.agent_version:
-        return settings.agent_version
-    from undebit.agent.graph import MAX_AGENT_STEPS  # the graph imports this package's modules
+def _digest(parts: dict[str, Any], length: int) -> str:
+    text = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
 
-    provider = settings.resolved_llm_provider()
+
+def _context_wording() -> str:
+    """The case facts as the model reads them, rendered with fixed values, so that only the wording around them can
+    change the version. Two renderings cover every branch: a plain complaint, and a flagged one from the sweeper."""
+    fixed: dict[str, Any] = {
+        "reference": "REF",
+        "now": datetime(2026, 1, 1, tzinfo=IST),
+        "channel": "chat",
+        "route": "failed_transfer",
+        "message": "MSG",
+    }
+    plain = context_message(**fixed, confidence=0.9, injection_flagged=False)
+    flagged = context_message(**fixed, confidence=None, injection_flagged=True, sweeper_txn="TXN")
+    return " ".join(f"{plain}\n{flagged}".split())
+
+
+def agent_version(settings: Settings, llm_label: str, *, pack: str = "rbi_tat_2019", salt: str = "") -> str:
+    """A 12-character fingerprint of the agent, or the configured release name followed by the fingerprint of the
+    certificate settings: a name says nothing about them, and counts collected under one rule must not be tested with
+    another. `salt` lets an evaluation make a new version of the same agent."""
     a, b = settings.certificate_prior()
-    parts: dict[str, Any] = {
-        # The scripted stand-in's planted-mistake rate is a simulated quality, not another agent.
-        "model": SCRIPTED if provider == "scripted" else llm_label,
-        "effort": settings.llm_effort if provider == "anthropic" else None,
-        "reasoning_effort": settings.llm_reasoning_effort,
-        "system_prompt": " ".join(SYSTEM_PROMPT.split()),
-        # The case facts are rendered with fixed values: only the wording around them can change the version.
-        "context": " ".join(
-            context_message(
-                reference="REF",
-                now=datetime(2026, 1, 1, tzinfo=IST),
-                channel="chat",
-                route="failed_transfer",
-                confidence=0.9,
-                injection_flagged=False,
-                message="MSG",
-            ).split()
-        ),
-        "tools": tool_specs(),
-        "max_replans": settings.max_replans,
-        "max_steps": MAX_AGENT_STEPS,
-        "rule_pack": pack_digest(pack),
+    certificate = {
         "certificate": {"eps": settings.autonomy_epsilon, "alpha": settings.autonomy_alpha, "prior": [a, b]},
         "drift_alternatives": list(DRIFT_MULTIPLIERS),
         "salt": salt,
     }
-    text = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    if settings.agent_version:
+        return f"{settings.agent_version}-{_digest(certificate, 6)}"
+    from undebit.agent.graph import MAX_AGENT_STEPS  # the graph imports this package's modules
+
+    provider = settings.resolved_llm_provider()
+    parts: dict[str, Any] = {
+        **certificate,
+        # The scripted stand-in's planted-mistake rate is a simulated quality, not another agent.
+        "model": SCRIPTED if provider == "scripted" else llm_label,
+        # The same model name on another server can be another model (or the same one, compressed).
+        "server": None if provider == "scripted" else (settings.llm_base_url or "").rstrip("/"),
+        "effort": settings.llm_effort if provider == "anthropic" else None,
+        "reasoning_effort": settings.llm_reasoning_effort,
+        "system_prompt": " ".join(SYSTEM_PROMPT.split()),
+        "context": _context_wording(),
+        "tools": tool_specs(),
+        "max_replans": settings.max_replans,
+        "max_steps": MAX_AGENT_STEPS,
+        "rule_pack": pack_digest(pack),
+    }
+    return _digest(parts, 12)

@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Annotated, Any
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
@@ -24,6 +26,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing_extensions import TypedDict
 
 from undebit import ledger
@@ -676,23 +679,15 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     async def request_approval(state: CaseState) -> dict[str, Any]:
         now = deps.now()
         async with deps.sessions() as s:
-            approval = await s.scalar(
-                select(Approval).where(
-                    Approval.proposal_id == state["proposal_id"], Approval.audit.is_(False)
-                )
+            approval, created = await strata.open_request(
+                s,
+                case_id=state["case_id"],
+                proposal_id=state["proposal_id"],
+                reasons=state.get("gate_reasons", []),
+                at=now,
+                audit=False,
             )
-            if approval is None:
-                await strata.number_in_order(s)
-                approval = Approval(
-                    id=new_id("apr"),
-                    case_id=state["case_id"],
-                    proposal_id=state["proposal_id"],
-                    status="PENDING",
-                    reasons=state.get("gate_reasons", []),
-                    requested_at=now,
-                    audit=False,
-                )
-                s.add(approval)
+            if created:
                 case = await s.get(Case, state["case_id"])
                 await set_status(
                     s,
@@ -701,7 +696,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     now,
                     note="; ".join(state.get("gate_reasons", []))[:500],
                 )
-                await s.commit()
+            await s.commit()  # also when it existed already: the numbering lock is held until here
             # Posted once. If a restart cut this step off before the post was recorded, the recovered run
             # posts again (a duplicate message is harmless: the first decision wins).
             if approval.status == "PENDING" and not approval.slack_ts and deps.notify_approval:
@@ -754,13 +749,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     data={"verdict": verdict, "approval_id": approval.id},
                 )
                 if state.get("stratum") and not state.get("escalate_only"):
-                    rules = {
-                        "at": now,
-                        "eps": settings.autonomy_epsilon,
-                        "alpha": settings.autonomy_alpha,
-                        "prior": settings.certificate_prior(),
-                        "drift_threshold": settings.drift_threshold(),
-                    }
+                    rules = {"at": now, **strata.rules_of(settings, deps.agent_version)}
                     if verdict == "take_over":
                         # A person who takes a real proposal over did not accept it: it counts as wrong for the
                         # certificate. (Leaving it out would let a stratum certify on the answers it was given.)
@@ -802,211 +791,266 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     # ------------------------------------------------------------------------------------ execute
     async def execute(state: CaseState) -> dict[str, Any]:
         now = deps.now()
-        new_reply: str | None = None
-        actions = list(state.get("executable", []))
-        money_names = {m.value for m in MONEY_ACTIONS}
         async with deps.sessions() as s:
             case = await s.get(Case, state["case_id"], with_for_update=True)
+            proposal = await s.get(Proposal, state["proposal_id"])
             txn_id = state.get("txn_id") or case.txn_id
-            txn = await s.get(Transaction, txn_id, with_for_update=True) if txn_id else None
-            if txn is not None:
-                await deps.rail.live_status(s, txn)  # the network may have reversed it since the decision
-            fresh = deps.policy.assess(await ledger.facts_for(s, txn), now) if txn is not None else None
-
-            # Time-of-use check: amounts always come from the rule pack at the moment of payment.
-            approved = {a["action"]: a["amount_paise"] for a in actions}
-            now_owed = {r.action.value: r.amount_paise for r in fresh.recommended} if fresh else {}
-            approved_money = {k: v for k, v in approved.items() if k in money_names}
-            owed_money = {k: v for k, v in now_owed.items() if k in money_names}
-            if approved_money != owed_money or (set(approved) - {"RAISE_BENEFICIARY_DISPUTE"}) != (
-                set(now_owed) - {"RAISE_BENEFICIARY_DISPUTE"}
-            ):
-                only_compensation_grew = (
-                    fresh is not None
-                    and approved_money.get("REVERSE_DEBIT") == owed_money.get("REVERSE_DEBIT")
-                    and set(approved) - {"PAY_COMPENSATION"} == set(now_owed) - {"PAY_COMPENSATION"}
-                    and owed_money.get("PAY_COMPENSATION", 0) >= approved_money.get("PAY_COMPENSATION", 0)
+            committed = (
+                await s.scalars(
+                    select(Execution).where(Execution.proposal_id == proposal.id).order_by(Execution.id)
                 )
-                if only_compensation_grew:
-                    # Another day of delay passed since the decision: pay today's figure, as the rules require,
-                    # and tell the customer that figure.
-                    new_reply = compose_reply(
-                        {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
-                        txn_summary(txn),
-                        case.reference,
-                    )
-                    actions = [
-                        {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
-                        for r in fresh.recommended
-                        if r.action.value in approved or r.action == ActionType.PAY_COMPENSATION
-                    ]
-                    await add_event(
-                        s,
-                        case.id,
-                        "compensation_updated",
-                        "system",
-                        now,
-                        text=f"Compensation updated to {rupees(owed_money.get('PAY_COMPENSATION', 0))} for the days since the decision.",
-                    )
-                else:
-                    # Anything else changed (the network returned money, the deadline passed, ...): ask again.
-                    redo = [
-                        r
-                        for r in (fresh.recommended if fresh else ())
-                        if r.action != ActionType.ESCALATE_TO_HUMAN
-                    ]
-                    reasons = [
-                        "the facts changed after the decision: approved "
-                        + (
-                            ", ".join(f"{k} {rupees(v)}" if v else k for k, v in approved.items())
-                            or "nothing"
-                        )
-                        + "; now the rules say "
-                        + (
-                            ", ".join(
-                                f"{r.action.value} {rupees(r.amount_paise)}"
-                                if r.amount_paise
-                                else r.action.value
-                                for r in redo
-                            )
-                            or "a person should decide"
-                        )
-                    ]
-                    message = (
-                        compose_reply(
-                            {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
-                            txn_summary(txn),
-                            case.reference,
-                        )
-                        if fresh is not None and redo
-                        else holding_reply(case.reference)  # nothing to run: a person takes the case
-                    )
-                    again = Proposal(
-                        id=new_id("prop"),
-                        case_id=case.id,
-                        txn_id=txn.id if txn else None,
-                        attempt=0,
-                        source="policy",
-                        actions=[{"action": r.action.value, "amount_paise": r.amount_paise} for r in redo],
-                        customer_message=mask_text(message),
-                        outgoing_reply=mask_text(message),
-                        rationale="Re-computed by the rule pack at execution time.",
-                        guardrail_ok=True,
-                        findings=[],
-                        risk_score=None,
-                        decision=Decision.HUMAN.value,
-                        gate_reasons=reasons,
-                        stratum=None,
-                        features={
-                            "reply_facts": reply_facts_for(
-                                fresh, redo, case.reference, txn.amount_paise
-                            ).to_json()
-                        }
-                        if fresh is not None and txn is not None
-                        else {},
-                        created_at=now,
-                    )
-                    s.add(again)
-                    await add_event(s, case.id, "execution_stopped", "system", now, text=reasons[0])
-                    await s.commit()
-                    return {
-                        "outcome": "facts_changed",
-                        "proposal_id": again.id,
-                        "decision": Decision.HUMAN.value,
-                        "gate_reasons": reasons,
-                        "stratum": None,
-                        "escalate_only": not redo,
-                        "executable": [
-                            {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
-                            for r in redo
-                        ],
-                        "customer_message": message,
-                    }
-
-            moved = False
-            for a in actions:
-                action = ActionType(a["action"])
-                if action == ActionType.RAISE_BENEFICIARY_DISPUTE:
-                    continue  # an external call: made after the money is committed (below)
-                key = f"exec:{state['proposal_id']}:{action.value}"
-                journal_id = None
-                if action == ActionType.REVERSE_DEBIT:
-                    journal, _ = await ledger.refund(
-                        s, txn, a["amount_paise"], key=key, case_id=case.id, at=now
-                    )
-                    journal_id, moved = journal.id, True
-                elif action == ActionType.PAY_COMPENSATION:
-                    journal, _ = await ledger.pay_compensation(
-                        s, txn, a["amount_paise"], key=key, case_id=case.id, at=now
-                    )
-                    journal_id, moved = journal.id, True
-                if await s.scalar(select(Execution).where(Execution.idempotency_key == key)) is None:
-                    s.add(
-                        Execution(
-                            case_id=case.id,
-                            proposal_id=state["proposal_id"],
-                            action=action.value,
-                            amount_paise=a["amount_paise"],
-                            txn_id=txn.id if txn else None,
-                            journal_id=journal_id,
-                            executed_at=now,
-                            idempotency_key=key,
-                        )
-                    )
-            kinds = {a["action"] for a in actions}
-            if kinds == {ActionType.WAIT_FOR_AUTO_REVERSAL.value}:
-                status, outcome = CaseStatus.WAITING_ON_RAIL, "waiting_on_rail"
+            ).all()
+            if committed:
+                step = _carried_out_before(state, proposal, committed)
             else:
-                status, outcome = CaseStatus.RESOLVED, ("paid" if moved else "closed")
-            if txn is not None and status == CaseStatus.RESOLVED:
-                await s.flush()
-                after = deps.policy.assess(await ledger.facts_for(s, txn), now)
-                if (
-                    after.refund_due_paise == 0
-                    and after.compensation_outstanding_paise == 0
-                    and after.status != "within_tat"
-                ):
-                    txn.settled = True  # nothing is or can become owed: the sweeper can stop looking at it
-            await add_event(
-                s,
-                case.id,
-                "executed",
-                "system",
-                now,
-                text=", ".join(
-                    f"{a['action']} {rupees(a['amount_paise'])}" if a["amount_paise"] else a["action"]
-                    for a in actions
-                ),
-                data={"decision": state.get("decision"), "audit": state.get("audit", False)},
-            )
-            await set_status(s, case, status, now)
-            audit_id = None
-            if state.get("decision") == Decision.AUTO.value and state.get("audit"):
-                audit_id = new_id("apr")
-                await strata.number_in_order(s)
-                s.add(
-                    Approval(
-                        id=audit_id,
-                        case_id=case.id,
-                        proposal_id=state["proposal_id"],
-                        status="PENDING",
-                        reasons=["random audit of an autonomous decision"],
-                        requested_at=now,
-                        audit=True,
-                    )
-                )
+                step = await _carry_out(s, state, case, proposal, txn_id, now)
             await s.commit()
+        if "ask" in step:
+            return step["ask"]
 
-        if txn is not None and ActionType.RAISE_BENEFICIARY_DISPUTE.value in kinds:
-            await _raise_dispute(case.id, case.reference, txn.id, state["proposal_id"], now)
+        # After the commit: nothing here can undo or repeat a payment.
+        actions, outcome, audit_id = step["actions"], step["outcome"], step["audit_id"]
+        if txn_id and any(a["action"] == ActionType.RAISE_BENEFICIARY_DISPUTE.value for a in actions):
+            await _raise_dispute(case.id, case.reference, txn_id, proposal.id, now)
         if audit_id and deps.notify_approval:
             with contextlib.suppress(Exception):  # the console still lists the audit
                 await deps.notify_approval({"kind": "audit", **await approval_payload(deps, audit_id)})
         await deps.publish(state["case_id"], {"kind": "executed", "outcome": outcome})
         update: dict[str, Any] = {"outcome": outcome, "executable": actions}
-        if new_reply:
-            update["customer_message"] = new_reply
+        if step["reply"]:
+            update["customer_message"] = step["reply"]
         return update
+
+    def _carried_out_before(
+        state: CaseState, proposal: Proposal, committed: Sequence[Execution]
+    ) -> dict[str, Any]:
+        """This step committed, then its run was cut off (a restart, say). Judged again, the facts would now say that
+        nothing is owed; so nothing is judged or paid again, and only the steps after the commit are left."""
+        amounts = {x.action: x.amount_paise for x in committed}
+        for a in state.get("executable", []):
+            amounts.setdefault(a["action"], a["amount_paise"])  # the dispute, when it was still to be raised
+        actions = [{"action": k, "amount_paise": v, "reason": ""} for k, v in amounts.items()]
+        if set(amounts) == {ActionType.WAIT_FOR_AUTO_REVERSAL.value}:
+            outcome = "waiting_on_rail"
+        else:
+            outcome = "paid" if any(amounts.values()) else "closed"
+        return {"actions": actions, "outcome": outcome, "audit_id": None, "reply": proposal.outgoing_reply}
+
+    async def _carry_out(
+        s: AsyncSession, state: CaseState, case: Case, proposal: Proposal, txn_id: str | None, now: datetime
+    ) -> dict[str, Any]:
+        """Pay and record a decision, in the caller's transaction. Returns what was done, or {"ask": state update}
+        when a person has to decide after all."""
+        new_reply: str | None = None
+        actions = list(state.get("executable", []))
+        money_names = {m.value for m in MONEY_ACTIONS}
+        if state.get("decision") == Decision.AUTO.value:
+            # A run can be cut off between the gate and this step and continue much later. If autonomy was taken away
+            # in between, the decision goes to a person after all.
+            stopped = None
+            if settings.kill_switch:
+                stopped = "the global kill switch was turned on after the decision"
+            elif state.get("stratum") and not (await strata.get_state(s, state["stratum"])).certified:
+                stopped = "this kind of decision lost its autonomy after the decision"
+            if stopped:
+                proposal.decision = case.decision = Decision.HUMAN.value
+                proposal.gate_reasons = [stopped]
+                await add_event(s, case.id, "execution_stopped", "system", now, text=stopped)
+                return {
+                    "ask": {
+                        "outcome": "ask_a_person",
+                        "decision": Decision.HUMAN.value,
+                        "gate_reasons": [stopped],
+                        "audit": False,
+                    }
+                }
+        txn = await s.get(Transaction, txn_id, with_for_update=True) if txn_id else None
+        if txn is not None:
+            await deps.rail.live_status(s, txn)  # the network may have reversed it since the decision
+        fresh = deps.policy.assess(await ledger.facts_for(s, txn), now) if txn is not None else None
+
+        # Time-of-use check: amounts always come from the rule pack at the moment of payment.
+        approved = {a["action"]: a["amount_paise"] for a in actions}
+        now_owed = {r.action.value: r.amount_paise for r in fresh.recommended} if fresh else {}
+        approved_money = {k: v for k, v in approved.items() if k in money_names}
+        owed_money = {k: v for k, v in now_owed.items() if k in money_names}
+        if approved_money != owed_money or (set(approved) - {"RAISE_BENEFICIARY_DISPUTE"}) != (
+            set(now_owed) - {"RAISE_BENEFICIARY_DISPUTE"}
+        ):
+            only_compensation_grew = (
+                fresh is not None
+                and approved_money.get("REVERSE_DEBIT") == owed_money.get("REVERSE_DEBIT")
+                and set(approved) - {"PAY_COMPENSATION"} == set(now_owed) - {"PAY_COMPENSATION"}
+                and owed_money.get("PAY_COMPENSATION", 0) >= approved_money.get("PAY_COMPENSATION", 0)
+            )
+            if only_compensation_grew:
+                # Another day of delay passed since the decision: pay today's figure, as the rules require,
+                # and tell the customer that figure.
+                new_reply = compose_reply(
+                    {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
+                    txn_summary(txn),
+                    case.reference,
+                )
+                actions = [
+                    {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
+                    for r in fresh.recommended
+                    if r.action.value in approved or r.action == ActionType.PAY_COMPENSATION
+                ]
+                await add_event(
+                    s,
+                    case.id,
+                    "compensation_updated",
+                    "system",
+                    now,
+                    text=f"Compensation updated to {rupees(owed_money.get('PAY_COMPENSATION', 0))} for the days since the decision.",
+                )
+            else:
+                # Anything else changed (the network returned money, the deadline passed, ...): ask again.
+                redo = [
+                    r
+                    for r in (fresh.recommended if fresh else ())
+                    if r.action != ActionType.ESCALATE_TO_HUMAN
+                ]
+                reasons = [
+                    "the facts changed after the decision: approved "
+                    + (", ".join(f"{k} {rupees(v)}" if v else k for k, v in approved.items()) or "nothing")
+                    + "; now the rules say "
+                    + (
+                        ", ".join(
+                            f"{r.action.value} {rupees(r.amount_paise)}" if r.amount_paise else r.action.value
+                            for r in redo
+                        )
+                        or "a person should decide"
+                    )
+                ]
+                message = (
+                    compose_reply(
+                        {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
+                        txn_summary(txn),
+                        case.reference,
+                    )
+                    if fresh is not None and redo
+                    else holding_reply(case.reference)  # nothing to run: a person takes the case
+                )
+                again = Proposal(
+                    id=new_id("prop"),
+                    case_id=case.id,
+                    txn_id=txn.id if txn else None,
+                    attempt=0,
+                    source="policy",
+                    actions=[{"action": r.action.value, "amount_paise": r.amount_paise} for r in redo],
+                    customer_message=mask_text(message),
+                    outgoing_reply=mask_text(message),
+                    rationale="Re-computed by the rule pack at execution time.",
+                    guardrail_ok=True,
+                    findings=[],
+                    risk_score=None,
+                    decision=Decision.HUMAN.value,
+                    gate_reasons=reasons,
+                    stratum=None,
+                    features={
+                        "reply_facts": reply_facts_for(
+                            fresh, redo, case.reference, txn.amount_paise
+                        ).to_json()
+                    }
+                    if fresh is not None and txn is not None
+                    else {},
+                    created_at=now,
+                )
+                s.add(again)
+                await add_event(s, case.id, "execution_stopped", "system", now, text=reasons[0])
+                ask = {
+                    "outcome": "ask_a_person",
+                    "proposal_id": again.id,
+                    "decision": Decision.HUMAN.value,
+                    "gate_reasons": reasons,
+                    "stratum": None,
+                    "escalate_only": not redo,
+                    "executable": [
+                        {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
+                        for r in redo
+                    ],
+                    "customer_message": message,
+                }
+                return {"ask": ask}
+
+        if new_reply is None and proposal.outgoing_reply is None and fresh is not None:
+            # Decided before replies were written by code: the paused run still holds the model's wording.
+            new_reply = compose_reply(
+                {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
+                txn_summary(txn),
+                case.reference,
+            )
+        if new_reply is not None:
+            proposal.outgoing_reply = mask_text(new_reply)  # what audits and the case page show as sent
+
+        moved = False
+        for a in actions:
+            action = ActionType(a["action"])
+            if action == ActionType.RAISE_BENEFICIARY_DISPUTE:
+                continue  # an external call: made after the money is committed (below)
+            key = f"exec:{state['proposal_id']}:{action.value}"
+            journal_id = None
+            if action == ActionType.REVERSE_DEBIT:
+                journal, _ = await ledger.refund(s, txn, a["amount_paise"], key=key, case_id=case.id, at=now)
+                journal_id, moved = journal.id, True
+            elif action == ActionType.PAY_COMPENSATION:
+                journal, _ = await ledger.pay_compensation(
+                    s, txn, a["amount_paise"], key=key, case_id=case.id, at=now
+                )
+                journal_id, moved = journal.id, True
+            if await s.scalar(select(Execution).where(Execution.idempotency_key == key)) is None:
+                s.add(
+                    Execution(
+                        case_id=case.id,
+                        proposal_id=state["proposal_id"],
+                        action=action.value,
+                        amount_paise=a["amount_paise"],
+                        txn_id=txn.id if txn else None,
+                        journal_id=journal_id,
+                        executed_at=now,
+                        idempotency_key=key,
+                    )
+                )
+        kinds = {a["action"] for a in actions}
+        if kinds == {ActionType.WAIT_FOR_AUTO_REVERSAL.value}:
+            status, outcome = CaseStatus.WAITING_ON_RAIL, "waiting_on_rail"
+        else:
+            status, outcome = CaseStatus.RESOLVED, ("paid" if moved else "closed")
+        if txn is not None and status == CaseStatus.RESOLVED:
+            await s.flush()
+            after = deps.policy.assess(await ledger.facts_for(s, txn), now)
+            if (
+                after.refund_due_paise == 0
+                and after.compensation_outstanding_paise == 0
+                and after.status != "within_tat"
+            ):
+                txn.settled = True  # nothing is or can become owed: the sweeper can stop looking at it
+        await add_event(
+            s,
+            case.id,
+            "executed",
+            "system",
+            now,
+            text=", ".join(
+                f"{a['action']} {rupees(a['amount_paise'])}" if a["amount_paise"] else a["action"]
+                for a in actions
+            ),
+            data={"decision": state.get("decision"), "audit": state.get("audit", False)},
+        )
+        await set_status(s, case, status, now)
+        audit_id = None
+        if state.get("decision") == Decision.AUTO.value and state.get("audit"):
+            request, created = await strata.open_request(
+                s,
+                case_id=case.id,
+                proposal_id=state["proposal_id"],
+                reasons=["random audit of an autonomous decision"],
+                at=now,
+                audit=True,
+            )
+            audit_id = request.id if created else None
+        return {"actions": actions, "outcome": outcome, "audit_id": audit_id, "reply": new_reply}
 
     async def _raise_dispute(case_id: str, reference: str, txn_id: str, proposal_id: str, now) -> None:
         """Separate from the money transaction: a failing network call must not undo a refund."""
@@ -1043,7 +1087,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 await s.commit()
 
     def after_execute(state: CaseState) -> str:
-        return "request_approval" if state.get("outcome") == "facts_changed" else "finish"
+        return "request_approval" if state.get("outcome") == "ask_a_person" else "finish"
 
     # ------------------------------------------------------------------------------------ finish
     async def finish(state: CaseState) -> dict[str, Any]:
@@ -1051,6 +1095,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         async with deps.sessions() as s:
             case = await s.get(Case, state["case_id"])
             text = state.get("customer_message")
+            if state.get("outcome") == "waiting_on_rail" and case.status != CaseStatus.WAITING_ON_RAIL.value:
+                return {}  # the run was cut off, and meanwhile the sweeper closed the case and told the customer
             if state.get("outcome") == "with_person" or not text:
                 text = holding_reply(case.reference)
             case.reply = mask_text(text)

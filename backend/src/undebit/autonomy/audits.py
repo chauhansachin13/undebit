@@ -45,12 +45,9 @@ async def decide_audit(
                 case_id=approval.case_id,
                 proposal_id=proposal.id,
                 at=now,
-                eps=deps.settings.autonomy_epsilon,
-                alpha=deps.settings.autonomy_alpha,
                 note=note,
                 features=proposal.features,
-                prior=deps.settings.certificate_prior(),
-                drift_threshold=deps.settings.drift_threshold(),
+                **strata.rules_of(deps.settings, deps.agent_version),
             )
         await add_event(
             s, approval.case_id, "audit", f"human:{by}", now, text=note, data={"correct": correct, **change}

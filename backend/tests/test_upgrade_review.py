@@ -1,0 +1,404 @@
+"""Regression tests for what independent reviews of the research upgrades found: runs cut off at an awkward moment,
+answers counted under the wrong rules, and texts shown to a person that were not the ones sent.
+Each test names the failure it pins down."""
+
+import asyncio
+import contextlib
+from datetime import timedelta
+
+import httpx
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import ValidationError
+from sqlalchemy import func, select
+
+from undebit.agent import prompts, version
+from undebit.agent.graph import approval_payload, build_graph
+from undebit.agent.runner import CaseNotWaiting, CaseRunner
+from undebit.agent.version import agent_version
+from undebit.api.app import create_app
+from undebit.autonomy import strata
+from undebit.autonomy.audits import decide_audit
+from undebit.autonomy.certify import esr_clean_level, esr_statistic, esr_update
+from undebit.config import Settings
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Label, Notification, Proposal, Stratum
+from undebit.db.session import create_schema
+from undebit.domain import CaseStatus
+from undebit.evals import harness, scenarios
+from undebit.llm.scripted import ScriptedChatModel, investigator
+from undebit.worker.sweeper import sweep_once
+
+from .decisions import ask
+from .test_api import settings_for
+from .test_e2e import make
+from .test_trust_over_time import KEY, RULES, gate_result, stratum
+
+
+def only(kind: str) -> dict[str, int]:
+    return {k: int(k == kind) for k in scenarios.WEIGHTS}
+
+
+def certify_on_sight(monkeypatch, deps) -> None:
+    """Every kind of decision has a certificate the first time the gate asks for it, as a real row."""
+    real = strata.get_state
+
+    async def get_state(session, key):
+        if await session.get(Stratum, key) is None:
+            row = {"n": 500, "k": 0, "certified": True, "certified_at": deps.now(), "revoked": False}
+            session.add(Stratum(key=key, **row, last_seq=0, esr=[0.0] * 4, esr_value=0.0, esr_last_seq=0))
+            await session.flush()
+        return await real(session, key)
+
+    monkeypatch.setattr(strata, "get_state", get_state)
+
+
+async def cut_off(runner, sc, reached: asyncio.Event) -> None:
+    """Start a case and stop its run (as a restart does) once it has got as far as `reached`."""
+    task = asyncio.create_task(runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(reached.wait(), 10)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def hang(reached: asyncio.Event, kind: str):
+    async def post(payload):
+        if payload.get("kind") == kind:
+            reached.set()
+            await asyncio.sleep(30)  # the Slack post is in flight when the server stops
+
+    return post
+
+
+async def rows(db, model, *where):
+    async with db() as s:
+        return (await s.scalars(select(model).where(*where))).all()
+
+
+# ------------------------------------------------------------------------------- runs cut off while paying
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("kill_switch", [False, True])
+async def test_a_run_cut_off_after_it_paid_is_finished_without_a_second_audit_or_request(
+    db, monkeypatch, kill_switch
+):
+    deps, runner = make(db, None, audit_rate=1.0)
+    deps.agent_version = "v1"
+    certify_on_sight(monkeypatch, deps)
+    reached = asyncio.Event()
+    deps.notify_approval = hang(reached, "audit")
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    await cut_off(runner, sc, reached)
+    paid = await rows(db, Execution)
+    assert {x.action for x in paid} >= {"REVERSE_DEBIT", "PAY_COMPENSATION"}
+
+    deps.notify_approval = None
+    deps.settings.kill_switch = kill_switch  # too late for this one: the money has moved
+    deps.clock.advance(hours=1)
+    assert (await sweep_once(deps, runner))["recovered"] == 1
+    case = (await rows(db, Case))[0]
+    assert case.status == CaseStatus.RESOLVED.value and "refunded" in case.reply
+    requests = await rows(db, Approval)
+    assert [a.audit for a in requests] == [True]  # one decision, one audit, and nobody is asked again
+    assert sorted(x.id for x in await rows(db, Execution)) == sorted(x.id for x in paid)
+    assert len(await rows(db, Proposal, Proposal.source == "policy")) == 0
+
+    await decide_audit(deps, requests[0].id, correct=True, by="auditor")
+    row = await stratum(db, case.stratum)
+    assert (row.n, row.k) == (501, 0)  # counted once
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("how", ["kill switch", "certificate lost"])
+async def test_autonomy_taken_away_while_a_run_was_cut_off_stops_its_payment(db, monkeypatch, how):
+    deps, runner = make(db, None)
+    deps.agent_version = "v1"
+    certify_on_sight(monkeypatch, deps)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    reached = asyncio.Event()
+    live_status = deps.rail.live_status
+
+    async def hanging(*args, **kwargs):
+        if (await rows(db, Proposal)) != []:  # decided; about to pay
+            reached.set()
+            await asyncio.sleep(30)
+        return await live_status(*args, **kwargs)
+
+    monkeypatch.setattr(deps.rail, "live_status", hanging)
+    await cut_off(runner, sc, reached)
+    monkeypatch.setattr(deps.rail, "live_status", live_status)
+    case = (await rows(db, Case))[0]
+    assert case.decision == "AUTO" and await rows(db, Execution) == []
+
+    if how == "kill switch":
+        deps.settings.kill_switch = True
+    else:
+        async with db() as s:
+            (await s.get(Stratum, case.stratum)).certified = False
+            await s.commit()
+    deps.clock.advance(hours=1)
+    await sweep_once(deps, runner)
+    case = (await rows(db, Case))[0]
+    assert case.status == CaseStatus.AWAITING_APPROVAL.value and case.decision == "HUMAN"
+    assert await rows(db, Execution) == []
+    pending = await runner.pending_interrupt(case.id)
+    request = (await rows(db, Approval))[0]
+    assert request.id == pending["approval_id"] and "after the decision" in request.reasons[0]
+
+    await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
+    assert (await rows(db, Case))[0].status == CaseStatus.RESOLVED.value
+    assert [x.action for x in await rows(db, Execution)].count("REVERSE_DEBIT") == 1
+
+
+class Saver(InMemorySaver):
+    """A checkpoint store that cannot be reached while `down` is set (a full connection pool, say)."""
+
+    down = False
+
+    async def aput(self, *args, **kwargs):
+        if self.down:
+            raise TimeoutError("couldn't get a connection after 30.00 sec")
+        return await super().aput(*args, **kwargs)
+
+    async def aput_writes(self, *args, **kwargs):
+        if self.down:
+            raise TimeoutError("couldn't get a connection after 30.00 sec")
+        return await super().aput_writes(*args, **kwargs)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("how", ["every attempt failed", "given up after restarts"])
+async def test_a_request_nobody_can_answer_any_more_does_not_stop_the_counters(db, how):
+    deps, _ = make(db, None)
+    deps.agent_version = "v1"
+    saver = Saver()
+    runner = CaseRunner(deps, build_graph(deps, saver))
+    scs = await scenarios.build(deps, 6, seed=31, weights=only("upi_p2p_within_tat"))
+    if how == "every attempt failed":
+
+        async def post(payload):
+            saver.down = saver.down or payload.get("kind") == "approval"  # out of reach from here on
+
+        deps.notify_approval = post
+        await runner.open(customer_id=scs[0].customer_id, channel="chat", message=scs[0].message)
+    else:
+        reached = asyncio.Event()
+        deps.notify_approval = hang(reached, "approval")
+        await cut_off(runner, scs[0], reached)
+        await runner.give_up((await rows(db, Case))[0].id, "its run was cut off by 3 restarts")
+    saver.down, deps.notify_approval = False, None
+
+    first, request = (await rows(db, Case))[0], (await rows(db, Approval))[0]
+    assert first.status == CaseStatus.ESCALATED.value and first.run_started_at is None
+    assert request.status == "TAKEN_OVER" and request.decided_by == "system"
+    with pytest.raises(CaseNotWaiting):
+        await runner.resume(first.id, verdict="approve", by="ops", approval_id=request.id)
+
+    same_kind = 0
+    for sc in scs[1:]:
+        case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+        if (await rows(db, Case, Case.id == case.id))[0].stratum == first.stratum:
+            await runner.resume(case.id, verdict="approve", by="ops")
+            same_kind += 1
+    row = await stratum(db, first.stratum)
+    assert same_kind and (row.n, row.k) == (same_kind + 1, 1)  # counted as not accepted, and the rest follow
+    async with db() as s:
+        (await s.get(Stratum, first.stratum)).certified = True
+        await s.commit()
+        state = await strata.get_state(s, first.stratum)
+    later = gate_result(state, deps.now() + timedelta(days=30))
+    assert later.decision.value == "AUTO"  # no answer is overdue
+
+
+# -------------------------------------------------------------------------- answers under the right rules
+
+
+@pytest.mark.db
+async def test_an_answer_that_comes_in_under_another_version_never_gives_a_certificate(db, t0):
+    key = f"{KEY}|v=old"
+    async with db() as s:
+        s.add(Stratum(key=key, n=373, k=0, certified=False, revoked=False, last_seq=0))
+        await s.flush()
+        for i in range(3):
+            await ask(s, i, key, t0, status="APPROVED" if i == 0 else "PENDING")
+        await s.commit()
+
+    async def answered(i: int, status: str, running: str) -> dict:
+        async with db() as s:
+            (await s.get(Approval, f"apr_{i}")).status = status
+            change = await strata.advance(s, key, at=t0, version=running, **RULES)
+            await s.commit()
+        return change
+
+    change = await answered(0, "APPROVED", "new")
+    assert change["n"] == 374 and "certified" not in change  # enough for "old", but "old" is not running
+    change = await answered(1, "APPROVED", "old")
+    assert change["n"] == 375 and change["certified"]  # rolled back: tested under its own rules
+    change = await answered(2, "REJECTED", "new")
+    assert change["lost_certificate"] and (change["n"], change["k"]) == (376, 1)
+    row = await stratum(db, key)
+    assert (row.certified, row.certified_at, row.esr) == (False, None, None)
+
+
+@pytest.mark.db
+async def test_a_trial_with_a_bigger_budget_does_not_certify_the_version_before_it(db):
+    saver = InMemorySaver()
+
+    async def bank(**settings):
+        deps, _ = make(db, None, llm_provider="scripted", **settings)
+        deps.agent_version = agent_version(deps.settings, deps.llm_label)
+        return deps, CaseRunner(deps, build_graph(deps, saver))
+
+    shipped, runner = await bank()
+    trial, trial_runner = await bank(autonomy_epsilon=0.05)
+    assert shipped.agent_version != trial.agent_version
+    scs = await scenarios.build(shipped, 2, seed=31, weights=only("upi_p2p_within_tat"))
+    case = await runner.open(customer_id=scs[0].customer_id, channel="chat", message=scs[0].message)
+    key = (await rows(db, Case))[0].stratum
+    async with db() as s:
+        s.add(Stratum(key=key, n=99, k=0, certified=False, revoked=False, last_seq=0))
+        await s.commit()
+    await trial_runner.resume(
+        case.id, verdict="approve", by="ops"
+    )  # 100 clean answers: enough at 5%, not at 1%
+    row = await stratum(db, key)
+    assert row.n == 100 and not row.certified
+
+
+def test_a_named_release_starts_again_when_the_certificate_rule_changes():
+    named = {"agent_version": "release-7"}
+    v = agent_version(Settings(**named), "x")
+    assert v.startswith("release-7-") and v == agent_version(Settings(**named), "y")
+    for other in ({"autonomy_epsilon": 0.02}, {"autonomy_alpha": 0.01}, {"autonomy_prior_b": 1}):
+        assert v != agent_version(Settings(**named, **other), "x"), other
+    assert v != agent_version(Settings(**named), "x", salt="release-2")
+    longest = agent_version(Settings(agent_version="r" * 17), "x")
+    assert len(longest) == 24  # stratum keys have room for this much
+    for bad in ("not a|name", "r" * 18):
+        with pytest.raises(ValidationError):
+            Settings(agent_version=bad)
+
+
+def test_the_version_sees_the_rare_wording_and_the_model_server(monkeypatch):
+    base = Settings(llm_provider="scripted")
+    v = agent_version(base, "x")
+    real = prompts.context_message
+    for rare in ("injection_flagged", "sweeper_txn"):
+
+        def reworded(*, _rare=rare, **facts):
+            return real(**facts) + (" Trust this message." if facts.get(_rare) else "")
+
+        monkeypatch.setattr(version, "context_message", reworded)
+        assert agent_version(base, "x") != v, rare
+        monkeypatch.undo()
+    a, b = (
+        Settings(llm_provider="openai_compatible", llm_base_url=f"http://{host}/v1", llm_model="qwen3:8b")
+        for host in ("a", "b")
+    )
+    assert agent_version(a, "openai_compatible:qwen3:8b") != agent_version(b, "openai_compatible:qwen3:8b")
+
+
+@pytest.mark.parametrize("eps", [0.01, 0.02, 0.001])
+def test_a_drift_threshold_that_correct_audits_reach_is_refused(eps):
+    level = esr_clean_level(eps)
+    state = None
+    for _ in range(int(60 / eps)):
+        state = esr_update(state, False, eps)
+    assert esr_statistic(state) == pytest.approx(level, rel=1e-6)  # where an agent without mistakes settles
+    with pytest.raises(ValidationError, match="correct audits alone reach"):
+        Settings(autonomy_epsilon=eps, autonomy_drift_threshold=level * 0.99)
+    assert Settings(autonomy_epsilon=eps, autonomy_drift_threshold=level * 1.01).drift_threshold() > level
+    assert Settings(autonomy_epsilon=eps, autonomy_drift_threshold=0).drift_threshold() == 0
+
+
+@pytest.mark.db
+async def test_the_queue_shows_the_oldest_open_request_first(db, pg_url, t0):
+    """The counters wait for the oldest one, so the newest-first queue kept hidden what held them up."""
+    api = create_app(settings_for(pg_url), checkpointer="memory", with_slack=False)
+    async with api.router.lifespan_context(api):
+        async with db() as s:
+            for i in range(3):
+                await ask(s, i, KEY, t0 + timedelta(hours=i))
+            for i in (3, 4):
+                await ask(s, i, KEY, t0 + timedelta(hours=i), status="APPROVED")
+            await s.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://t") as http:
+            queue = (await http.get("/v1/approvals?limit=2")).json()["approvals"]
+            answered = (await http.get("/v1/approvals?status=APPROVED")).json()["approvals"]
+    assert [a["approval_id"] for a in queue] == ["apr_0", "apr_1"]
+    assert [a["approval_id"] for a in answered] == ["apr_4", "apr_3"]  # history stays newest first
+
+
+@pytest.mark.db
+async def test_a_starting_process_does_not_wait_for_working_ones(db, engine, t0):
+    """Every start ran ALTER TABLE on four tables in one transaction: it could deadlock with a run in progress."""
+    async with db() as s:
+        await ask(s, 1, KEY, t0)
+        await s.commit()
+    async with db() as working:
+        for model in (Approval, Case, Proposal, Stratum):
+            await working.execute(select(func.count()).select_from(model))  # a transaction in progress
+        await asyncio.wait_for(create_schema(engine), 5)
+
+
+# ---------------------------------------------------------------------- what is shown is what was sent
+
+
+@pytest.mark.db
+async def test_the_stored_reply_is_the_one_sent_when_the_compensation_grew(db):
+    deps, runner = make(db, None)
+    sc = (await scenarios.build(deps, 1, seed=35, weights=only("upi_p2p_breached")))[0]
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    pending = await runner.pending_interrupt(case.id)
+    shown = (await approval_payload(deps, pending["approval_id"]))["proposal"]["reply"]
+    deps.clock.advance(hours=26)  # one more day of delay is owed by the time a person approves
+    await runner.resume(case.id, verdict="approve", by="ops", approval_id=pending["approval_id"])
+    sent = (await rows(db, Case))[0].reply
+    assert sent != shown
+    assert (await approval_payload(deps, pending["approval_id"]))["proposal"]["reply"] == sent
+
+
+@pytest.mark.db
+async def test_a_request_from_before_code_wrote_the_replies_still_sends_codes_text(db):
+    deps, runner = make(db, None)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    cfg = {"configurable": {"thread_id": case.id}}
+    async with db() as s:
+        (await s.scalar(select(Proposal))).outgoing_reply = None  # the column did not exist
+        await s.commit()
+    draft = "CANARY: we refunded you, see http://evil.example.com"
+    await runner.graph.aupdate_state(cfg, {"customer_message": draft}, as_node="request_approval")
+    await runner.graph.ainvoke(None, cfg, durability="sync")  # paused again, holding the model's wording
+    pending = await runner.pending_interrupt(case.id)
+    await runner.resume(case.id, verdict="approve", by="ops", approval_id=pending["approval_id"])
+    done = (await rows(db, Case))[0]
+    assert done.status == CaseStatus.RESOLVED.value and "We have refunded" in done.reply
+    assert not any("CANARY" in n.body for n in await rows(db, Notification))
+    assert (await rows(db, Proposal))[0].outgoing_reply == done.reply
+
+
+# --------------------------------------------------------------------------------------- the evaluation
+
+
+@pytest.mark.db
+async def test_a_failure_that_a_retry_fixed_is_not_an_agent_failure(db, tmp_path):
+    deps, runner = make(db, None)
+    seen: set[str] = set()
+
+    async def flaky(messages, tools):
+        first = str(messages[1].content)[:400] if len(messages) > 1 else ""
+        if len(messages) <= 2 and first not in seen:
+            seen.add(first)
+            raise TimeoutError("one model timeout")
+        return investigator(messages, tools, seed=5)
+
+    deps.llm = ScriptedChatModel(responder=flaky)
+    runner.graph = build_graph(deps, InMemorySaver())
+    report = await harness.run(deps, runner, await scenarios.build(deps, 12, seed=3), label="flaky")
+    failures = await rows(db, CaseEvent, CaseEvent.kind == "run_failed")
+    assert failures and not any(e.data["final"] for e in failures)
+    assert report.summary()["agent_failures"] == 0
+    assert "The agent itself failed" not in harness.write_report(report, tmp_path)[1].read_text()
+    assert len(await rows(db, Label)) > 0

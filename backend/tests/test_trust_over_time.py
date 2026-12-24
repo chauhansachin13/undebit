@@ -6,7 +6,6 @@ from datetime import timedelta
 
 import httpx
 import pytest
-from pydantic import ValidationError
 from sqlalchemy import select
 
 from undebit.agent import prompts, tools, version
@@ -280,12 +279,6 @@ def test_the_version_follows_what_the_agent_is_not_how_it_is_simulated(monkeypat
     monkeypatch.undo()
     monkeypatch.setattr(version, "pack_digest", lambda name: engine.pack_digest(name) + "x")
     assert v != agent_version(base, "x")
-
-
-def test_a_release_can_be_named_and_a_bad_name_is_refused():
-    assert agent_version(Settings(agent_version="release-7"), "x") == "release-7"
-    with pytest.raises(ValidationError):
-        Settings(agent_version="not a|name")
 
 
 def test_stratum_keys_carry_the_version():

@@ -7,12 +7,15 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from undebit.autonomy import strata
 from undebit.cases import add_event, create_case, set_status
 from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
 from undebit.deps import Deps
@@ -169,7 +172,10 @@ class CaseRunner:
                 "system",
                 now,
                 text=f"attempt {attempt}: {type(exc).__name__}: {str(exc)[:300]}",
+                data={"attempt": attempt, "final": final},
             )
+            if final:
+                await self._close_open_request(s, case.id, now)
             if final and row.status not in (CaseStatus.RESOLVED.value, CaseStatus.ESCALATED.value):
                 row.reply = (
                     "We are looking into your case and a colleague will reply soon. "
@@ -194,6 +200,32 @@ class CaseRunner:
                         "reason": f"automatic processing failed ({type(exc).__name__})",
                     }
                 )
+
+    async def _close_open_request(self, s: AsyncSession, case_id: str, now: datetime) -> None:
+        """The run is over and a person has the whole case, so nobody can answer a request that is still open (its
+        click would find no run waiting). It is closed as taken over. Left open, it would stop the counters of its
+        kind of decision for good, because they read answers in decision order."""
+        requests = (
+            await s.scalars(
+                select(Approval)
+                .where(Approval.case_id == case_id, Approval.audit.is_(False), Approval.status == "PENDING")
+                .with_for_update()
+            )
+        ).all()
+        for request in requests:
+            request.status, request.verdict = "TAKEN_OVER", "take_over"
+            request.decided_at, request.decided_by = now, "system"
+            request.decision_note = "The case failed before anyone could answer, so a person took it over."
+            await s.flush()
+            proposal = await s.get(Proposal, request.proposal_id)
+            if proposal.stratum:
+                change = await strata.advance(
+                    s,
+                    proposal.stratum,
+                    at=now,
+                    **strata.rules_of(self.deps.settings, self.deps.agent_version),
+                )
+                await add_event(s, case_id, "label", "system", now, data=change)
 
     async def give_up(self, case_id: str, reason: str) -> None:
         """Stop re-driving a case and hand it to a person (a case whose runs keep getting cut off)."""
@@ -294,7 +326,12 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
             await s.scalars(select(CaseEvent).where(CaseEvent.case_id == case_id).order_by(CaseEvent.id))
         ).all()
         proposals = (
-            await s.scalars(select(Proposal).where(Proposal.case_id == case_id).order_by(Proposal.created_at))
+            await s.scalars(
+                select(Proposal)
+                .where(Proposal.case_id == case_id)
+                # The policy's own fix is stored in the same moment as the proposal it replaces: it comes after it.
+                .order_by(Proposal.created_at, Proposal.source)
+            )
         ).all()
         approvals = (
             await s.scalars(
