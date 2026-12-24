@@ -16,6 +16,7 @@ decides an outcome, so a check that misfires costs a line on an approval card, n
 
 from __future__ import annotations
 
+import contextlib
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping
@@ -176,13 +177,20 @@ _MONTH = (
     r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
 )
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-_ISO_DATE = re.compile(r"(?<![\d-])(\d{4})-(\d{1,2})-(\d{1,2})(?![\d-])")
-# Day first, as dates are written in India: 22/12/2026, 22.12.2026.
-_NUMERIC_DATE = re.compile(r"(?<![\d/.])(\d{1,2})[/.](\d{1,2})[/.](\d{4})(?!\d|[/.]\d)")
+_ISO_DATE = re.compile(r"(?<![\d/-])(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?![\d/-])")
+# Day first, as dates are written in India: 22/12/2026, 22.12.2026, 22-12-2026, 22/12/26.
+_NUMERIC_DATE = re.compile(
+    r"(?<![\d/.-])(\d{1,2})(?:([/.-])(\d{1,2})\2(\d{4})|([/-])(\d{1,2})\5(\d{2}))(?!\d|[/.-]\d)"
+)
+# 22 Dec, 22nd of December 2026, 22-Dec-2026, 22/Dec/26.
 _DAY_MONTH = re.compile(
-    rf"(?<![\d.])(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH}(?:,?\s+(\d{{4}}))?(?!\w)", re.I
+    rf"(?<![\d.])(\d{{1,2}})(?:st|nd|rd|th)?(?:\s+(?:of\s+)?|\s?[-/]\s?){_MONTH}"
+    rf"(?:,?\s+(\d{{4}})|\s?[-/]\s?(\d{{4}}|\d{{2}}))?(?!\w)",
+    re.I,
 )
 _MONTH_DAY = re.compile(rf"(?<!\w){_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?!\d)(?:,?\s+(\d{{4}}))?", re.I)
+# Any number, with or without a currency sign ("a refund of 2,200").
+_PLAIN_NUMBER = re.compile(r"(?<![\w.,/-])(\d[\d,]*(?:\.\d{1,2})?)(?![\w/-]|[.,]\d)")
 
 _WE_PAID = re.compile(
     r"\bwe(?:\s+have|['’]ve)?\s+(?:already\s+)?(?:refunded|credited|paid|reversed|returned|sent)\b"
@@ -223,6 +231,8 @@ class DateClaim(NamedTuple):
 @dataclass(frozen=True)
 class Claims:
     amounts: tuple[int, ...] = ()
+    # Every plain number, read as rupees: "a refund of 2,200" states the refund, though it names no currency.
+    numbers: frozenset[int] = frozenset()
     dates: tuple[DateClaim, ...] = ()
     references: frozenset[str] = frozenset()
     we_paid: bool = False  # "we have refunded", "we are crediting"
@@ -257,19 +267,24 @@ def _month(token: str) -> int:
     return _MONTHS.index(token[:3].lower()) + 1
 
 
+def _year(token: str | None) -> int | None:
+    if not token:
+        return None
+    return int(token) + (2000 if len(token) == 2 else 0)
+
+
 def _dates(text: str, year: int) -> tuple[DateClaim, ...]:
     found: list[tuple[int | None, int, int]] = []  # (year or None, month, day)
-    found += [(int(m[1]), int(m[2]), int(m[3])) for m in _ISO_DATE.finditer(text)]
-    found += [(int(m[3]), int(m[2]), int(m[1])) for m in _NUMERIC_DATE.finditer(text)]
+    found += [(int(m[1]), int(m[3]), int(m[4])) for m in _ISO_DATE.finditer(text)]
+    found += [(_year(m[4] or m[7]), int(m[3] or m[6]), int(m[1])) for m in _NUMERIC_DATE.finditer(text)]
+    # Lower-case "may" is the verb. In "21 Dec 10:30" the month belongs to the day before it, not to the 10.
+    day_first = [m for m in _DAY_MONTH.finditer(text) if m[2] != "may"]
+    taken = {m.start(2) for m in day_first}
+    found += [(_year(m[3] or m[4]), _month(m[2]), int(m[1])) for m in day_first]
     found += [
-        (int(m[3]) if m[3] else None, _month(m[2]), int(m[1]))
-        for m in _DAY_MONTH.finditer(text)
-        if m[2] != "may"  # lower-case "may" is the verb
-    ]
-    found += [
-        (int(m[3]) if m[3] else None, _month(m[1]), int(m[2]))
+        (_year(m[3]), _month(m[1]), int(m[2]))
         for m in _MONTH_DAY.finditer(text)
-        if m[1] != "may"
+        if m[1] != "may" and m.start(1) not in taken
     ]
     out: set[DateClaim] = set()
     for y, month, day in found:
@@ -278,6 +293,14 @@ def _dates(text: str, year: int) -> tuple[DateClaim, ...]:
         except ValueError:  # 31 February and the like: not a date
             continue
     return tuple(sorted(out))
+
+
+def _plain_numbers(text: str) -> frozenset[int]:
+    found = set()
+    for m in _PLAIN_NUMBER.finditer(text):
+        with contextlib.suppress(ValueError):
+            found.add(to_paise(m[1].strip(",")))
+    return frozenset(found)
 
 
 def _asks_for_secret(text: str) -> bool:
@@ -341,6 +364,7 @@ def extract_claims(text: str, *, year: int, rule_ids: Iterable[str] = ()) -> Cla
         codes.append("annex row")
     return Claims(
         amounts=tuple(_amounts(rest)),
+        numbers=_plain_numbers(rest),
         dates=_dates(rest, year),
         references=references,
         we_paid=_WE_PAID.search(rest) is not None,
@@ -376,11 +400,12 @@ def check_claims(claims: Claims, facts: ReplyFacts) -> list[Finding]:
         out.append(Finding(code, "warn", f"{text.rstrip('.')}: {detail}." if detail else text))
 
     acts = dict(facts.actions)
+    stated = claims.numbers | set(claims.amounts)
     if facts.reference and facts.reference.upper() not in claims.references:
         add("missing_reference", facts.reference)
-    if "REVERSE_DEBIT" in acts and acts["REVERSE_DEBIT"] not in claims.amounts:
+    if "REVERSE_DEBIT" in acts and acts["REVERSE_DEBIT"] not in stated:
         add("missing_refund_amount", rupees(acts["REVERSE_DEBIT"]))
-    if "PAY_COMPENSATION" in acts and acts["PAY_COMPENSATION"] not in claims.amounts:
+    if "PAY_COMPENSATION" in acts and acts["PAY_COMPENSATION"] not in stated:
         add("missing_compensation_amount", rupees(acts["PAY_COMPENSATION"]))
     if "WAIT_FOR_AUTO_REVERSAL" in acts and facts.deadline and not _mentions(claims, facts.deadline):
         add("missing_deadline", facts.deadline.isoformat())

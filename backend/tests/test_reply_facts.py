@@ -255,6 +255,38 @@ def test_dates_in_indian_and_written_forms_are_read():
     assert [c.year_given for c in claims.dates] == [True, True, False, True, True]
 
 
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        "22-Dec-2026 (today)",
+        "22-Dec.",
+        "22/Dec/26",
+        "22 - Dec - 2026",
+        "22-12-2026",
+        "22/12/26",
+        "2026/12/22",
+    ],
+)
+def test_a_deadline_written_the_way_real_models_write_it_is_read(deadline):
+    # GPT-4.1 mini writes 21-Dec-2026; the check read no such date and called four correct drafts wrong.
+    assert codes(f"Your ₹2,400 must reach you by {deadline} Your reference number is {REF}.") == []
+
+
+def test_the_day_before_a_month_is_not_read_twice():
+    claims = extract_claims("Paid on 21 Dec 10:30, seen 22-Dec-26, due Dec 23 at 9.", year=2026)
+    assert [c.when for c in claims.dates] == [date(2026, 12, d) for d in (21, 22, 23)]
+
+
+def test_an_amount_without_a_currency_sign_still_states_the_amount():
+    facts = replace(
+        WAIT, status="breached_open", actions={"REVERSE_DEBIT": 2_200_00, "PAY_COMPENSATION": 400_00}
+    )
+    text = f"We have initiated a refund of 2,200, and compensation of 400. Reference: {REF}."
+    assert codes(text, facts) == []
+    assert codes(text.replace("400", "300"), facts) == ["missing_compensation_amount"]
+    assert codes(text.replace("2,200", "2,200.50"), facts) == ["missing_refund_amount"]
+
+
 def test_a_date_without_a_year_matches_across_the_new_year():
     facts = replace(WAIT, deadline=date(2027, 1, 2), as_of=date(2026, 12, 31))
     text = f"Your ₹2,400 must reach you by 2 January. Your reference number is {REF}."
