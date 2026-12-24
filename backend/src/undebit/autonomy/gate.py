@@ -64,6 +64,27 @@ def split_version(key: str) -> tuple[str, str | None]:
     return (base, version) if sep else (key, None)
 
 
+def overdue_answers(
+    state: StratumState, now: datetime | None, *, max_pending_audits: int, max_answer_age_hours: float
+) -> str | None:
+    """Why this stratum has to wait for people's answers, or None. The drift alarm reads audits in decision order, so it
+    cannot see past one nobody has answered: while answers are overdue the agent does not act on its own (fail
+    closed)."""
+    age_h = (now - state.oldest_pending_at).total_seconds() / 3600 if now and state.oldest_pending_at else 0.0
+    if (max_pending_audits and state.pending_audits > max_pending_audits) or (
+        max_answer_age_hours and age_h > max_answer_age_hours
+    ):
+        return f"{state.pending_audits} audits open, the oldest request {age_h:.0f} h old"
+    return None
+
+
+def answers_still_needed(n: int, k: int, eps: float, alpha: float, prior: tuple[float, float]) -> int | None:
+    """Correct answers an uncertified stratum still needs, or None if its error rate is too high for any number. At
+    least one: the test runs when an answer comes in."""
+    need = decisions_needed(k, eps, alpha, *prior)
+    return None if need is None else max(1, need - n)
+
+
 def decide(
     inp: GateInput,
     *,
@@ -105,20 +126,16 @@ def decide(
                 f"autonomy for '{name}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)"
             )
         elif not s.certified:
-            need = decisions_needed(s.k, eps, alpha, *prior)
-            more = f"about {max(0, need - s.n)} more correct decisions" if need else "a lower error rate"
+            need = answers_still_needed(s.n, s.k, eps, alpha, prior)
+            more = f"about {need} more correct decisions" if need else "a lower error rate"
             reasons.append(f"'{name}' is not certified yet: {s.n} labelled, {s.k} wrong; needs {more}")
-        if s.certified:
-            # The drift alarm reads audits in decision order, so it cannot see past one nobody has answered. While
-            # answers are overdue the agent does not act on its own (fail closed).
-            age_h = (now - s.oldest_pending_at).total_seconds() / 3600 if now and s.oldest_pending_at else 0.0
-            if (max_pending_audits and s.pending_audits > max_pending_audits) or (
-                max_answer_age_hours and age_h > max_answer_age_hours
-            ):
-                reasons.append(
-                    f"answers for '{name}' are overdue ({s.pending_audits} audits open, the oldest request "
-                    f"{age_h:.0f} h old): autonomy waits until they are answered"
-                )
+        overdue = overdue_answers(
+            s, now, max_pending_audits=max_pending_audits, max_answer_age_hours=max_answer_age_hours
+        )
+        if s.certified and overdue:
+            reasons.append(
+                f"answers for '{name}' are overdue ({overdue}): autonomy waits until they are answered"
+            )
     if reasons:
         return GateResult(Decision.HUMAN, tuple(reasons))
     rng = rng or random.Random()

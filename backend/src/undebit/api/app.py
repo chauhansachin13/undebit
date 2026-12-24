@@ -31,9 +31,10 @@ from undebit.agent.graph import approval_view
 from undebit.agent.runner import CaseNotWaiting, case_view
 from undebit.agent.tools import txn_summary
 from undebit.api.limits import SlidingWindowLimiter
+from undebit.autonomy import strata
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.certify import decisions_needed
-from undebit.autonomy.gate import split_version
+from undebit.autonomy.gate import answers_still_needed, overdue_answers, split_version
 from undebit.bootstrap import App, DbSimClock, start_app, stop_app
 from undebit.cases import add_event
 from undebit.config import Settings, get_settings
@@ -544,29 +545,17 @@ def create_app(
     async def list_strata(app: App = Depends(core), all_versions: bool = False) -> dict[str, Any]:
         """Certificates of the running agent version (all_versions: of every version, for history)."""
         eps, alpha, prior = settings.autonomy_epsilon, settings.autonomy_alpha, settings.certificate_prior()
-        current = app.deps.agent_version
+        current, now = app.deps.agent_version, app.deps.now()
         async with app.sessions() as s:
             rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc()))).all()
-            open_audits = dict(
-                (
-                    await s.execute(
-                        select(Proposal.stratum, func.count())
-                        .join(Approval, Approval.proposal_id == Proposal.id)
-                        .where(
-                            Approval.audit.is_(True),
-                            Approval.status == "PENDING",
-                            Proposal.stratum.is_not(None),
-                        )
-                        .group_by(Proposal.stratum)
-                    )
-                ).all()
-            )
+            waiting = await strata.waiting(s)
         out = []
         for r in rows:
             base, version = split_version(r.key)
             if not all_versions and version != current:
                 continue
-            need = decisions_needed(r.k, eps, alpha, *prior)
+            rules = r.rules or {"eps": eps, "alpha": alpha, "prior": prior}
+            state = strata.state_of(r.key, r, waiting.get(r.key))
             out.append(
                 {
                     "stratum": r.key,
@@ -578,12 +567,23 @@ def create_app(
                     "revoked": r.revoked,
                     "revoke_reason": r.revoke_reason,
                     "upper_bound": r.upper_bound,
-                    "needs_more": None if r.certified or need is None else max(0, need - r.n),
+                    "needs_more": None
+                    if r.certified
+                    else answers_still_needed(r.n, r.k, rules["eps"], rules["alpha"], tuple(rules["prior"])),
                     # Rows written before strata.py cleared it can still hold the date of a lost certificate.
                     "certified_at": r.certified_at.isoformat() if r.certified and r.certified_at else None,
                     # The drift alarm: it stops the stratum when this reaches drift_threshold.
                     "drift": round(r.esr_value, 1) if r.certified and r.esr_value is not None else None,
-                    "pending_audits": open_audits.get(r.key, 0),
+                    "pending_audits": state.pending_audits,
+                    # Certified, but the gate sends its cases to people until overdue answers are in.
+                    "paused": overdue_answers(
+                        state,
+                        now,
+                        max_pending_audits=settings.autonomy_max_pending_audits,
+                        max_answer_age_hours=settings.autonomy_max_answer_age_hours,
+                    )
+                    if r.certified
+                    else None,
                 }
             )
         return {

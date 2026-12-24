@@ -47,6 +47,7 @@ _ADDED: tuple[tuple[str, str, str], ...] = (
     ("strata", "esr", "ALTER TABLE strata ADD COLUMN IF NOT EXISTS esr JSON"),
     ("strata", "esr_value", "ALTER TABLE strata ADD COLUMN IF NOT EXISTS esr_value DOUBLE PRECISION"),
     ("strata", "esr_last_seq", "ALTER TABLE strata ADD COLUMN IF NOT EXISTS esr_last_seq BIGINT"),
+    ("strata", "rules", "ALTER TABLE strata ADD COLUMN IF NOT EXISTS rules JSON"),
 )
 
 

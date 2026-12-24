@@ -238,6 +238,9 @@ class Stratum(Base):
     esr: Mapped[list[Any] | None] = mapped_column(JSON)
     esr_value: Mapped[float | None] = mapped_column(Float)
     esr_last_seq: Mapped[int | None] = mapped_column(BigInteger)
+    # The certificate settings of the agent version that owns this stratum (strata.advance), kept so that its answers
+    # are tested by them even while another version runs. NULL until that version has counted an answer itself.
+    rules: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class Label(Base):

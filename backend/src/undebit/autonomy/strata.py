@@ -8,9 +8,9 @@ stratum starts a new attempt from the decisions asked for after it; answers abou
 towards it, and an uncertified stratum is never started afresh. The promised alpha is the chance of certifying a
 stratum at or above its error budget within one attempt.
 
-A stratum is tested only while the agent version that owns it runs, because eps, alpha and the prior are fixed per
-version (agent/version.py). An answer that comes in after another version took over is counted, but it can only take a
-certificate away, never give one.
+A stratum is always tested by the rules of the agent version that owns it (eps, alpha, the prior and the alarm's
+settings), which its row keeps: an answer that comes in while another version runs, after a release or during a rolling
+one, changes the certificate and the drift alarm exactly as it would have under its own version.
 
 The drift alarm (certify.esr_update) is fed only by audits, which are a uniform random sample of autonomous decisions
 drawn when the decision is made, starting with the first decision after certification.
@@ -31,7 +31,6 @@ from undebit.autonomy.certify import (
     certified,
     esr_statistic,
     esr_update,
-    should_revoke,
 )
 from undebit.autonomy.gate import StratumState, split_version
 from undebit.config import Settings
@@ -39,7 +38,6 @@ from undebit.db.models import Approval, Label, Proposal, Stratum
 from undebit.ledger import new_id
 
 UNANSWERED = ("PENDING", "CLAIMED")  # CLAIMED: a person decided, the graph has not applied it yet
-ABOVE_BUDGET = "evidence that the error rate is above budget"
 WRONG_MONEY = "an audited autonomous decision moved money wrongly"
 DRIFT = "error rate rose recently (e-detector)"
 ORDER_LOCK_KEY = 0x7564626F  # PostgreSQL advisory-lock key for numbering decisions ("udbo")
@@ -82,26 +80,39 @@ async def open_request(
     return request, True
 
 
-async def get_state(session: AsyncSession, key: str) -> StratumState:
-    row = await session.get(Stratum, key)
-    open_audits, oldest = (
-        await session.execute(
-            select(func.count().filter(Approval.audit.is_(True)), func.min(Approval.requested_at))
-            .join(Proposal, Proposal.id == Approval.proposal_id)
-            .where(Proposal.stratum == key, Approval.status.in_(UNANSWERED))
+async def waiting(session: AsyncSession, key: str | None = None) -> dict[str, tuple[int, datetime]]:
+    """For every stratum (or one) with unanswered requests: how many of them are audits, and when the oldest was
+    asked."""
+    q = (
+        select(
+            Proposal.stratum, func.count().filter(Approval.audit.is_(True)), func.min(Approval.requested_at)
         )
-    ).one()
+        .join(Approval, Approval.proposal_id == Proposal.id)
+        .where(Approval.status.in_(UNANSWERED), Proposal.stratum.is_not(None))
+        .group_by(Proposal.stratum)
+    )
+    if key is not None:
+        q = q.where(Proposal.stratum == key)
+    return {stratum: (audits, oldest) for stratum, audits, oldest in (await session.execute(q)).all()}
+
+
+def state_of(key: str, row: Stratum | None, open_requests: tuple[int, datetime] | None) -> StratumState:
+    audits, oldest = open_requests or (0, None)
     if row is None:
-        return StratumState(key=key, pending_audits=open_audits or 0, oldest_pending_at=oldest)
+        return StratumState(key=key, pending_audits=audits, oldest_pending_at=oldest)
     return StratumState(
         key=key,
         n=row.n,
         k=row.k,
         certified=row.certified,
         revoked=row.revoked,
-        pending_audits=open_audits or 0,
+        pending_audits=audits,
         oldest_pending_at=oldest,
     )
+
+
+async def get_state(session: AsyncSession, key: str) -> StratumState:
+    return state_of(key, await session.get(Stratum, key), (await waiting(session, key)).get(key))
 
 
 async def record_label(
@@ -173,10 +184,20 @@ async def advance(
     version: str | None = None,
 ) -> dict[str, Any]:
     """Count every answer that is next in line, in decision order, and act on what they say. `version` is the agent
-    version that runs now; eps, alpha and the prior are its settings (see rules_of)."""
+    version that runs now; eps, alpha, the prior and the threshold are its settings (see rules_of)."""
     row, newest = await _lock(session, key)
     change: dict[str, Any] = {"stratum": key}
-    ours = split_version(key)[1] == version
+    if split_version(key)[1] == version:
+        row.rules = {
+            "eps": eps,
+            "alpha": alpha,
+            "prior": list(prior),
+            "drift_threshold": drift_threshold,
+            "drift_alternatives": list(DRIFT_MULTIPLIERS),
+        }
+    # None: asked by another version that has not counted an answer of this kind itself. The answers are counted, and
+    # the first one that comes in under that version runs its test. It has no certificate to lose until then.
+    rules = row.rules
     if row.last_seq is None:
         # A row from before decisions were counted in order: its counters hold the answers it had. The few decisions
         # waiting for an answer at that moment are not counted.
@@ -185,37 +206,27 @@ async def advance(
         row.last_seq = seq
         row.n += 1
         row.k += wrong
-        if not ours:
-            # The settings at hand belong to another agent version, so this stratum's own test cannot be run now. A
-            # wrong answer takes its certificate away; if that version comes back, its next answer runs the test.
-            if wrong and row.certified:
-                row.certified, row.certified_at, row.esr, row.esr_value = False, None, None, None
-                row.upper_bound = None
-                change["lost_certificate"] = True
+        if rules is None:
             continue
-        # Only a certified stratum has autonomy to take away. An uncertified one keeps every answer it has: starting
-        # it afresh whenever it looks bad would hand a bad agent one attempt after another at a certificate.
-        if row.certified and should_revoke(row.k, row.n, eps, alpha):
-            _reset(row, ABOVE_BUDGET, at, newest)
-            change.update(revoked=True, reason=ABOVE_BUDGET)
-            change.pop("certified", None)
-            break
-        holds = certified(row.k, row.n, eps, alpha, *prior)
+        # A stratum that loses its certificate keeps every answer it has: starting it afresh whenever it looks bad
+        # would hand a bad agent one attempt after another at a certificate.
+        holds = certified(row.k, row.n, rules["eps"], rules["alpha"], *rules["prior"])
         if holds and not row.certified:
             row.certified, row.certified_at, row.revoked = True, at, False
-            row.esr, row.esr_value, row.esr_last_seq = [0.0] * len(DRIFT_MULTIPLIERS), 0.0, newest
+            row.esr = [0.0] * len(rules["drift_alternatives"])
+            row.esr_value, row.esr_last_seq = 0.0, newest
             change["certified"] = True
         elif row.certified and not holds:
             row.certified, row.certified_at = False, None
             row.esr = row.esr_value = None
             change["lost_certificate"] = True
             change.pop("certified", None)
-    if ours and row.certified and row.esr is not None and drift_threshold > 0:
+    if rules and row.certified and row.esr is not None and rules["drift_threshold"] > 0:
         state = list(row.esr)
         for seq, wrong in await _answered(session, key, after=row.esr_last_seq or 0, audits_only=True):
-            state = esr_update(state, wrong, eps)
+            state = esr_update(state, wrong, rules["eps"], rules["drift_alternatives"])
             row.esr_last_seq = seq
-            if esr_statistic(state) >= drift_threshold:
+            if esr_statistic(state) >= rules["drift_threshold"]:
                 change.update(revoked=True, reason=DRIFT, detector=round(esr_statistic(state), 1))
                 change.pop("certified", None)
                 _reset(row, DRIFT, at, newest)
@@ -225,8 +236,10 @@ async def advance(
             change["detector"] = round(row.esr_value, 1)
     if not row.certified:
         row.certified_at = None  # also clears a date left on a row from before revocations cleared it
-    if ours:
-        row.upper_bound = anytime_upper_bound(row.k, row.n, alpha, *prior) if row.n else 1.0
+    if rules is None:
+        row.upper_bound = None
+    else:
+        row.upper_bound = anytime_upper_bound(row.k, row.n, rules["alpha"], *rules["prior"]) if row.n else 1.0
     row.updated_at = at
     change.update(n=row.n, k=row.k)
     await session.flush()

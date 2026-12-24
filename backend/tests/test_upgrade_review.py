@@ -21,6 +21,7 @@ from undebit.api.app import create_app
 from undebit.autonomy import strata
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.certify import esr_clean_level, esr_statistic, esr_update
+from undebit.autonomy.gate import StratumState
 from undebit.config import Settings
 from undebit.db.models import Approval, Case, CaseEvent, Execution, Label, Notification, Proposal, Stratum
 from undebit.db.session import create_schema
@@ -70,6 +71,11 @@ def hang(reached: asyncio.Event, kind: str):
             await asyncio.sleep(30)  # the Slack post is in flight when the server stops
 
     return post
+
+
+async def state_of(db, key: str) -> StratumState:
+    async with db() as s:
+        return await strata.get_state(s, key)
 
 
 async def rows(db, model, *where):
@@ -216,31 +222,118 @@ async def test_a_request_nobody_can_answer_any_more_does_not_stop_the_counters(d
 # -------------------------------------------------------------------------- answers under the right rules
 
 
+OTHER_RULES = {"eps": 0.2, "alpha": 0.2, "prior": (1.0, 1.0), "drift_threshold": 500.0}  # of another version
+
+
 @pytest.mark.db
-async def test_an_answer_that_comes_in_under_another_version_never_gives_a_certificate(db, t0):
+@pytest.mark.parametrize(
+    "n, answers, certified, reason",
+    [
+        # Each answer: approved or not, an audit or not, and whether money had moved.
+        (5000, [("REJECTED", True, False)] * 4, False, strata.DRIFT),
+        (900, [("REJECTED", False, False), ("REJECTED", True, True)], False, strata.WRONG_MONEY),
+        (400, [("REJECTED", False, False), ("APPROVED", False, False)], False, None),
+        (900, [("REJECTED", False, False), ("APPROVED", True, False)], True, None),
+        (371, [("APPROVED", False, False)], False, None),  # enough at a budget of 20%, not at its own 1%
+        (371, [("APPROVED", False, False)] * 2, True, None),
+    ],
+    ids=["wrong audits", "wrong payout", "one wrong", "one wrong of many", "one short", "earned"],
+)
+async def test_a_release_changes_nothing_for_the_version_before_it(db, t0, n, answers, certified, reason):
+    """Its answers that come in later are tested by its own rules, drift alarm included, not by the new ones and not
+    left out: after a rollback the old version must not find a certificate it should have lost."""
+    rows_ = []
+    for run, later in enumerate(("old", "new")):
+        key = f"kind {run}|v=old"
+        async with db() as s:
+            state = {"certified": n > 374, "certified_at": t0 if n > 374 else None}
+            s.add(
+                Stratum(key=key, n=n, k=0, **state, revoked=False, last_seq=0, esr=[0.0] * 4, esr_last_seq=0)
+            )
+            await s.flush()
+            requests = [("APPROVED", True, False), *answers]
+            ids = [
+                await ask(s, 100 * run + i, key, t0, audit=audit) for i, (_, audit, _) in enumerate(requests)
+            ]
+            await s.commit()
+        for i, (status, audit, money) in enumerate(requests):
+            running = "old" if i == 0 else later
+            async with db() as s:
+                request = await s.get(Approval, ids[i])
+                request.status = status
+                await strata.record_label(
+                    s,
+                    key=key,
+                    correct=status == "APPROVED",
+                    money_moved=money,
+                    source="audit" if audit else "human_review",
+                    case_id=request.case_id,
+                    proposal_id=request.proposal_id,
+                    at=t0,
+                    version=running,
+                    **(RULES if running == "old" else OTHER_RULES),
+                )
+                await s.commit()
+        row = await stratum(db, key)
+        rows_.append({c.name: getattr(row, c.name) for c in Stratum.__table__.columns if c.name != "key"})
+    stayed, released = rows_
+    for r in rows_:
+        r.pop("last_seq"), r.pop("esr_last_seq")  # two strata share one numbering
+    assert released == stayed
+    assert (stayed["certified"], stayed["revoke_reason"]) == (certified, reason)
+
+
+@pytest.mark.db
+async def test_a_version_that_never_counted_an_answer_of_a_kind_is_not_certified_by_another(db, t0):
     key = f"{KEY}|v=old"
     async with db() as s:
         s.add(Stratum(key=key, n=373, k=0, certified=False, revoked=False, last_seq=0))
         await s.flush()
-        for i in range(3):
+        for i in range(2):
             await ask(s, i, key, t0, status="APPROVED" if i == 0 else "PENDING")
         await s.commit()
 
-    async def answered(i: int, status: str, running: str) -> dict:
+    async def answered(i: int, running: str) -> dict:
         async with db() as s:
-            (await s.get(Approval, f"apr_{i}")).status = status
+            (await s.get(Approval, f"apr_{i}")).status = "APPROVED"
             change = await strata.advance(s, key, at=t0, version=running, **RULES)
             await s.commit()
         return change
 
-    change = await answered(0, "APPROVED", "new")
-    assert change["n"] == 374 and "certified" not in change  # enough for "old", but "old" is not running
-    change = await answered(1, "APPROVED", "old")
-    assert change["n"] == 375 and change["certified"]  # rolled back: tested under its own rules
-    change = await answered(2, "REJECTED", "new")
-    assert change["lost_certificate"] and (change["n"], change["k"]) == (376, 1)
+    change = await answered(0, "new")
     row = await stratum(db, key)
-    assert (row.certified, row.certified_at, row.esr) == (False, None, None)
+    assert (
+        change["n"] == 374 and not row.certified and row.upper_bound is None
+    )  # its own rules are not known here
+    assert "about 1 more correct" in " ".join(gate_result(await state_of(db, key), t0).reasons)
+    change = await answered(1, "old")
+    assert change["n"] == 375 and change["certified"]
+
+
+@pytest.mark.db
+async def test_the_strata_page_says_when_overdue_answers_pause_a_kind_of_case(db, pg_url, t0):
+    api = create_app(settings_for(pg_url), checkpointer="memory", with_slack=False)
+    async with api.router.lifespan_context(api):
+        core = api.state.core
+        now, key = core.deps.now(), f"{KEY}|v={core.deps.agent_version}"
+        async with db() as s:
+            s.add(Stratum(key=key, n=400, k=0, certified=True, certified_at=now, revoked=False, last_seq=0))
+            await s.flush()
+            await ask(s, 0, key, now - timedelta(hours=80))  # a request for approval, not an audit
+            await s.commit()
+        transport = httpx.ASGITransport(app=api)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+            overdue = (await http.get("/v1/strata")).json()["strata"][0]
+            state = await state_of(db, key)
+            async with db() as s:
+                (await s.get(Approval, "apr_0")).status = "APPROVED"
+                await s.commit()
+            answered = (await http.get("/v1/strata")).json()["strata"][0]
+    assert overdue["certified"] and overdue["paused"] == "0 audits open, the oldest request 80 h old"
+    assert any(
+        overdue["paused"] in r for r in gate_result(state, now).reasons
+    )  # what the gate tells the approver
+    assert answered["certified"] and answered["paused"] is None
 
 
 @pytest.mark.db

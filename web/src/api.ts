@@ -151,6 +151,8 @@ export interface StratumRow {
   /** The drift alarm's level; the stratum loses autonomy when it reaches drift_threshold. */
   drift?: number | null;
   pending_audits?: number;
+  /** Certified, but people decide until overdue answers are in: how many wait, and for how long. */
+  paused?: string | null;
   n: number;
   wrong: number;
   certified: boolean;

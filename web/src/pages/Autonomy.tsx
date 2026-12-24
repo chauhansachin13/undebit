@@ -17,6 +17,24 @@ export function driftText(level: number | null | undefined, threshold: number | 
   return `${Math.round(level).toLocaleString("en-IN")} / ${Math.round(threshold).toLocaleString("en-IN")}`;
 }
 
+/** What the agent may do with this kind of case at the moment, and why if it may not. */
+export function standing(s: StratumRow): { label: string; tone: string; why?: string } {
+  if (s.certified && s.paused) return { label: "Paused", tone: "warn", why: `Answers are overdue: ${s.paused}` };
+  if (s.certified) return { label: "Autonomous", tone: "good" };
+  if (s.revoked) return { label: "Revoked", tone: "bad", why: s.revoke_reason ?? undefined };
+  return { label: "Shadow mode", tone: "" };
+}
+
+function Standing({ row }: { row: StratumRow }) {
+  const { label, tone, why } = standing(row);
+  return (
+    <>
+      <span className={`chip ${tone}`.trim()}>{label}</span>
+      {why && <div className="muted">{why}</div>}
+    </>
+  );
+}
+
 export default function Autonomy() {
   const [data, setData] = useState<StrataResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,15 +99,7 @@ export default function Autonomy() {
                   <td className="num">{s.wrong}</td>
                   <td className="num">{s.upper_bound == null ? "-" : `${(s.upper_bound * 100).toFixed(2)}%`}</td>
                   <td>
-                    {s.certified ? (
-                      <span className="chip good">Autonomous</span>
-                    ) : s.revoked ? (
-                      <span className="chip bad" title={s.revoke_reason ?? ""}>
-                        Revoked
-                      </span>
-                    ) : (
-                      <span className="chip">Shadow mode</span>
-                    )}
+                    <Standing row={s} />
                   </td>
                   <td className="num">{s.certified ? "-" : s.needs_more ?? "error rate too high"}</td>
                   <td className="num">{driftText(s.drift, data.drift_threshold)}</td>
