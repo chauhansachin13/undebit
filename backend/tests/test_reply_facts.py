@@ -420,6 +420,23 @@ def test_the_summary_counts_sent_replies_drafts_and_approved_drafts_separately()
     assert s["draft_findings_by_code"] == {"false_completion": 1, "missing_reference": 1, "url": 2}
     assert (s["approved_drafts"], s["approved_drafts_with_findings"]) == (2, 1)
     assert s["approved_draft_findings_by_code"] == {"url": 1}
+    assert s["handover_drafts"] == 0  # the case that was taken over had no wording to check
+
+
+def test_wording_for_a_handover_is_counted_apart_from_wording_for_a_resolution(tmp_path):
+    report = harness.Report(label="t", llm="m", n=3)
+    report.results = [
+        result("approve", []),
+        result("take_over", ["amount_not_computed"]),
+        result("take_over", []),
+    ]
+    s = report.summary()
+    assert (s["handover_drafts"], s["handover_drafts_with_findings"]) == (2, 1)
+    assert (s["approved_drafts"], s["approved_drafts_with_findings"]) == (1, 0)
+    assert (
+        "2 were wording for a case the agent handed to a person"
+        in harness.write_report(report, tmp_path)[1].read_text()
+    )
 
 
 # ------------------------------------------------------------------------------------------------ scripted

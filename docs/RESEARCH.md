@@ -319,26 +319,29 @@ after thousands of clean answers, a new error rate three times the budget hides 
 
 ### Results
 
-Monte Carlo (`undebit drift-bench`, 2,000 streams per row, `reports/drift-bench.md`; the older rules without the
-money-moved rule, so for strata where no money moves). Median audited decisions from the moment the error rate rises to
+Monte Carlo (`undebit drift-bench`, `reports/drift-bench.md`), for strata where no money moves: waiting for an automatic
+reversal, or closing a case. Where a decision moves money, one audited wrong payout already stops autonomy at once,
+whatever the history, and the drift alarm adds little. Median audited decisions from the moment the error rate rises to
 the moment autonomy stops:
 
-| Error rate rises to | Clean history | Older rules | Drift alarm |
+| Error rate rises to | History since the certificate's first answer | Older rules | Drift alarm |
 |---|---|---|---|
-| 3% | 500 | 24 | 181 |
-| 3% | 2,000 | 383 | 172 |
-| 3% | 5,000 | 1,390 | 174 |
-| 3% | 20,000 | 7,468 | 176 |
-| 5% | 5,000 | 725 | 79 |
-| 2% | 5,000 | 2,513 | 344 |
+| 3% | 500 answers, none wrong | 24 | 181 |
+| 3% | 2,000 answers, none wrong | 383 | 172 |
+| 3% | 5,000 answers, none wrong | 1,390 | 174 |
+| 3% | 5,000 answers, 0.3% wrong | 722 | 165 |
+| 3% | 20,000 answers, 0.3% wrong | 4,636 | 165 |
+| 5% | 5,000 answers, 0.3% wrong | 374 | 77 |
+| 2% | 5,000 answers, 0.3% wrong | 1,277 | 353 |
 
-One audited decision stands for about ten the agent made alone (10% audits). At 3% after 5,000 clean answers that is
-about 1,740 decisions before the alarm stops the agent, about 52 of them wrong, against about 13,900 and 417 with the
-older rules. These figures are for strata where no money moves; where it does, one audited wrong payout stops autonomy at
-once, whatever the history. After a short history the older rules are faster, and both run. Without any change, the
-alarm fires within 100,000 audited decisions in 33% of streams at a true rate of 0.3%; the median time to a false alarm
-is about 27,600 at 0.5% and 7,900 at 0.7%. That counts the alarm alone: the older rules, which stay, also stop healthy
-strata now and then.
+One audited decision stands for about ten the agent made alone (10% audits). At 3% after 5,000 answers with 0.3% wrong,
+that is about 1,650 decisions before the alarm stops the agent, about 50 of them wrong, against about 7,220 and 217 with
+the older rules. After a short history the older rules are faster, and both run.
+
+Without any change, the alarm alone fires within 100,000 audited decisions in 33% of streams at a true rate of 0.3%; the
+median time to a false alarm is about 27,600 at 0.5% and 7,900 at 0.7%. The older rules, which stay, stop healthy strata
+more often than that: 45% of strata that run at 0.3% lose a fresh certificate within 200 answers (they keep their
+answers, so they can earn it back).
 
 DRIFT_ROWS
 

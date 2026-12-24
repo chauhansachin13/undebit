@@ -111,9 +111,11 @@ async def record_label(
     if not correct and money_moved and source in ("audit", "reconciliation"):
         # Zero tolerance acts on the answer itself, in whatever order it came: one audited wrong payout is enough.
         row, newest = await _lock(session, key)
-        _reset(row, WRONG_MONEY, at, newest)
-        await session.flush()
-        return {"stratum": key, "revoked": True, "reason": WRONG_MONEY, "n": row.n, "k": row.k}
+        if row.certified:
+            _reset(row, WRONG_MONEY, at, newest)
+            await session.flush()
+            return {"stratum": key, "revoked": True, "reason": WRONG_MONEY, "n": row.n, "k": row.k}
+        # Without a certificate there is no autonomy to take away: the answer counts as wrong like any other.
     return await advance(
         session, key, at=at, eps=eps, alpha=alpha, prior=prior, drift_threshold=drift_threshold
     )

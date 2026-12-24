@@ -113,6 +113,9 @@ class Report:
         # Drafts a person approved. Until replies after approval were written by code, the approved draft was
         # the reply: these are the cases where a customer would have read the model's mistake.
         approved = [x for x in checked if x.verdict == "approve"]
+        # Cases the agent asked a person to take. Its wording there is about no payment decision, so it is checked
+        # against no facts at all: any amount or date in it is a finding.
+        handed_over = [x for x in checked if x.verdict == "take_over"]
         return {
             "label": self.label,
             "llm": self.llm,
@@ -148,6 +151,8 @@ class Report:
             "approved_drafts": len(approved),
             "approved_drafts_with_findings": sum(bool(x.draft_findings) for x in approved),
             "approved_draft_findings_by_code": _by_code(x.draft_findings or [] for x in approved),
+            "handover_drafts": len(handed_over),
+            "handover_drafts_with_findings": sum(bool(x.draft_findings) for x in handed_over),
             "autonomy_by_tenth": batches,
             "by_kind": {
                 k: {"n": c, "correct": sum(1 for x in r if x.kind == k and x.correct is True)}
@@ -472,7 +477,14 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         f"Of these drafts, a person approved {summary['approved_drafts']}; "
         f"{summary['approved_drafts_with_findings']} had a finding "
         f"({summary['approved_draft_findings_by_code'] or 'none'}). When the approved draft was the reply, "
-        "these customers would have read the mistake.",
+        "these customers would have read the mistake."
+        + (
+            f" {summary['handover_drafts']} were wording for a case the agent handed to a person, which is checked "
+            f"against no facts (any amount or date in it is a finding); {summary['handover_drafts_with_findings']} "
+            "had one."
+            if summary["handover_drafts"]
+            else ""
+        ),
         "",
         "## Strata",
         "",

@@ -399,3 +399,31 @@ async def test_a_model_that_cannot_be_called_is_not_reported_as_a_careful_one(db
     assert failed and all(r.status == "ESCALATED" for r in failed)
     assert report.summary()["agent_failures"] == len(failed)
     assert "The agent itself failed" in harness.write_report(report, tmp_path)[1].read_text()
+
+
+@pytest.mark.db
+async def test_a_wrong_payout_does_not_wipe_the_record_of_a_stratum_without_autonomy(db, t0):
+    """The stratum lost its certificate, then an audit of an earlier payout comes back wrong: it already has no
+    autonomy to take away, and starting it afresh would forget its mistakes."""
+    async with db() as s:
+        s.add(Stratum(key=KEY, n=500, k=2, certified=False, revoked=False, last_seq=0))
+        await s.flush()
+        await ask(s, 0, KEY, t0, audit=True)
+        await s.commit()
+    async with db() as s:
+        (await s.get(Approval, "apr_0")).status = "REJECTED"
+        change = await strata.record_label(
+            s,
+            key=KEY,
+            correct=False,
+            money_moved=True,
+            source="audit",
+            case_id="case_0",
+            proposal_id="prop_0",
+            at=t0,
+            **RULES,
+        )
+        await s.commit()
+    assert "revoked" not in change and (change["n"], change["k"]) == (501, 3)
+    row = await stratum(db)
+    assert (row.n, row.k, row.certified) == (501, 3, False)
