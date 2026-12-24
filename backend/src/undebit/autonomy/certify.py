@@ -16,7 +16,9 @@ before the first counted label (Howard, Ramdas, McAuliffe and Sekhon 2021, arXiv
 (0, eps). Beta(1, 3/eps), tuned to strata that run at about eps/3, needs 374 clean labels instead of 449
 at eps = 1%, alpha = 5%, and is slower when the true rate is close to eps.
 
-The mirror process (q over (eps, 1)) tests H0': error rate <= eps and is used to revoke autonomy.
+A certificate that no longer holds is taken away. The mirror process (q over (eps, 1)), which tests H0': error
+rate <= eps, needs far more wrong labels before it speaks (25 in 1,000, where the certificate is gone at 3), so
+it decides nothing; drift_bench computes it as part of the rules before the drift alarm.
 
 Both speak about the average error rate over the labels since the last reset, so a long clean history
 hides a new, higher rate. The drift alarm (esr_update, esr_statistic) is a mixture Shiryaev-Roberts

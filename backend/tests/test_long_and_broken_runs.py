@@ -11,9 +11,20 @@ from undebit.agent import graph, runner
 from undebit.agent.graph import build_graph
 from undebit.agent.messages import holding_reply
 from undebit.agent.runner import CaseNotWaiting, CaseRunner
+from undebit.autonomy import strata
+from undebit.autonomy.gate import StratumState
 from undebit.cases import create_case
 from undebit.db import session as schema
-from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Stratum, Transaction
+from undebit.db.models import (
+    Approval,
+    Case,
+    CaseEvent,
+    Execution,
+    Notification,
+    Proposal,
+    Stratum,
+    Transaction,
+)
 from undebit.db.session import create_schema, make_engine
 from undebit.evals import scenarios
 from undebit.worker.sweeper import cut_off_cases, sweep_once
@@ -206,10 +217,10 @@ class SlowModel:
         return Bound()
 
 
-async def two_processes(db):
+async def two_processes(db, **settings):
     saver = Saver()
-    slow, slow_runner = await bank(db, saver)
-    other, other_runner = await bank(db, saver)
+    slow, slow_runner = await bank(db, saver, **settings)
+    other, other_runner = await bank(db, saver, **settings)
     other.clock = other.rail.clock = slow.clock
     slow.llm = SlowModel(slow.llm)
     sc = (await scenarios.build(slow, 1, seed=31, weights=only("upi_p2p_breached")))[0]
@@ -291,6 +302,88 @@ async def test_a_run_that_wakes_up_after_its_case_went_to_a_person_pays_nothing(
     case = (await rows(db, Case))[0]
     assert (case.status, await told(db, case.id)) == ("ESCALATED", [holding_reply(case.reference)])
     assert await rows(db, Execution) == []
+
+
+async def test_a_run_that_was_overtaken_does_not_rewrite_what_was_paid(db, monkeypatch):
+    """Its model answers at last, after another process has paid and audited the case. Judged now, nothing is owed any
+    more; that must not replace the proposal which the payments and the audit belong to."""
+    slow, _, other, other_runner, run = await two_processes(db, audit_rate=1.0)
+    certify_on_sight(monkeypatch, other)
+    slow.clock.advance(hours=1)
+    assert (await sweep_once(other, other_runner))["recovered"] == 1
+    columns = [c.name for c in Proposal.__table__.columns]
+    before = [{c: getattr(p, c) for c in columns} for p in await rows(db, Proposal)]
+    assert {a["action"] for a in before[0]["actions"]} >= {"REVERSE_DEBIT", "PAY_COMPENSATION"}
+    slow.llm.go.set()
+    await asyncio.wait_for(run, 10)
+    assert [{c: getattr(p, c) for c in columns} for p in await rows(db, Proposal)] == before
+    case = (await rows(db, Case))[0]
+    assert (case.status, case.decision, len(await told(db, case.id))) == ("RESOLVED", "AUTO", 1)
+    assert await rows(db, CaseEvent, CaseEvent.kind == "run_failed") == []
+    assert len(await rows(db, Approval)) == 1  # the audit
+
+
+async def test_a_decision_belongs_to_the_version_that_wrote_it(db, monkeypatch):
+    """Version 2 is deployed (or rolled back to) while version 1's proposal is on its way to review. Version 2 holds a
+    certificate; version 1, which made the decision, does not."""
+    saver, reached = Saver(), asyncio.Event()
+    old, old_runner = await bank(db, saver)
+    new, new_runner = await bank(db, saver)
+    new.agent_version, new.clock = "v2", old.clock
+    new.rail.clock = old.clock
+    check = graph.check_proposal
+
+    def stopped_here(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            raise asyncio.CancelledError  # the server stops for the deployment
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(graph, "check_proposal", stopped_here)
+    sc = (await scenarios.build(old, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    await cut_off(old_runner, sc, reached)
+    get_state = strata.get_state
+
+    async def only_version_2_is_certified(session, key):
+        state = await get_state(session, key)
+        return StratumState(key, 500, 0, certified=True) if key.endswith("|v=v2") else state
+
+    monkeypatch.setattr(strata, "get_state", only_version_2_is_certified)
+    old.clock.advance(hours=1)
+    assert (await sweep_once(new, new_runner))["recovered"] == 1
+    case = (await rows(db, Case))[0]
+    assert case.stratum.endswith("|v=v1") and case.status == "AWAITING_APPROVAL"
+    assert (await rows(db, Proposal))[0].features["agent_version"] == "v1"
+    assert await rows(db, Execution) == []
+
+
+@pytest.mark.parametrize("how", ["the facts changed", "paying failed"])
+async def test_a_case_a_person_had_to_finish_is_not_shown_as_the_agents_alone(db, monkeypatch, how):
+    deps, runner_ = await bank(db)
+    certify_on_sight(monkeypatch, deps)
+    live_status = deps.rail.live_status
+
+    async def at_the_payment(s, txn):
+        if await rows(db, Proposal):
+            if how == "paying failed":
+                raise ConnectionError("the network is out of reach")
+            # The network has just returned the money: only the compensation is still owed.
+            txn.meta = {**txn.meta, "sim": {**txn.meta["sim"], "reversal_after_h": 1}}
+        return await live_status(s, txn)
+
+    monkeypatch.setattr(deps.rail, "live_status", at_the_payment)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner_.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    case = (await rows(db, Case))[0]
+    if how == "the facts changed":
+        assert case.status == "AWAITING_APPROVAL"
+        monkeypatch.setattr(deps.rail, "live_status", live_status)
+        await runner_.resume(case.id, verdict="approve", by="ops")
+        case = (await rows(db, Case))[0]
+        assert case.status == "RESOLVED"
+    else:
+        assert case.status == "ESCALATED"
+    assert case.decision == "HUMAN"
 
 
 async def test_a_sweep_waits_for_a_complaint_that_is_still_being_worked_on(db, monkeypatch):

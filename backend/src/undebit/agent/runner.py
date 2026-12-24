@@ -17,14 +17,14 @@ from langgraph.types import Command
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from undebit.agent.graph import rationale_source
+from undebit.agent.graph import RunTakenOver, rationale_source
 from undebit.agent.messages import holding_reply
 from undebit.autonomy import strata
 from undebit.autonomy.audits import apply_verdict
 from undebit.cases import add_event, create_case, set_status, tell_customer
 from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
 from undebit.deps import Deps
-from undebit.domain import CaseStatus
+from undebit.domain import CaseStatus, Decision
 from undebit.guardrails.reply_facts import describe_findings
 from undebit.observability.tracing import log
 
@@ -36,10 +36,6 @@ UNSETTLED = (CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value, CaseStatus.A
 
 class CaseNotWaiting(Exception):
     """Resume was called for a case that is not waiting for a decision."""
-
-
-class RunTakenOver(Exception):
-    """Another process took this run for dead (its machine was suspended, say) and goes on with the case."""
 
 
 @dataclass
@@ -241,6 +237,8 @@ class CaseRunner:
                 # together, and only the bookkeeping after that failed.
                 needs_person = row.status in UNSETTLED
             if needs_person:
+                if row.decision == Decision.AUTO.value:
+                    row.decision = Decision.HUMAN.value  # it decided alone, but nothing came of it
                 await set_status(
                     s,
                     row,

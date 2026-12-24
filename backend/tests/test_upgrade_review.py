@@ -307,6 +307,37 @@ async def test_a_release_changes_nothing_for_the_version_before_it(db, t0, n, an
 
 
 @pytest.mark.db
+async def test_a_certificate_without_its_settings_ends_at_the_first_wrong_answer(db, t0):
+    """A release certified this kind before settings were stored with the counters. Its last answers come in under the
+    next release, which cannot test them. After a rollback the old release must not act alone on that certificate."""
+    key = f"{KEY}|v=old"
+    async with db() as s:
+        state = {"n": 5000, "k": 0, "certified": True, "certified_at": t0, "revoked": False}
+        s.add(Stratum(key=key, **state, last_seq=0, esr=[0.0] * 4, esr_value=0.0, esr_last_seq=0, rules=None))
+        await s.flush()
+        for i in range(3):
+            await ask(s, i, key, t0, status="PENDING", audit=True)
+        await s.commit()
+
+    async def answered(i: int, status: str, running: str) -> dict:
+        async with db() as s:
+            (await s.get(Approval, f"apr_{i}")).status = status
+            change = await strata.advance(s, key, at=t0, version=running, **RULES)
+            await s.commit()
+        return change
+
+    assert await answered(0, "APPROVED", "new") == {"stratum": key, "n": 5001, "k": 0}
+    assert (await stratum(db, key)).certified
+    change = await answered(1, "REJECTED", "new")
+    row = await stratum(db, key)
+    assert change["revoked"] and "no record of the settings" in change["reason"]
+    assert (row.certified, row.revoked, row.n) == (False, True, 0)
+    # Back on the old release: one right answer does not bring the certificate back.
+    assert "certified" not in await answered(2, "APPROVED", "old")
+    assert gate_result(await state_of(db, key), t0).decision == "HUMAN"
+
+
+@pytest.mark.db
 async def test_a_version_that_never_counted_an_answer_of_a_kind_is_not_certified_by_another(db, t0):
     key = f"{KEY}|v=old"
     async with db() as s:

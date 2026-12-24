@@ -25,9 +25,11 @@ export function standing(s: StratumRow): { label: string; tone: string; why?: st
   return { label: "Shadow mode", tone: "" };
 }
 
-/** Why nothing runs alone: this agent has not earned a certificate yet, or it has lost those it had. */
-export function noCertificates(strata: StratumRow[]): string {
-  return strata.some((s) => s.revoked) ? "This agent version holds no certificate at the moment." : "This agent version has not earned any certificates yet.";
+/** What the page says while nothing runs alone. It speaks of now: a certificate can have been earned and lost again. */
+export function nothingRunsAlone(strata: StratumRow[], needed?: number | null): string | null {
+  if (strata.some((s) => s.certified)) return null;
+  const answers = needed ? ` (${needed} correct answers with none wrong)` : "";
+  return `This agent version holds no certificate at the moment. Every decision goes to a person until its kind of case earns one${answers}.`;
 }
 
 function Standing({ row }: { row: StratumRow }) {
@@ -43,6 +45,7 @@ function Standing({ row }: { row: StratumRow }) {
 export default function Autonomy() {
   const [data, setData] = useState<StrataResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const alone = data && nothingRunsAlone(data.strata, data.clean_answers_needed);
 
   useEffect(() => {
     api<StrataResponse>("/v1/strata")
@@ -69,12 +72,7 @@ export default function Autonomy() {
           tool set or rule pack earns its own.
         </p>
       )}
-      {data && data.strata.length > 0 && !data.strata.some((s) => s.certified) && (
-        <div className="banner warn">
-          {noCertificates(data.strata)} Every decision goes to a person until its kind of case earns one
-          {data.clean_answers_needed ? ` (${data.clean_answers_needed} correct answers with none wrong)` : ""}.
-        </div>
-      )}
+      {alone && <div className="banner warn">{alone}</div>}
       <div className="card" style={{ padding: 0 }}>
         {!data || data.strata.length === 0 ? (
           <div className="empty">No labelled decisions yet. Approve or reject a few proposals to start collecting evidence.</div>

@@ -40,6 +40,7 @@ from undebit.ledger import new_id
 UNANSWERED = ("PENDING", "CLAIMED")  # CLAIMED: a person decided, the graph has not applied it yet
 WRONG_MONEY = "an audited autonomous decision moved money wrongly"
 DRIFT = "error rate rose recently (e-detector)"
+NO_SETTINGS = "a wrong answer, and no record of the settings the certificate was earned with"
 ORDER_LOCK_KEY = 0x7564626F  # PostgreSQL advisory-lock key for numbering decisions ("udbo")
 
 Prior = tuple[float, float]
@@ -196,7 +197,7 @@ async def advance(
             "drift_alternatives": list(DRIFT_MULTIPLIERS),
         }
     # None: asked by another version that has not counted an answer of this kind itself. The answers are counted, and
-    # the first one that comes in under that version runs its test. It has no certificate to lose until then.
+    # the first one that comes in under that version runs its test.
     rules = row.rules
     if row.last_seq is None:
         # A row from before decisions were counted in order: its counters hold the answers it had. The few decisions
@@ -207,6 +208,12 @@ async def advance(
         row.n += 1
         row.k += wrong
         if rules is None:
+            if wrong and row.certified:
+                # Certified by a release that did not store its settings here yet, so neither its test nor its alarm
+                # can be run on this answer: the certificate ends.
+                _reset(row, NO_SETTINGS, at, newest)
+                change.update(revoked=True, reason=NO_SETTINGS)
+                break
             continue
         # A stratum that loses its certificate keeps every answer it has: starting it afresh whenever it looks bad
         # would hand a bad agent one attempt after another at a certificate.

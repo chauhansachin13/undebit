@@ -24,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing_extensions import TypedDict
 
@@ -65,11 +65,16 @@ MAX_AGENT_STEPS = 10
 BY_CODE = "by_code"  # how the id of an escalation starts that code submitted in the model's place
 
 
+class RunTakenOver(Exception):
+    """Another process took this run for dead (its machine was suspended, say) and goes on with the case."""
+
+
 class CaseState(TypedDict, total=False):
     case_id: str
     customer_id: str | None
     sweeper_txn: str | None
     messages: Annotated[list[AnyMessage], add_messages]
+    agent_version: str | None  # the version that wrote the last message: a run can go on after a deploy
     route: str
     route_source: str
     intent_confidence: float | None
@@ -158,6 +163,22 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             max_pending_audits=settings.autonomy_max_pending_audits,
             max_answer_age_hours=settings.autonomy_max_answer_age_hours,
         )
+
+    async def _store(s: AsyncSession, proposal: Proposal) -> Proposal:
+        """Store a proposal under its step's own id. If the step was cut off after an earlier commit, nothing has used
+        that row yet, and what is judged now replaces it. A row that somebody was asked about, or that was carried out,
+        belongs to a run that is ahead of this one: it is the record of what happened."""
+        used = await s.scalar(
+            select(
+                or_(
+                    exists().where(Approval.proposal_id == proposal.id),
+                    exists().where(Execution.proposal_id == proposal.id),
+                )
+            )
+        )
+        if used:
+            raise RunTakenOver(proposal.case_id)
+        return await s.merge(proposal)
 
     async def show_request(approval_id: str, kind: str) -> None:
         """Show a request in Slack, once. If a restart cut a step off before the post was recorded, the recovered run
@@ -307,13 +328,13 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         steps = state.get("steps", 0)
         if steps >= MAX_AGENT_STEPS:
             forced = _give_up("The agent used its step budget without finishing.", steps)
-            return {"messages": [forced], "steps": steps + 1}
+            return {"messages": [forced], "steps": steps + 1, "agent_version": deps.agent_version}
         model = deps.llm.bind_tools(tool_specs())
         reply = await model.ainvoke([SystemMessage(content=SYSTEM_PROMPT), *state["messages"]], config=config)
         meta = getattr(reply, "response_metadata", {}) or {}
         if meta.get("stop_reason") == "refusal" or meta.get("finish_reason") == "refusal":
             reply = _give_up("The model declined this request.", steps)
-        return {"messages": [reply], "steps": steps + 1}
+        return {"messages": [reply], "steps": steps + 1, "agent_version": deps.agent_version}
 
     def after_agent(state: CaseState) -> str:
         ai = _last_ai(state)
@@ -452,10 +473,11 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         executable = list(result.executable)
         money_total = sum(a.amount_paise for a in executable if a.action in MONEY_ACTIONS)
         action_names = [a.action.value for a in executable] or [a.action.value for a in proposal.actions]
+        # Whose decision it is: another version may have written it before this one was deployed, and certificates,
+        # answers and audits belong to the version that decided.
+        version = state.get("agent_version", deps.agent_version)
         key = (
-            stratum_key(
-                assessment.rule_id if assessment else None, action_names, money_total, deps.agent_version
-            )
+            stratum_key(assessment.rule_id if assessment else None, action_names, money_total, version)
             if not escalate_only
             else None
         )
@@ -469,7 +491,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         except (ValueError, AttributeError):
             candidates = 0
         features = {
-            "agent_version": deps.agent_version,
+            "agent_version": version,
             "candidates": candidates,
             "picked_status": txn.status if txn is not None else None,
             "steps": state.get("steps", 0),
@@ -622,11 +644,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 features=features,
                 created_at=now,
             )
-            # merge, not add: if this step was cut off after its commit, nothing has used its rows yet, and they are
-            # replaced by the ones judged now.
-            row = await s.merge(row)
+            row = await _store(s, row)
             if policy_row is not None:
-                policy_row = await s.merge(policy_row)
+                policy_row = await _store(s, policy_row)
             case = await s.get(Case, state["case_id"])
             if txn is not None and (result.ok or policy_row is not None or case.txn_id is None):
                 case.txn_id = txn.id
@@ -931,7 +951,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     else {},
                     created_at=now,
                 )
-                again = await s.merge(again)
+                again = await _store(s, again)
+                case.decision = Decision.HUMAN.value  # whoever decided before: a person decides what runs now
                 await add_event(s, case.id, "execution_stopped", "system", now, text=reasons[0])
                 ask = {
                     "outcome": "ask_a_person",
