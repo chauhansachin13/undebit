@@ -22,7 +22,8 @@ A stream is one stratum's labels in decision order, each wrong with probability 
    least c.
 4. The certificate's mixing prior, uniform against Beta(1, 3/eps) truncated to (0, eps): labels needed
    (decisions_needed), labels to the first certification and false certification at exactly eps under
-   continuous monitoring, and the displayed upper bound.
+   continuous monitoring, the displayed upper bound, and what false certification would be if labels were
+   counted as they arrive when wrong ones arrive late.
 
 Today's rules come from k-curves computed once with certify's closed forms, vectorised over n, and are
 checked against certified() and should_revoke() at sampled (k, n) before any simulation. The simulated
@@ -76,6 +77,7 @@ CERT_RATES = (0.0, 0.001, 0.002, 0.003, 0.005, 0.007)
 PRIOR_B = (100.0, 200.0, 300.0, 500.0)
 BOUND_KS = {50: (10,), 200: (5,), 374: (0,), 449: (0,), 1000: (0, 1, 3, 5), 5000: (0, 10, 15)}  # n: k
 BREAK_EVEN_N = (200, 1000, 5000)
+LATE_BY = (0, 50, 100, 200)  # decisions: how much later a wrong label arrives than a correct one
 SETTLED_AFTER = 10_000  # correct labels after which the detector state no longer changes
 YOUNG = 1_000  # fewer correct labels than this since certification: the detector has not settled
 CHUNK = 500  # streams per batch in the certification Monte Carlo (memory)
@@ -461,6 +463,26 @@ def run_certification(
     return out
 
 
+def run_late_labels(
+    rng: np.random.Generator, sizes: Sizes, curves: dict[str, np.ndarray], eps: float
+) -> dict[int, dict[str, int]]:
+    """Strata at exactly eps, with labels counted as they arrive: a correct one at once, a wrong one after
+    LATE_BY more decisions. Returns, for each delay and prior, how many of the streams are ever certified
+    (each time is a false certificate). A delay of 0 is the count in decision order."""
+    decided = np.arange(1, sizes.cert_horizon + 1)[:, None]
+    out = {late: dict.fromkeys(curves, 0) for late in LATE_BY}
+    for start in range(0, sizes.cert_streams, CHUNK):
+        count = min(CHUNK, sizes.cert_streams - start)
+        wrong = np.cumsum(rng.random((sizes.cert_horizon, count)) < eps, axis=0, dtype=np.int32)
+        for late in LATE_BY:
+            arrived = np.zeros_like(wrong)  # the wrong labels that have arrived by now
+            arrived[late:] = wrong[: len(wrong) - late]
+            labels = decided - wrong + arrived
+            for name, kmax in curves.items():
+                out[late][name] += int(np.sum((arrived <= kmax[labels]).any(axis=0)))
+    return out
+
+
 @dataclass
 class Results:
     sizes: Sizes
@@ -478,13 +500,14 @@ class Results:
     needed: dict[str, list[int | None]] = field(default_factory=dict)
     bounds: list[tuple[int, int, float, float]] = field(default_factory=list)
     break_even: dict[int, int] = field(default_factory=dict)  # n -> tuned_is_tighter_up_to(n)
+    late: dict[int, dict[str, int]] = field(default_factory=dict)  # delay -> prior -> streams certified
 
 
 def run(sizes: Sizes, seed: int, quick: bool = False, log: Callable[[str], None] = print) -> Results:
     began = time.perf_counter()
     res = Results(sizes, seed, quick)
-    checks, delay, quiet, arl, cert, errors = (
-        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(6)
+    checks, delay, quiet, arl, cert, errors, late = (
+        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(7)
     )
 
     log("k-curves for today's rules and the certificate priors ...")
@@ -514,6 +537,8 @@ def run(sizes: Sizes, seed: int, quick: bool = False, log: Callable[[str], None]
         f"certification: {len(CERT_RATES) + 1} rates x {sizes.cert_streams} streams x {sizes.cert_horizon} labels ..."
     )
     res.cert = run_certification(cert, sizes, curves, EPS)
+    log(f"the same at p = eps with wrong labels {_words(LATE_BY)} decisions late ...")
+    res.late = run_late_labels(late, sizes, curves, EPS)
     res.needed = {"uniform": [decisions_needed(k, EPS, ALPHA) for k in range(6)]}
     for b in PRIOR_B:
         res.needed[f"Beta(1, {b:g})"] = [decisions_needed(k, EPS, ALPHA, 1.0, b) for k in range(6)]
@@ -604,6 +629,12 @@ def render(res: Results) -> str:
         f"certificate's mixing prior, at eps = {_pct(EPS)} and alpha = {_pct(ALPHA)}. The detector mixes alternative",
         f"error rates of {alts} times eps with equal weights.",
         f"Produced by `python -m undebit.evals.drift_bench {args}` in {res.seconds:.0f} s.",
+        "",
+        *_wrap(
+            '"Today\'s rules" and "today\'s prior" are the ones from before these two changes, against which they '
+            "were measured. The app now has both changes: the drift alarm runs beside the old rules, and the tuned "
+            "prior replaced the uniform one."
+        ),
     ]
     if res.quick:
         out += ["", "**Quick run (small sizes, for tests): the numbers are rough.**"]
@@ -631,8 +662,8 @@ def render(res: Results) -> str:
         ),
         "- The drift alarm (e-SR) stops it when its statistic reaches c. It starts when the stratum is certified,",
         f"  so at the jump it has seen n0 - {n_cert} correct labels.",
-        "- Today + e-SR: whichever fires first (the proposal keeps today's rules).",
-        f"- c = {PROPOSED_C:,.0f} is the proposed threshold; the others are shown for comparison.",
+        "- Today + e-SR: whichever fires first (the change keeps today's rules).",
+        f"- c = {PROPOSED_C:,.0f} is the threshold the app uses; the others are shown for comparison.",
         "",
         "| p1 | n0 | today's rules | "
         + " | ".join(f"e-SR c = {c}" for c in c_cols)
@@ -842,6 +873,33 @@ def render(res: Results) -> str:
         "|---|---|---|---|---|",
     ]
     out += [f"| {k} | {n:,} | {u:.5f} | {t:.5f} | {t / u - 1:+.1%} |" for k, n, u, t in res.bounds]
+
+    out += [
+        "",
+        "### Why labels are counted in decision order",
+        "",
+        *_wrap(
+            "A wrong label can take longer than a correct one: whoever finds a mistake checks again or asks a "
+            "colleague. If labels were counted as they arrive, the correct ones would run ahead, and the "
+            f"certificate would look at a cleaner stream than the decisions were. {s.cert_streams:,} streams of "
+            f"{s.cert_horizon:,} decisions at exactly eps, each correct label arriving at once and each wrong one "
+            "after that many more decisions; every certification is a false one."
+        ),
+        "",
+        "| wrong labels arrive after | uniform: certified | tuned: certified |",
+        "|---|---|---|",
+    ]
+    for delay, by_prior in res.late.items():
+        when = "no delay (decision order)" if delay == 0 else f"{delay} more decisions"
+        shares = " | ".join(_share_with_interval(by_prior[name], s.cert_streams) for name in PRIORS)
+        out.append(f"| {when} | {shares} |")
+    out += [
+        "",
+        *_wrap(
+            "The app counts labels in decision order, up to the first decision that has none yet. A late label "
+            f"then only makes the certificate later, and the {_pct(ALPHA)} guarantee holds."
+        ),
+    ]
 
     settled = ", ".join(f"{x:.2f}" for x in res.settled_state)
     two = esr_update(esr_update(res.settled_state, True, EPS), True, EPS)

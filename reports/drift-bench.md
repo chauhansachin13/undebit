@@ -3,7 +3,11 @@
 Monte Carlo evidence for the drift alarm (a mixture e-SR e-detector fed by audit labels) and for the
 certificate's mixing prior, at eps = 1% and alpha = 5%. The detector mixes alternative
 error rates of 2, 3, 5, 10 times eps with equal weights.
-Produced by `python -m undebit.evals.drift_bench --streams 2000 --seed 20261221` in 60 s.
+Produced by `python -m undebit.evals.drift_bench --streams 2000 --seed 20261221` in 66 s.
+
+"Today's rules" and "today's prior" are the ones from before these two changes, against which they were
+measured. The app now has both changes: the drift alarm runs beside the old rules, and the tuned prior
+replaced the uniform one.
 
 A stream is one stratum's labels in decision order; each label is wrong with probability p,
 independently. At the 10% audit rate one label stands for about 10 autonomous decisions.
@@ -22,8 +26,8 @@ A certified stratum has n0 correct labels since its last reset; then its error r
   no money: waiting for an automatic reversal, or closing a case.
 - The drift alarm (e-SR) stops it when its statistic reaches c. It starts when the stratum is certified,
   so at the jump it has seen n0 - 449 correct labels.
-- Today + e-SR: whichever fires first (the proposal keeps today's rules).
-- c = 2,000 is the proposed threshold; the others are shown for comparison.
+- Today + e-SR: whichever fires first (the change keeps today's rules).
+- c = 2,000 is the threshold the app uses; the others are shown for comparison.
 
 | p1 | n0 | today's rules | e-SR c = 1,000 | e-SR c = 2,000 | e-SR c = 5,000 | today + e-SR c = 1,000 | today + e-SR c = 2,000 | today + e-SR c = 5,000 |
 |---|---|---|---|---|---|---|---|---|
@@ -183,6 +187,24 @@ with many errors.
 | 0 | 5,000 | 0.00090 | 0.00088 | -2.1% |
 | 10 | 5,000 | 0.00435 | 0.00437 | +0.5% |
 | 15 | 5,000 | 0.00578 | 0.00586 | +1.3% |
+
+### Why labels are counted in decision order
+
+A wrong label can take longer than a correct one: whoever finds a mistake checks again or asks a
+colleague. If labels were counted as they arrive, the correct ones would run ahead, and the certificate
+would look at a cleaner stream than the decisions were. 20,000 streams of 20,000 decisions at exactly
+eps, each correct label arriving at once and each wrong one after that many more decisions; every
+certification is a false one.
+
+| wrong labels arrive after | uniform: certified | tuned: certified |
+|---|---|---|
+| no delay (decision order) | 0.041 [0.038–0.044] | 0.049 [0.046–0.052] |
+| 50 more decisions | 0.057 [0.054–0.060] | 0.071 [0.067–0.074] |
+| 100 more decisions | 0.077 [0.073–0.081] | 0.103 [0.099–0.108] |
+| 200 more decisions | 0.151 [0.146–0.156] | 0.226 [0.220–0.232] |
+
+The app counts labels in decision order, up to the first decision that has none yet. A late label then
+only makes the certificate later, and the 5% guarantee holds.
 
 ## Checks
 

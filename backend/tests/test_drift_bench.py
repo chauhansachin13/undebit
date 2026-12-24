@@ -221,6 +221,33 @@ def test_chance_that_todays_rules_stop_a_healthy_stratum():
     assert abs(simulated - chance[999]) < 4 * np.sqrt(0.24 / 20_000)
 
 
+def test_late_wrong_labels_equal_a_label_by_label_run(monkeypatch):
+    eps, delays = 0.01, (0, 40, 150)
+    sizes = bench.Sizes(20, 0, 20, 0, 0, cert_streams=60, cert_horizon=1200, histories=0)
+    monkeypatch.setattr(bench, "LATE_BY", delays)
+    curves = {
+        name: bench.certify_kmax(sizes.cert_horizon, eps, 0.05, *prior)
+        for name, prior in bench.PRIORS.items()
+    }
+    found = bench.run_late_labels(np.random.default_rng(13), sizes, curves, eps)
+
+    wrong = np.random.default_rng(13).random((1200, 60)) < eps
+    expected = {late: dict.fromkeys(bench.PRIORS, 0) for late in delays}
+    for late in delays:
+        for name, prior in bench.PRIORS.items():
+            for s in range(60):
+                k = n = 0
+                for t in range(1200):
+                    n += not wrong[t, s]
+                    if t >= late and wrong[t - late, s]:
+                        n, k = n + 1, k + 1
+                    if certified(k, n, eps, 0.05, *prior):
+                        expected[late][name] += 1
+                        break
+    assert found == expected
+    assert expected[0]["tuned"] < expected[150]["tuned"]  # the correct labels run ahead of the wrong ones
+
+
 def test_the_report_turns_results_into_the_right_sentences():
     """The report's arithmetic on made-up results with known medians."""
 
@@ -250,6 +277,7 @@ def test_the_report_turns_results_into_the_right_sentences():
         },
         bounds=[(10, 50, 0.4, 0.6), (0, 449, 0.01, 0.0085)],
         break_even={200: 1, 1000: 4, 5000: 7},
+        late={0: {"uniform": 20, "tuned": 20}, 200: {"uniform": 40, "tuned": 200}},
     )
     text = bench.render(res)
     assert "| 3% | 5,000 | 1,390 / 1,805 | 7 / 7 | 174 / 200 | 9 / 9 | 7 / 7 | 100 / 100 | 9 / 9 |" in text
@@ -261,6 +289,8 @@ def test_the_report_turns_results_into_the_right_sentences():
     assert "] | 0.100 [0.003–0.445] | 0.200 [0.025–0.556] |" in text
     assert "| 10 | 50 | 0.40000 | 0.60000 | +50.0% |" in text
     assert "| 0 | 449 | 0.01000 | 0.00850 | -15.0% |" in text
+    assert "| no delay (decision order) | 0.100 [" in text
+    assert "| 200 more decisions | 0.200 [" in text and "] | 1.000 [" in text
 
     flowing = " ".join(text.split())
     for sentence in (
@@ -331,6 +361,10 @@ def test_quick_run_results():
     assert bounds[(0, 374)] == pytest.approx((0.01199, 0.00999), abs=5e-6)
     assert bounds[(10, 50)] == pytest.approx((0.38605, 0.65167), abs=5e-6)
     assert res.break_even == {200: 1, 1000: 4, 5000: 7}
+    # counted as they arrive, late wrong labels let more strata at exactly eps be certified
+    for prior in bench.PRIORS:
+        counts = [res.late[late][prior] for late in bench.LATE_BY]
+        assert counts == sorted(counts) and counts[-1] > 1.5 * counts[0]
 
 
 @pytest.mark.slow
