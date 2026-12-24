@@ -105,13 +105,21 @@ A wrong refund costs money; at payment scale a 1% error rate means thousands of 
 system must earn autonomy, kind of case by kind of case, with evidence.
 
 - Decisions are grouped into **strata**: incident type, action set, amount band, and the **agent version** that made
-  them. The version is a fingerprint of the model, prompt, tools, rule pack and certificate settings, so changing any
-  of them starts a new agent without certificates: an unproven agent acts alone in nothing until it has earned it.
+  them. The version is a fingerprint of the model and the server it runs on, the prompt, the tools, the limits, the rule
+  pack and the certificate settings, so changing any of them starts a new agent without certificates: an unproven agent
+  acts alone in nothing until it has earned it. A release can have a name instead (`UNDEBIT_AGENT_VERSION`); a
+  fingerprint of the certificate settings is added to it, because answers collected under one rule must not be tested
+  with another.
 - Each stratum keeps two counters: answers `n` and wrong ones `k`. Answers come from human verdicts while a person
   approves everything (shadow mode), and afterwards from a random 10% audit of the agent's own decisions and from the
-  decisions the gate still sends to a person. Rejected, audited wrong or taken over by a person counts as wrong.
+  decisions the gate still sends to a person. Rejected, audited wrong or taken over by a person counts as wrong. So does
+  a request the system had to close because the run behind it failed for good: nobody accepted that proposal.
 - Answers count in the order the decisions were **asked for**, stopping at the first one still waiting. Counted in the
-  order people answer, a slow answer about a wrong proposal would make a certificate easier to earn.
+  order people answer, a slow answer about a wrong proposal would make a certificate easier to earn: in simulated strata
+  exactly at the budget, wrong answers that come 200 decisions late raise false certificates from 5% to 23%
+  (`reports/drift-bench.md`). The approval queue shows the oldest request first, because the counters wait for it.
+- An answer about a decision of another agent version than the one now running is counted but not tested. It can take
+  that version's certificate away, never give one.
 - A stratum is **certified** when a one-sided beta-binomial mixture e-process rejects "error rate >= epsilon" at level
   alpha (Ville's inequality). Unlike a Clopper-Pearson bound, this test stays valid when it is re-checked after every
   answer. At a true error rate exactly at the 1% budget, naive re-checking of Clopper-Pearson certified 22.8% of 20,000
@@ -128,9 +136,13 @@ system must earn autonomy, kind of case by kind of case, with evidence.
   rules need about 1,390 after a clean history of 5,000. False alarms come after at least 2,000 audited decisions on
   average. A revocation (the audited payout, the mirror test or the alarm) starts a new attempt from the decisions made
   after that moment, and the 5% is per attempt; when only the certificate lapses, counting goes on. An uncertified
-  stratum keeps every answer it has.
+  stratum keeps every answer it has. The alarm's threshold must lie above the level that correct audits alone reach (45
+  at 1%), and the settings refuse a lower one.
 - While answers are overdue (more than 25 open audits in a stratum, or a request older than 72 hours) the stratum waits
   for a person: the alarm cannot see past an unanswered audit.
+- **Checked again before anything runs.** Time can pass between the gate's decision and its execution (a restart, a
+  retry). Just before an autonomous decision runs, code looks at the kill switch and the certificate once more; if
+  either has changed, a person decides.
 
 Defaults: epsilon = 1%, alpha = 5%. With no errors a stratum needs 374 labelled decisions.
 
@@ -193,19 +205,25 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   win, the click must name the request the person saw, and the graph reads the verdict from that row, not from the
   resume payload (LangGraph can replay an earlier resume value after a failed step).
 - **Runs heal themselves.** A failed step is retried from its checkpoint; after three failures the case goes to a
-  person with a holding reply. A run in flight is marked on the case (`run_started_at`). A run that ends clears the
-  mark; a run that is cut off (a killed process, or a task cancelled when the server stops) keeps it, and the sweeper
-  re-drives the case from its last checkpoint. Every step is safe to run twice: approvals are reused, a Slack post that
-  was cut off is sent again, and every money movement has an idempotency key. On shutdown the API first waits up to
-  20 seconds for runs in flight.
+  person with a holding reply, and a request that nobody has answered is closed. A run in flight is marked on the case
+  (`run_started_at`). A run that ends clears the mark; a run that is cut off (a killed process, or a task cancelled
+  when the server stops) keeps it, and the sweeper re-drives the case from its last checkpoint. On shutdown the API
+  first waits up to 20 seconds for runs in flight.
+- **Every step is safe to run twice.** A proposal has one approval request and one audit, however often the step that
+  asks for them runs. Once a payment is committed, a repeated step neither judges nor pays it again: it only finishes
+  what comes after (the reply, the case status). A Slack post that was cut off is sent again, and every money movement
+  has an idempotency key.
+- **Starting up is quiet.** The schema check reads the catalog first and changes only what is missing, one statement per
+  transaction, so a new version can start while another one is still working on the same database.
 - **Every reply a customer gets is written by code.** After executed actions (an autonomous decision, or a proposal a
   person approved) the reply is composed from the facts and amounts that run. While a person owns the case the
   customer gets a holding reply with the reference. No text the model wrote is sent on any path, so a promise in words
   ("fifty thousand"), a link or a wrong date cannot reach a customer. The model's own wording is kept with the proposal
   (`customer_message`; the reply is `outgoing_reply`), checked by code against the facts (amounts, dates, reference,
   claims that money was paid, links, requests for an OTP or PIN) and shown to approvers as unverified model text with
-  what the check found. Slack quotes it with links made unclickable. The approval card's reply is exactly what the
-  customer will read. The eval grades every reply sent the same way (`docs/EVALS.md`, `docs/RESEARCH.md` section 1).
+  what the check found. Slack quotes it as plain text, with links made unclickable. The approval card's reply is
+  exactly what the customer will read. The eval grades every reply sent the same way (`docs/EVALS.md`,
+  `docs/RESEARCH.md` section 1).
 - **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
   choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
   only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.
