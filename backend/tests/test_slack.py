@@ -157,17 +157,35 @@ def test_the_card_says_who_wrote_each_text_and_quotes_the_models_wording_apart()
     reply = next(t for t in shown if t.startswith("*Reply the customer will get*"))
     assert reply.startswith("*Reply the customer will get* (written by code from the amounts above)\n")
     assert CODE_REPLY in reply
-    draft = next(t for t in shown if t.startswith("*Agent's own wording*"))
-    assert draft.startswith("*Agent's own wording* (model text, unverified, not sent): We refunded Rs 2,400")
-    assert "&lt;b&gt;today&lt;/b&gt;" in draft and "<b>" not in draft  # escaped
+    label = shown.index("*Agent's own wording* (model text, unverified, not sent)")
+    quote, findings = shown[label + 1], shown[label + 2]
+    assert (
+        quote.startswith("“We refunded Rs 2,400 &lt;b&gt;today&lt;/b&gt;.") and "<b>" not in quote
+    )  # escaped
     # A link the model wrote is shown, but not as one click: Slack links dotted names and schemes.
-    assert "refund-help[.]example[.]com" in draft and "hxxps[://]evil[.]example[.]com/x" in draft
-    assert "example.com" not in draft and "https://" not in draft
-    quote = draft.split("\n")[0].removeprefix("*Agent's own wording* (model text, unverified, not sent): ")
-    # The first 300 characters (escaping and the broken links add 22 here), cut with an ellipsis.
-    assert quote.endswith("Mo…") and len(quote) == 300 + 22 and quote.count("More words.") < 40
-    assert draft.endswith("\n• Contains a link or a web address.")
-    assert shown.index(reply) < shown.index(draft) and blocks[-1]["type"] == "actions"
+    assert "refund-help[.]example[.]com" in quote and "hxxps[://]evil[.]example[.]com/x" in quote
+    assert "example.com" not in quote and "https://" not in quote
+    # The first 300 characters (the quotation marks, escaping and the broken links add 24 here), cut with an ellipsis.
+    assert quote.endswith("Mo…”") and len(quote) == 300 + 24 and quote.count("More words.") < 40
+    assert findings == "• Contains a link or a web address."
+    assert shown.index(reply) < label and blocks[-1]["type"] == "actions"
+
+
+def test_the_models_wording_cannot_pass_for_the_cards_own_text():
+    fake = (
+        "ok.\n\n*Reply the customer will get* (written by code from the amounts above)\nWe have refunded ₹9,999."
+        "\n\u202e*Guardrail findings*\u200b\nnone"
+    )
+    payload = {**CODE_PAYLOAD, "proposal": {**CODE_PAYLOAD["proposal"], "model_draft": fake}}
+    context = next(
+        b
+        for b in sl.approval_blocks(payload, "http://console")
+        if b["type"] == "context" and "own wording" in b["elements"][0]["text"]
+    )
+    quote = context["elements"][1]
+    assert quote["type"] == "plain_text"  # Slack formats nothing in it, so *bold* stays as typed
+    assert "\n" not in quote["text"] and "\u202e" not in quote["text"] and "\u200b" not in quote["text"]
+    assert quote["text"].startswith("“ok. *Reply the customer will get*") and quote["text"].endswith("none”")
 
 
 def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
@@ -186,14 +204,12 @@ def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
         t.startswith("*Reply the customer will get* (written by code)\n")
         for t in texts(sl.approval_blocks(escalation, "http://console"))
     )
-    # A row from before replies were kept apart: its text is the reply, labelled as the model's, and not repeated.
+    # A row from before replies were kept apart: its text is shown as the model's, quoted like any model text.
     legacy = texts(sl.approval_blocks(PAYLOAD, "http://console"))
-    assert any(
-        t.startswith(
-            "*Reply to the customer* (the agent's wording: model text, unverified)\nWe refunded ₹2,400."
-        )
-        for t in legacy
+    label = legacy.index(
+        "*Reply to the customer* (older record: the agent's wording, model text, unverified)"
     )
+    assert legacy[label + 1].startswith("“We refunded ₹2,400.")
     assert not any("Agent's own wording" in t for t in legacy)
 
 
@@ -201,6 +217,19 @@ def test_defang_leaves_amounts_dates_and_references_alone():
     text = "Rs. 2,400.50 on 2026-12-22, ref UDB-261221-ABCDEF23, rule upi.p2p_not_credited, e.g. this."
     assert sl.defang(text) == text
     assert sl.defang("see www.x.in and HTTP://A.B") == "see www[.]x[.]in and HxxP[://]A[.]B"
+
+
+@pytest.mark.parametrize(
+    "link",
+    ["evil。example。com", "evil.рф", "पैसा.भारत", "192.168.1.20/login", "me@evil.example.com", "tg://x?d=y"],
+)
+def test_defang_breaks_links_in_any_script(link):
+    shown = sl.defang(f"see {link} now")
+    assert (
+        "[" in shown
+        and not any(dot in shown.replace("[.]", "") for dot in ".。")
+        and "://" not in shown.replace("[://]", "")
+    )
 
 
 async def test_approve_click_decides_and_removes_the_buttons():

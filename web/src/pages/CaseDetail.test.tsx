@@ -60,6 +60,14 @@ describe("proposal reply", () => {
     expect(html).not.toContain("<details");
   });
 
+  it("never presents the wording of a proposal the guardrails stopped as a reply", () => {
+    const html = render({ ...agent, decision: "BLOCK", guardrail_ok: false, outgoing_reply: null, draft_findings: null }, false);
+    expect(html).not.toContain("Reply to the customer");
+    expect(html).not.toContain("Reply (written by code)");
+    expect(html).toContain("Agent's own wording (not sent; model text, unverified)");
+    expect(html).toContain(DRAFT);
+  });
+
   it("shows the rule pack's own fix as code text with a plain reason", () => {
     const html = render({ ...agent, source: "policy", customer_message: CODE_REPLY, outgoing_reply: CODE_REPLY, draft_findings: null, rationale: "The rule pack's own resolution." });
     expect(html).toContain("Reply the customer will get (written by code)");

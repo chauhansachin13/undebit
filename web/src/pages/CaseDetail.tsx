@@ -8,12 +8,14 @@ import StratumLabel from "../Stratum";
 /**
  * The reply a proposal sends, and for the agent's proposals the model's own wording beside it. The reply is written
  * by code from the facts that run; the model's wording and reasoning are shown as unverified text and are never sent.
- * Rows made before replies were written by code have no outgoing_reply: their text is labelled as the agent's.
+ * A proposal the guardrails stopped sends nothing, so only the model's wording is shown. Other rows without an
+ * outgoing_reply were made before replies were written by code: their text is labelled as the agent's.
  */
 export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolean }) {
   const byAgent = (p.source ?? "llm") === "llm";
-  const byCode = p.outgoing_reply != null || !byAgent;
-  const reply = p.outgoing_reply ?? p.customer_message;
+  const stopped = p.decision === "BLOCK";
+  const byCode = p.outgoing_reply != null || !byAgent || stopped;
+  const reply = p.outgoing_reply ?? (stopped ? null : p.customer_message);
   const findings = p.draft_findings ?? [];
   return (
     <>

@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -72,8 +73,13 @@ def fallback_text(p: dict[str, Any]) -> str:
 
 
 DRAFT_CHARS = 300  # how much of the agent's own wording a card quotes
-# Anything Slack could turn into a link: a scheme, "www." or a dotted name (only run on the short quoted draft).
-_LINKISH = re.compile(r"\S*(?:://|www\.|[a-z0-9-]\.[a-z]{2,})\S*", re.I)
+_DOTS = ".\u3002\uff0e\uff61"  # browsers read the three other full stops as dots in an address too
+# Anything Slack or a browser could turn into a link: a scheme, "www.", a dotted name in any script, an IPv4 address
+# (only run on the short quoted draft).
+_LINKISH = re.compile(
+    rf"\S*(?:://|www\.|\S[{_DOTS}][^\W\d_][^\s\d_{_DOTS}]|(?<!\d)\d{{1,3}}(?:\.\d{{1,3}}){{3}}(?!\d))\S*",
+    re.I,
+)
 _SCHEME = re.compile(r"\b(h)tt(ps?)\b", re.I)
 
 
@@ -84,38 +90,50 @@ def _clip(text: str, limit: int) -> str:
 def defang(text: str) -> str:
     """Model text shown to a person, with every link made unclickable (example[.]com, hxxps[://]): Slack turns
     a dotted name into a link, and an approver should see that the model wrote a link, not be one click from it."""
-    return _LINKISH.sub(
-        lambda m: _SCHEME.sub(r"\1xx\2", m.group(0).replace("://", "[://]").replace(".", "[.]")), text
-    )
+
+    def cut(m: re.Match[str]) -> str:
+        broken = re.sub(f"[{_DOTS}]", "[.]", m.group(0).replace("://", "[://]"))
+        return _SCHEME.sub(r"\1xx\2", broken)
+
+    return _LINKISH.sub(cut, text)
+
+
+def model_text(text: str) -> dict[str, Any]:
+    """Text a model wrote, as one quoted paragraph of plain text: without line breaks, formatting or invisible
+    characters it cannot pass for the card's own headings, and no link in it works."""
+    visible = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    quote = defang(_clip(" ".join(visible.split()), DRAFT_CHARS))
+    return {"type": "plain_text", "text": f"“{esc(quote)}”", "emoji": False}
 
 
 def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
     """The reply the customer gets, labelled by who wrote it, and the agent's own wording apart from it, labelled
     as unverified model text with what code found in it. Payloads without reply_source come from rows made before
-    replies were written by code: their reply is labelled as the agent's."""
+    replies were written by code: their text is shown as the agent's."""
     prop = p["proposal"]
     money = any(a.get("amount_paise") for a in prop.get("actions", []))
-    if prop.get("reply_source") == "code":
-        heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer will get*"
-        heading += " (written by code from the amounts above)" if money else " (written by code)"
-    else:
-        heading = "*Reply to the customer* (the agent's wording: model text, unverified)"
+    if prop.get("reply_source") != "code":
+        heading = "*Reply to the customer* (older record: the agent's wording, model text, unverified)"
+        return [
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": heading}, model_text(prop.get("reply") or "")],
+            }
+        ]
+    heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer will get*"
+    heading += " (written by code from the amounts above)" if money else " (written by code)"
     blocks: list[dict[str, Any]] = [
         {
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"{heading}\n{esc(prop.get('reply') or '')[:600]}"},
         }
     ]
-    draft = prop.get("model_draft")
-    if prop.get("reply_source") == "code" and draft:
-        text = f"*Agent's own wording* (model text, unverified, not sent): {esc(defang(_clip(draft, DRAFT_CHARS)))}"
-        notes = "\n".join(f"• {esc(f['message'])}" for f in prop.get("draft_findings") or [])
-        blocks.append(
-            {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": f"{text}\n{notes}" if notes else text}],
-            }
-        )
+    if prop.get("model_draft"):
+        label = {"type": "mrkdwn", "text": "*Agent's own wording* (model text, unverified, not sent)"}
+        elements = [label, model_text(prop["model_draft"])]
+        if notes := "\n".join(f"• {esc(f['message'])}" for f in prop.get("draft_findings") or []):
+            elements.append({"type": "mrkdwn", "text": notes})
+        blocks.append({"type": "context", "elements": elements})
     return blocks
 
 
