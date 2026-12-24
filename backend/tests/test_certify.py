@@ -1,4 +1,5 @@
 import math
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -46,6 +47,9 @@ def test_labels_needed_for_the_uniform_and_the_tuned_prior():
         374,
         351,
     ]
+    # the tuned prior also decides whether a certificate is within n_max at all
+    assert decisions_needed(0, 0.01, 0.05, *TUNED, n_max=400) == 374
+    assert decisions_needed(0, 0.01, 0.05, n_max=400) is None
 
 
 @pytest.mark.parametrize("prior", [UNIFORM, TUNED], ids=["uniform", "tuned"])
@@ -75,9 +79,17 @@ def test_upper_bound_is_consistent_with_the_test(prior):
 
 
 def test_the_tuned_prior_moves_the_displayed_bound_both_ways():
-    # tighter for a clean stratum, looser for one with errors
+    """Tighter with no or few errors for the number of labels, looser beyond that."""
     assert anytime_upper_bound(0, 449, 0.05, *TUNED) < anytime_upper_bound(0, 449, 0.05) <= 0.01
-    assert anytime_upper_bound(5, 200, 0.05, *TUNED) > anytime_upper_bound(5, 200, 0.05)
+    # few: the most errors among n labels for which the tuned bound is the tighter one
+    for n, few in ((200, 1), (1000, 4), (5000, 7)):
+        tighter = [
+            anytime_upper_bound(k, n, 0.05, *TUNED) < anytime_upper_bound(k, n, 0.05) for k in range(20)
+        ]
+        assert tighter == [k <= few for k in range(20)]
+    # a young stratum with many errors: 10 wrong of 50
+    assert anytime_upper_bound(10, 50, 0.05) == pytest.approx(0.386, abs=1e-3)
+    assert anytime_upper_bound(10, 50, 0.05, *TUNED) == pytest.approx(0.652, abs=1e-3)
 
 
 @st.composite
@@ -99,11 +111,17 @@ def test_upper_bound_is_the_smallest_certified_eps(prior, kn):
     if ub - 1e-4 > 0:
         assert not certified(k, n, ub - 1e-4, 0.05, *prior)
     # one crossing: nothing below the bound is certified and everything above it is
-    for eps in np.geomspace(1e-7, 1 - 1e-9, 60):
+    grid = [float(eps) for eps in np.geomspace(1e-7, 1 - 1e-9, 60)]
+    for eps in grid:
         if eps < ub - 1e-9:
-            assert not certified(k, n, float(eps), 0.05, *prior), (k, n, eps, ub)
+            assert not certified(k, n, eps, 0.05, *prior), (k, n, eps, ub)
         elif eps > ub + 1e-9:
-            assert certified(k, n, float(eps), 0.05, *prior), (k, n, eps, ub)
+            assert certified(k, n, eps, 0.05, *prior), (k, n, eps, ub)
+    # the reason: the e-value stays below e up to (k + 1) / (n + 1) and rises with eps from there on
+    start = (k + 1) / (n + 1)
+    assert all(log_e_value(k, n, eps, *prior) < 1 for eps in grid if eps <= start)
+    above = [log_e_value(k, n, eps, *prior) for eps in grid if eps >= start]
+    assert all(y >= x - 1e-9 * max(1.0, abs(x)) for x, y in pairwise(above)), (k, n)
 
 
 def test_revocation_fires_on_a_bad_stratum_and_not_on_a_good_one():
@@ -172,6 +190,7 @@ def test_drift_alarm_likelihood_ratios_have_mean_one_at_the_budget():
             for p in (0.0, eps / 2, eps * 0.99):
                 assert p * u + (1 - p) * d < 1.0
             assert min(2 * eps, 0.999) * u + (1 - min(2 * eps, 0.999)) * d > 1.0
+    assert esr_factors(0.2)[0][-1] == pytest.approx(0.999 / 0.2)  # 10 * eps would be above 1
 
 
 def test_drift_alarm_alternatives_must_be_above_the_budget():
@@ -185,6 +204,19 @@ def test_drift_alarm_alternatives_must_be_above_the_budget():
         esr_factors(0.9995)  # every alternative is capped at 0.999, below eps
     with pytest.raises(ValueError):
         esr_update([0.0, 0.0], False, 0.01)  # the state must have one value per alternative
+    for eps in (0.0, 1.0):
+        with pytest.raises(ValueError):
+            esr_factors(eps)
+    with pytest.raises(ValueError):
+        esr_statistic([])
+
+
+def test_drift_alarm_takes_other_alternatives():
+    # q = 4 eps and 20 eps at eps = 1%: M <- (q / eps) (M + 1) or (1 - q) / (1 - eps) (M + 1)
+    state = esr_update(None, True, 0.01, (4.0, 20.0))
+    assert state == pytest.approx([4.0, 20.0])
+    state = esr_update(state, False, 0.01, (4.0, 20.0))
+    assert state == pytest.approx([5 * 0.96 / 0.99, 21 * 0.80 / 0.99])
 
 
 def test_all_correct_labels_settle_the_drift_statistic_and_a_short_burst_alarms():
@@ -202,6 +234,18 @@ def test_all_correct_labels_settle_the_drift_statistic_and_a_short_burst_alarms(
     assert esr_statistic(three) == pytest.approx(4095.0625, rel=1e-9)  # alarm at c = 2,000
     # a correct label pulls it back towards the settled value, not below it
     assert 45.0625 < esr_statistic(esr_update(three, False, 0.01)) < esr_statistic(three)
+
+
+@settings(max_examples=100, deadline=None)
+@given(labels=st.lists(st.sampled_from([(False, False), (False, True), (True, True)]), max_size=60))
+def test_a_wrong_label_in_place_of_a_correct_one_never_lowers_the_drift_statistic(labels):
+    """So independent labels at p = eps are the worst case among all streams in which each label's chance of
+    being wrong, given the labels before it, is at most eps: they can be drawn with a wrong label wherever
+    such a stream has one."""
+    fewer = more = None
+    for few, many in labels:  # many is wrong wherever few is
+        fewer, more = esr_update(fewer, few, 0.01), esr_update(more, many, 0.01)
+        assert all(x <= y for x, y in zip(fewer, more, strict=True))
 
 
 @pytest.mark.slow

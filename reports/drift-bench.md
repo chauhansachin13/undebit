@@ -3,7 +3,7 @@
 Monte Carlo evidence for the drift alarm (a mixture e-SR e-detector fed by audit labels) and for the
 certificate's mixing prior, at eps = 1% and alpha = 5%. The detector mixes alternative
 error rates of 2, 3, 5, 10 times eps with equal weights.
-Produced by `python -m undebit.evals.drift_bench --streams 2000 --seed 20261221` in 83 s.
+Produced by `python -m undebit.evals.drift_bench --streams 2000 --seed 20261221` in 60 s.
 
 A stream is one stratum's labels in decision order; each label is wrong with probability p,
 independently. At the 10% audit rate one label stands for about 10 autonomous decisions.
@@ -15,8 +15,11 @@ exact binomial ones.
 
 A certified stratum has n0 correct labels since its last reset; then its error rate jumps to p1
 (2,000 streams per row, the same streams in every column; 8,000 labels after the jump).
-- Today's rules stop autonomy when certified() turns false or should_revoke() fires, on the counts
-  since the reset.
+- Today's rules stop autonomy when certified() turns false or should_revoke() fires, on the counts since
+  the reset. The app's third rule, zero tolerance, is left out: where a decision moves money, one audited
+  wrong payout stops autonomy at once, whatever the history (after a median of 35, 23 and 14 labels at
+  2%, 3% and 5%), and the drift alarm adds nothing. So these numbers are for strata whose decisions move
+  no money: waiting for an automatic reversal, or closing a case.
 - The drift alarm (e-SR) stops it when its statistic reaches c. It starts when the stratum is certified,
   so at the jump it has seen n0 - 449 correct labels.
 - Today + e-SR: whichever fires first (the proposal keeps today's rules).
@@ -64,8 +67,32 @@ On the same streams, the e-SR medians (/ p90) with the detector as started and w
 | 3% | 136 / 328 | 130 / 316 | 181 / 410 | 172 / 395 | 237 / 523 | 229 / 517 |
 | 5% | 67 / 154 | 65 / 147 | 84 / 180 | 80 / 176 | 106 / 219 | 104 / 215 |
 
-In decisions: at p1 = 3% after a 5,000-label history, today's rules stop autonomy after a median
-of 1,390 labels, about 13,900 autonomous decisions of which about 417 are wrong; with the drift alarm at c = 2,000, after 174 labels, about 1,740 decisions of which about 52 are wrong.
+A history with errors. A history without a single wrong label, as above, is the slowest case for today's
+rules, because every wrong label uses up part of the room that the certificate leaves. Here the history
+has errors at 0.3%, about eps/3. Of 10,000 histories per n0, the table keeps those that hold the
+certificate at the jump and raised no drift alarm at c = 2,000 on the way. Before label 683 the
+certificate allows no wrong label at all, so the table above covers n0 = 500. Cell: median labels until
+autonomy stops [95% interval].
+
+| p1 | n0 | histories kept | today's rules | e-SR c = 2,000 | today + e-SR c = 2,000 |
+|---|---|---|---|---|---|
+| 2% | 2,000 | 8,478 | 255 [249–260] | 345 [338–353] | 222 [216–227] |
+| 2% | 5,000 | 9,899 | 1,277 [1,268–1,303] | 353 [346–362] | 353 [345–361] |
+| 2% | 20,000 | 9,350 | >8,000 [>8,000–>8,000] | 348 [340–355] | 348 [340–355] |
+| 3% | 2,000 | 8,478 | 142 [140–145] | 169 [165–172] | 120 [117–122] |
+| 3% | 5,000 | 9,899 | 722 [717–728] | 165 [161–168] | 165 [161–168] |
+| 3% | 20,000 | 9,350 | 4,636 [4,622–4,662] | 165 [162–168] | 165 [162–168] |
+| 5% | 2,000 | 8,478 | 86 [84–87] | 77 [76–79] | 64 [62–65] |
+| 5% | 5,000 | 9,899 | 374 [371–376] | 77 [76–79] | 77 [76–79] |
+| 5% | 20,000 | 9,350 | 2,381 [2,375–2,387] | 76 [74–77] | 76 [74–77] |
+
+In autonomous decisions, for a jump to 3% in a stratum whose decisions move no money (medians):
+- After 5,000 correct labels: today's rules stop autonomy after 1,390 labels, about 13,900 decisions of
+  which about 417 are wrong. With the drift alarm at c = 2,000 as well: 174 labels, about 1,740 decisions
+  of which about 52 are wrong.
+- After 5,000 labels with 0.3% errors: today's rules stop autonomy after 722 labels, about 7,220
+  decisions of which about 217 are wrong. With the drift alarm at c = 2,000 as well: 165 labels, about
+  1,650 decisions of which about 50 are wrong.
 
 ## 2. No change: labels until the first false alarm
 
@@ -79,11 +106,20 @@ share of streams that alarmed within 100,000 labels.
 | 2,000 | >100,000 [>100,000–>100,000]; 0.33 | 27,616 [26,134–29,187]; 0.92 | 7,890 [7,437–8,337]; 1.00 | 2,168 [2,046–2,312]; 1.00 |
 | 5,000 | >100,000 [>100,000–>100,000]; 0.05 | >100,000 [>100,000–>100,000]; 0.37 | 30,578 [28,792–32,341]; 0.89 | 5,364 [4,970–5,697]; 1.00 |
 
+The table counts the drift alarm only. Today's rules also stop healthy strata: one that is certified
+after 449 correct labels and then runs at 0.3% loses its certificate within 200 labels with chance 45%
+and within 1,000 labels with chance 60% (exact). It keeps its counts, so it can earn the certificate
+back.
+
 ## 3. Average run length at p = eps
 
-While the error rate stays within the budget, the mean number of labels to a false alarm is at least c
-(Shin, Ramdas and Rinaldo 2023, Theorem 2.4); p = eps is the worst case. 2,000 streams, cut at 100,000 labels
-(a cut run counts as the horizon, so the mean is a lower bound).
+While each label's chance of being wrong, given the labels before it, is at most eps, the mean number of
+labels to a false alarm is at least c (Shin, Ramdas and Rinaldo 2023, Theorem 2.4). Independent labels at
+p = eps, simulated here, are the worst case. Labels may depend on each other, but wrong labels that come
+in runs break the condition even if the overall rate is within the budget: once the detector has settled,
+three in a row raise the alarm at c = 2,000 (see the checks at the end).
+
+2,000 streams, cut at 100,000 labels (a cut run counts as the horizon, so the mean is a lower bound).
 
 | c | mean labels to the first alarm [95% interval] | median | runs cut at the horizon | mean >= c |
 |---|---|---|---|---|
@@ -93,10 +129,12 @@ While the error rate stays within the budget, the mean number of labels to a fal
 
 ## 4. The certificate's mixing prior
 
-Today's uniform prior on (0, eps) against Beta(1, 300) = Beta(1, 3/eps) truncated to (0, eps),
-tuned to strata that run at about eps/3.
+Today's uniform prior on (0, eps) against Beta(1, 300) = Beta(1, 3/eps) truncated to (0, eps), tuned to
+strata that run at about eps/3. The 5% guarantee holds for any prior fixed before the first counted label
+(Howard, Ramdas, McAuliffe and Sekhon 2021, arXiv:1810.08240, Lemma 2). So b = 3/eps comes from the
+design target, never from a stratum's own labels.
 
-### Clean labels needed (decisions_needed)
+### Labels needed (decisions_needed)
 
 Labels needed to certify with k wrong among them.
 
@@ -128,18 +166,23 @@ the guarantee keeps that share at or below alpha = 5%.
 
 ### Displayed bound
 
-anytime_upper_bound at alpha = 5%: tighter for clean strata, looser for strata with errors.
+anytime_upper_bound at alpha = 5%. The tuned prior's bound is tighter for strata with no or few errors
+(up to 1 in 200, 4 in 1,000 and 7 in 5,000 labels) and looser beyond that, most of all for young strata
+with many errors.
 
-| k | n | uniform | Beta(1, 300) |
-|---|---|---|---|
-| 0 | 374 | 0.01199 | 0.00999 |
-| 0 | 449 | 0.00999 | 0.00850 |
-| 0 | 1,000 | 0.00450 | 0.00412 |
-| 1 | 1,000 | 0.00683 | 0.00641 |
-| 3 | 1,000 | 0.01064 | 0.01042 |
-| 5 | 200 | 0.06879 | 0.08574 |
-| 0 | 5,000 | 0.00090 | 0.00088 |
-| 10 | 5,000 | 0.00435 | 0.00437 |
+| k | n | uniform | Beta(1, 300) | change |
+|---|---|---|---|---|
+| 10 | 50 | 0.38605 | 0.65167 | +68.8% |
+| 5 | 200 | 0.06879 | 0.08574 | +24.6% |
+| 0 | 374 | 0.01199 | 0.00999 | -16.6% |
+| 0 | 449 | 0.00999 | 0.00850 | -15.0% |
+| 0 | 1,000 | 0.00450 | 0.00412 | -8.6% |
+| 1 | 1,000 | 0.00683 | 0.00641 | -6.1% |
+| 3 | 1,000 | 0.01064 | 0.01042 | -2.1% |
+| 5 | 1,000 | 0.01402 | 0.01420 | +1.3% |
+| 0 | 5,000 | 0.00090 | 0.00088 | -2.1% |
+| 10 | 5,000 | 0.00435 | 0.00437 | +0.5% |
+| 15 | 5,000 | 0.00578 | 0.00586 | +1.3% |
 
 ## Checks
 

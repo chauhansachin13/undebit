@@ -10,17 +10,30 @@ tests/test_certify.py). Instead we use a one-sided beta-binomial mixture e-proce
         = B(a+k, b+n-k) I_eps(a+k, b+n-k) / ( B(a, b) I_eps(a, b) eps^k (1-eps)^(n-k) )
 
 Under H0 it is a non-negative supermartingale starting at 1, so by Ville's inequality
-P(E_n ever reaches 1/alpha) <= alpha, no matter how often we look. That holds for any mixing prior
-fixed in advance: (a, b) only decides where the test is quickest. The default a = b = 1 is uniform on
+P(E_n ever reaches 1/alpha) <= alpha, no matter how often we look. That holds for any mixing prior fixed
+before the first counted label (Howard, Ramdas, McAuliffe and Sekhon 2021, arXiv:1810.08240, Lemma 2);
+(a, b) only decides where the test is quickest (their Section 3.5). The default a = b = 1 is uniform on
 (0, eps). Beta(1, 3/eps), tuned to strata that run at about eps/3, needs 374 clean labels instead of 449
 at eps = 1%, alpha = 5%, and is slower when the true rate is close to eps.
 
 The mirror process (q over (eps, 1)) tests H0': error rate <= eps and is used to revoke autonomy.
 
-Both work on the counts since the last reset, so a long clean history hides a new, higher error rate.
-The drift alarm (esr_update, esr_statistic) is a mixture Shiryaev-Roberts e-detector fed by audit labels:
-it restarts its evidence at every label, so it reacts to a recent rise whatever the history, and it
-raises a false alarm only after c labels on average while the error rate stays within the budget.
+Both speak about the average error rate over the labels since the last reset, so a long clean history
+hides a new, higher rate. The drift alarm (esr_update, esr_statistic) is a mixture Shiryaev-Roberts
+e-detector fed by audit labels: it restarts its evidence at every label, so it reacts to a recent rise
+whatever the history. While each label's chance of being wrong, given the labels before it, is at most
+eps, false alarms come after at least c labels on average. Labels may depend on each other, but a run of
+wrong labels counts as a rise even if the overall rate is within the budget.
+
+What the callers must ensure for these promises to hold:
+- Whether a decision gets a label, and when that label is counted, must not depend on whether the decision
+  was right. So labels count in decision order up to the first unanswered one, and a case that a person
+  takes over needs a label too. If wrong decisions are answered later than correct ones, or lose their
+  label more often, certificates come too easily.
+- alpha is per attempt. Every reset (n = k = 0) starts a new attempt: eps, alpha, a and b are fixed before
+  its first label, and labels of decisions made before the reset stay out.
+- The drift alarm is fed only audits of autonomous decisions that were drawn at random, never labels of
+  cases picked for their risk or after a complaint.
 """
 
 from __future__ import annotations
@@ -77,7 +90,8 @@ def log_e_value_above(k: float, n: float, eps: float) -> float:
 def certified(k: int, n: int, eps: float, alpha: float, a: float = 1.0, b: float = 1.0) -> bool:
     """True when the evidence says the error rate is below eps (valid under continuous monitoring).
 
-    (a, b) is the mixing prior, Beta(a, b) truncated to (0, eps); the default is uniform."""
+    (a, b) is the mixing prior, Beta(a, b) truncated to (0, eps); the default is uniform. It must be fixed
+    before the first counted label: trying several priors on the same counts breaks the alpha promise."""
     return log_e_value(k, n, eps, a, b) >= math.log(1.0 / alpha)
 
 
@@ -93,9 +107,10 @@ def anytime_upper_bound(
     certified. certified(k, n, eps, alpha, a, b) <=> anytime_upper_bound(k, n, alpha, a, b) <= eps.
 
     (a, b) stay fixed while eps moves (the prior is truncated to (0, eps) for each eps). Up to
-    eps = (k + 1) / (n + 1) the e-value stays below e (so below 1/alpha for alpha < 1/e), so the bisection
-    starts there; above it the e-value crosses log(1/alpha) once (tests/test_certify.py checks this on
-    random (k, n) for the uniform and the tuned prior)."""
+    eps = (k + 1) / (n + 1) the e-value E stays below e (so below 1/alpha for alpha < 1/e), so the bisection
+    starts there. Above it E rises with eps for every prior with a <= 1 <= b (log E has slope at least
+    1 / (eps max(E, 1))), so it crosses 1/alpha once. tests/test_certify.py checks both on random (k, n)
+    for the uniform and the tuned prior."""
     if n == 0 or k >= n:
         return 1.0
     target = math.log(1.0 / alpha)
@@ -161,16 +176,20 @@ def esr_update(
 
     Why that is valid (Shin, Ramdas and Rinaldo 2023, "E-detectors: a nonparametric framework for
     sequential change detection", numbering of arXiv:2203.03532v4):
-    - While the error rate p stays within the budget (p <= eps),
-      E[L] = p q/eps + (1 - p)(1 - q)/(1 - eps) <= 1, with equality at p = eps. Only this conditional
-      mean is used, so p may vary from label to label as long as it stays within the budget.
+    - Let p be the chance that this label is wrong given all earlier labels (as in their Section 5.1).
+      While p <= eps, E[L | earlier labels] = p q/eps + (1 - p)(1 - q)/(1 - eps) <= 1, with equality at
+      p = eps. So p may change from label to label and labels may depend on each other, as long as p stays
+      at or below eps. A low overall rate is not enough: wrong labels that come in runs have p above eps.
     - So each recursion is an SR e-detector (Definition 2.11, equation 13): E[M_T] <= E[T] for every
       stopping time T. The equal-weight mixture of e-detectors is again one (Proposition 2.3), and
       stopping the first time it reaches c gives an average run length to a false alarm of at least c
       labels (Theorem 2.4 with 1/alpha = c; the mixtures are Section 3).
+    - Independent labels at p = eps are the worst case: a wrong label in place of a correct one never
+      lowers the statistic.
     - With all-correct labels each value settles at dn / (1 - dn): at eps = 1% the statistic settles at
       45.06 (98.0, 48.5, 23.75 and 10.0). From there 2 wrong labels in a row give 645 (no alarm at
-      c = 2,000) and 3 give 4,095 (alarm).
+      c = 2,000) and 3 give 4,095 (alarm). The settled value grows like 0.465/eps, so c has to grow as
+      eps shrinks: c = 20/eps is 2,000 at eps = 1%.
     """
     up, dn = esr_factors(eps, multipliers)
     factors = up if wrong else dn
@@ -179,7 +198,8 @@ def esr_update(
 
 
 def esr_statistic(state: Sequence[float]) -> float:
-    """The drift alarm's value: the mean of the per-alternative e-SR values (see esr_update)."""
+    """The drift alarm's value: the mean of the per-alternative e-SR values (see esr_update). Not their
+    maximum, which is not an e-detector in general (Remark 3.1 of the paper)."""
     if not state:
         raise ValueError("empty detector state")
     return sum(state) / len(state)

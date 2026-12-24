@@ -2,17 +2,24 @@
 
     python -m undebit.evals.drift_bench [--streams 2000] [--seed 20261221] [--out reports/drift-bench.md] [--quick]
 
+--quick runs small sizes (rough numbers, seconds) and prints the report unless --out is given.
+
 A stream is one stratum's labels in decision order, each wrong with probability p, independently. At the
 10% audit rate one label stands for about 10 autonomous decisions.
 
 1. Delay. A certified stratum has n0 correct labels since its last reset, then its error rate jumps to
    p1. Labels from the jump until autonomy stops, under
-   - today's rules: certified() turns false or should_revoke() fires, on the counts since the reset;
+   - today's rules: certified() turns false or should_revoke() fires, on the counts since the reset. The
+     app's third rule, zero tolerance, is left out: one audited wrong payout stops autonomy at once, so
+     these numbers are for strata whose decisions move no money;
    - the drift alarm alone: esr_statistic reaches c. The detector starts when the stratum is certified,
      so at the jump it has seen n0 - decisions_needed(0) correct labels;
    - both together: whichever stops autonomy first.
+   A history without errors is the slowest case for today's rules, so the jump is also run after histories
+   with errors at HISTORY_RATE, for the streams that hold the certificate when it comes.
 2. False alarms. No change: labels until the drift alarm first fires, at error rates within the budget.
-3. Average run length at p = eps, the worst case within the budget: it must be at least c.
+3. Average run length for independent labels at p = eps, the worst case within the budget: it must be at
+   least c.
 4. The certificate's mixing prior, uniform against Beta(1, 3/eps) truncated to (0, eps): labels needed
    (decisions_needed), labels to the first certification and false certification at exactly eps under
    continuous monitoring, and the displayed upper bound.
@@ -27,6 +34,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import textwrap
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -59,13 +67,19 @@ THRESHOLDS = (1000.0, 2000.0, 5000.0)  # c, in labels (ascending)
 PROPOSED_C = 2000.0
 JUMP_RATES = (0.02, 0.03, 0.05)
 HISTORIES = (500, 2000, 5000, 20000)
+HISTORY_RATE = 0.003  # errors in a history: about eps/3, the rate the tuned prior is meant for
+ERROR_HISTORIES = (2000, 5000, 20000)  # after 500 labels a certificate allows no error yet
+HEALTHY_WITHIN = (200, 1000)  # labels, for the chance that today's rules stop a healthy stratum
+EXAMPLE = (0.03, 5000)  # the jump and history that the report spells out in decisions
 QUIET_RATES = (0.003, 0.005, 0.007, 0.010)
 CERT_RATES = (0.0, 0.001, 0.002, 0.003, 0.005, 0.007)
 PRIOR_B = (100.0, 200.0, 300.0, 500.0)
-BOUND_POINTS = ((0, 374), (0, 449), (0, 1000), (1, 1000), (3, 1000), (5, 200), (0, 5000), (10, 5000))
+BOUND_KS = {50: (10,), 200: (5,), 374: (0,), 449: (0,), 1000: (0, 1, 3, 5), 5000: (0, 10, 15)}  # n: k
+BREAK_EVEN_N = (200, 1000, 5000)
 SETTLED_AFTER = 10_000  # correct labels after which the detector state no longer changes
 YOUNG = 1_000  # fewer correct labels than this since certification: the detector has not settled
 CHUNK = 500  # streams per batch in the certification Monte Carlo (memory)
+HISTORY_CHUNK = 2_000  # the same for the histories with errors
 
 
 @dataclass(frozen=True)
@@ -77,14 +91,15 @@ class Sizes:
     arl_horizon: int
     cert_streams: int  # certification Monte Carlo
     cert_horizon: int
+    histories: int  # histories with errors for each n0, before those without a certificate are dropped
 
     @classmethod
     def make(cls, streams: int | None, quick: bool) -> Sizes:
         if quick:
             s = streams or 200
-            return cls(s, 1_500, s, 5_000, 20_000, 10 * s, 3_000)
+            return cls(s, 1_500, s, 5_000, 20_000, 10 * s, 3_000, s)
         s = streams or 2_000
-        return cls(s, 8_000, s, 100_000, 100_000, 10 * s, 20_000)
+        return cls(s, 8_000, s, 100_000, 100_000, 10 * s, 20_000, 5 * s)
 
 
 # Today's rules: k-curves from certify's closed forms
@@ -150,6 +165,14 @@ def revoke_kmin(n_max: int, eps: float, alpha: float) -> np.ndarray:
     The mirror e-value rises with k at fixed n, so the same bisection applies."""
     target = math.log(1.0 / alpha)
     return _bisect_k(n_max, lambda k, n: log_e_above(k, n, eps) >= target, accepts_small=False)
+
+
+def clean_labels_needed(eps: float, alpha: float) -> int:
+    """decisions_needed(0), today's (uniform) certificate."""
+    needed = decisions_needed(0, eps, alpha)
+    if needed is None:
+        raise ValueError(f"no certificate is within reach at eps = {eps}, alpha = {alpha}")
+    return needed
 
 
 def _sample_n(rng: np.random.Generator, n_max: int, samples: int) -> list[int]:
@@ -291,12 +314,22 @@ class DelayRow:
     settled: dict[float, np.ndarray] = field(default_factory=dict)  # same streams, detector settled
 
 
+def today_stops(
+    wrong: np.ndarray, n0: int, k0: int | np.ndarray, kmax: np.ndarray, kmin: np.ndarray
+) -> np.ndarray:
+    """Labels until today's rules stop autonomy: certified() turns false or should_revoke() fires. wrong
+    holds the time-major labels after the jump; k0 is the number of wrong ones among the n0 before it."""
+    k = k0 + np.cumsum(wrong, axis=0, dtype=np.int32)
+    n = n0 + np.arange(1, len(wrong) + 1)
+    return first_true((k > kmax[n][:, None]) | (k >= kmin[n][:, None]), len(wrong) + 1)
+
+
 def run_delay(
     rng: np.random.Generator, sizes: Sizes, kmax: np.ndarray, kmin: np.ndarray, eps: float, alpha: float
 ) -> list[DelayRow]:
     up, dn = (np.asarray(x) for x in esr_factors(eps))
-    n_cert = decisions_needed(0, eps, alpha)
-    if n_cert is None or min(HISTORIES) <= n_cert:
+    n_cert = clean_labels_needed(eps, alpha)
+    if min(HISTORIES) <= n_cert:
         raise ValueError("every history must hold a certificate before the jump")
     settled = np.asarray(detector_after_correct_labels(SETTLED_AFTER, eps))
     never = sizes.post + 1
@@ -304,16 +337,13 @@ def run_delay(
     for p1 in JUMP_RATES:
         for n0 in HISTORIES:
             wrong = rng.random((sizes.post, sizes.streams)) < p1
-            k = np.cumsum(wrong, axis=0, dtype=np.int32)
-            n = n0 + np.arange(1, sizes.post + 1)
-            stopped = (k > kmax[n][:, None]) | (k >= kmin[n][:, None])
             start = detector_after_correct_labels(n0 - n_cert, eps)
             alarms = first_alarms(np.tile(start, (sizes.streams, 1)), [wrong], up, dn, THRESHOLDS, never)
             row = DelayRow(
                 p1,
                 n0,
                 esr_statistic(start),
-                first_true(stopped, never),
+                today_stops(wrong, n0, 0, kmax, kmin),
                 dict(zip(THRESHOLDS, alarms, strict=True)),
             )
             if n0 - n_cert < YOUNG:  # also run a settled detector on the same labels
@@ -321,6 +351,83 @@ def run_delay(
                 row.settled = dict(zip(THRESHOLDS, again, strict=True))
             rows.append(row)
     return rows
+
+
+@dataclass
+class ErrorHistoryRow:
+    p1: float
+    n0: int
+    today: np.ndarray
+    esr: np.ndarray  # the drift alarm at PROPOSED_C
+
+
+def certified_histories(
+    rng: np.random.Generator, p: float, streams: int, n0: int, kmax: np.ndarray, eps: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The n0 labels since a reset, wrong with probability p, for many streams. A lost certificate keeps the
+    counts, so it can be earned back; the detector starts from zeros each time it is earned and sees the
+    labels after that one. Returns the number of wrong labels and the detector's state, for the streams that
+    hold the certificate after label n0 and raised no drift alarm (PROPOSED_C) on the way."""
+    up, dn = (np.asarray(x) for x in esr_factors(eps))
+    k = np.zeros(streams, dtype=np.int32)
+    held, quiet = np.zeros(streams, dtype=bool), np.ones(streams, dtype=bool)
+    state = np.zeros((streams, len(up)))
+    n = 0
+    for block in label_blocks(rng, p, streams, n0):
+        for wrong in block:
+            n += 1
+            k += wrong
+            holds = k <= kmax[n]
+            state = np.where((held & holds)[:, None], esr_step(state, wrong, up, dn), 0.0)
+            held = holds
+            quiet &= esr_stat(state) < PROPOSED_C
+    keep = held & quiet
+    return k[keep], state[keep]
+
+
+def run_delay_with_errors(
+    rng: np.random.Generator, sizes: Sizes, kmax: np.ndarray, kmin: np.ndarray, eps: float
+) -> list[ErrorHistoryRow]:
+    """The jump again, after histories with errors at HISTORY_RATE (the same histories for every p1)."""
+    up, dn = (np.asarray(x) for x in esr_factors(eps))
+    parts: dict[tuple[float, int], list[tuple[np.ndarray, np.ndarray]]] = {
+        (p1, n0): [] for p1 in JUMP_RATES for n0 in ERROR_HISTORIES
+    }
+    for n0 in ERROR_HISTORIES:
+        for start in range(0, sizes.histories, HISTORY_CHUNK):
+            count = min(HISTORY_CHUNK, sizes.histories - start)
+            k0, state = certified_histories(rng, HISTORY_RATE, count, n0, kmax, eps)
+            for p1 in JUMP_RATES:
+                wrong = rng.random((sizes.post, len(k0))) < p1
+                alarm = first_alarms(state, [wrong], up, dn, (PROPOSED_C,), sizes.post + 1)[0]
+                parts[p1, n0].append((today_stops(wrong, n0, k0, kmax, kmin), alarm))
+    return [
+        ErrorHistoryRow(p1, n0, *(np.concatenate(column) for column in zip(*rows, strict=True)))
+        for (p1, n0), rows in parts.items()
+    ]
+
+
+def today_stop_chance(p: float, n0: int, horizon: int, kmax: np.ndarray, kmin: np.ndarray) -> np.ndarray:
+    """The exact chance that today's rules have stopped autonomy within 1, 2, ..., horizon labels after n0
+    correct ones, at a constant error rate p (dynamic programming over the number of wrong labels)."""
+    limit = np.minimum(kmax, kmin - 1)[n0 + 1 : n0 + horizon + 1]  # autonomy goes on while k <= limit
+    going = np.zeros(int(limit.max()) + 2)  # going[k]: the chance of k wrong labels with autonomy still on
+    going[0] = 1.0
+    stopped = np.empty(horizon)
+    for i, most in enumerate(limit):
+        going[1:] = (1 - p) * going[1:] + p * going[:-1]
+        going[0] *= 1 - p
+        going[most + 1 :] = 0.0
+        stopped[i] = 1.0 - going.sum()
+    return stopped
+
+
+def tuned_is_tighter_up_to(n: int) -> int:
+    """The largest number of wrong labels among n for which the tuned prior's displayed bound is the lower."""
+    k = 0
+    while anytime_upper_bound(k + 1, n, ALPHA, *TUNED) < anytime_upper_bound(k + 1, n, ALPHA):
+        k += 1
+    return k
 
 
 def run_quiet(
@@ -363,18 +470,21 @@ class Results:
     checks: dict[str, int] = field(default_factory=dict)
     settled_state: list[float] = field(default_factory=list)
     delay: list[DelayRow] = field(default_factory=list)
+    delay_with_errors: list[ErrorHistoryRow] = field(default_factory=list)
+    healthy_stops: dict[int, float] = field(default_factory=dict)  # labels -> chance, at HISTORY_RATE
     quiet: dict[float, dict[float, np.ndarray]] = field(default_factory=dict)
     arl: dict[float, np.ndarray] = field(default_factory=dict)
     cert: dict[float, dict[str, np.ndarray]] = field(default_factory=dict)
     needed: dict[str, list[int | None]] = field(default_factory=dict)
     bounds: list[tuple[int, int, float, float]] = field(default_factory=list)
+    break_even: dict[int, int] = field(default_factory=dict)  # n -> tuned_is_tighter_up_to(n)
 
 
 def run(sizes: Sizes, seed: int, quick: bool = False, log: Callable[[str], None] = print) -> Results:
     began = time.perf_counter()
     res = Results(sizes, seed, quick)
-    checks, delay, quiet, arl, cert = (
-        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(5)
+    checks, delay, quiet, arl, cert, errors = (
+        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(6)
     )
 
     log("k-curves for today's rules and the certificate priors ...")
@@ -390,6 +500,10 @@ def run(sizes: Sizes, seed: int, quick: bool = False, log: Callable[[str], None]
 
     log(f"delay after a jump: {len(JUMP_RATES) * len(HISTORIES)} settings x {sizes.streams} streams ...")
     res.delay = run_delay(delay, sizes, kmax, kmin, EPS, ALPHA)
+    log(f"the same after histories with {_pct(HISTORY_RATE)} errors ...")
+    res.delay_with_errors = run_delay_with_errors(errors, sizes, kmax, kmin, EPS)
+    stops = today_stop_chance(HISTORY_RATE, clean_labels_needed(EPS, ALPHA), max(HEALTHY_WITHIN), kmax, kmin)
+    res.healthy_stops = {h: float(stops[h - 1]) for h in HEALTHY_WITHIN}
     log(
         f"false alarms: {len(QUIET_RATES)} rates x {sizes.quiet_streams} streams x {sizes.quiet_horizon} labels ..."
     )
@@ -405,8 +519,10 @@ def run(sizes: Sizes, seed: int, quick: bool = False, log: Callable[[str], None]
         res.needed[f"Beta(1, {b:g})"] = [decisions_needed(k, EPS, ALPHA, 1.0, b) for k in range(6)]
     res.bounds = [
         (k, n, anytime_upper_bound(k, n, ALPHA), anytime_upper_bound(k, n, ALPHA, *TUNED))
-        for k, n in BOUND_POINTS
+        for n, ks in BOUND_KS.items()
+        for k in ks
     ]
+    res.break_even = {n: tuned_is_tighter_up_to(n) for n in BREAK_EVEN_N}
     res.seconds = time.perf_counter() - began
     return res
 
@@ -443,10 +559,42 @@ def _pct(p: float) -> str:
     return f"{100 * p:g}%"
 
 
+def _words(items: Sequence[object]) -> str:
+    """'2%, 3% and 5%'"""
+    return ", ".join(str(x) for x in items[:-1]) + f" and {items[-1]}"
+
+
+def _wrap(text: str, bullet: bool = False) -> list[str]:
+    """One paragraph (or list item) of the report as lines; 'c = 2,000' is never split."""
+    first, rest = ("- ", "  ") if bullet else ("", "")
+    lines = textwrap.wrap(
+        text.replace(" = ", "\0=\0"),
+        105,
+        initial_indent=first,
+        subsequent_indent=rest,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    return [line.replace("\0", " ") for line in lines]
+
+
+def _in_decisions(labels: np.ndarray, p1: float, never: int) -> str:
+    """The median delay in labels, and the autonomous decisions it stands for at the audit rate."""
+    median = math.floor(np.median(labels))
+    if median >= never:
+        return f"more than {never - 1:,} labels"
+    decisions = median / AUDIT_RATE
+    return (
+        f"{median:,} labels, about {decisions:,.0f} decisions of which about {decisions * p1:,.0f} are wrong"
+    )
+
+
 def render(res: Results) -> str:
     s = res.sizes
     c_cols = [f"{c:,.0f}" for c in THRESHOLDS]
-    n_cert = decisions_needed(0, EPS, ALPHA)
+    n_cert = clean_labels_needed(EPS, ALPHA)
+    # the median number of audits up to and including the first wrong one
+    zero_tolerance = [math.ceil(math.log(0.5) / math.log1p(-p)) for p in JUMP_RATES]
     alts = ", ".join(f"{m:g}" for m in DRIFT_MULTIPLIERS)
     args = f"--streams {s.streams} --seed {res.seed}" + (" --quick" if res.quick else "")
     out = [
@@ -472,8 +620,15 @@ def render(res: Results) -> str:
         "",
         "A certified stratum has n0 correct labels since its last reset; then its error rate jumps to p1",
         f"({s.streams:,} streams per row, the same streams in every column; {s.post:,} labels after the jump).",
-        "- Today's rules stop autonomy when certified() turns false or should_revoke() fires, on the counts",
-        "  since the reset.",
+        *_wrap(
+            "Today's rules stop autonomy when certified() turns false or should_revoke() fires, on the counts "
+            "since the reset. The app's third rule, zero tolerance, is left out: where a decision moves money, "
+            "one audited wrong payout stops autonomy at once, whatever the history (after a median of "
+            f"{_words(zero_tolerance)} labels at {_words([_pct(p) for p in JUMP_RATES])}), and the drift alarm "
+            "adds nothing. So these numbers are for strata whose decisions move no money: waiting for an "
+            "automatic reversal, or closing a case.",
+            bullet=True,
+        ),
         "- The drift alarm (e-SR) stops it when its statistic reaches c. It starts when the stratum is certified,",
         f"  so at the jump it has seen n0 - {n_cert} correct labels.",
         "- Today + e-SR: whichever fires first (the proposal keeps today's rules).",
@@ -529,20 +684,41 @@ def render(res: Results) -> str:
                 cells += [_median_p90(row.esr[c], never), _median_p90(row.settled[c], never)]
             out.append(f"| {_pct(row.p1)} | " + " | ".join(cells) + " |")
 
-    example = next((r for r in res.delay if r.p1 == 0.03 and r.n0 == 5000), None)
-    if example is not None:
-        today = float(np.median(example.today))
-        both = float(np.median(np.minimum(example.today, example.esr[PROPOSED_C])))
-        per = 1 / AUDIT_RATE
-        if today < never and both < never:
-            out += [
-                "",
-                "In decisions: at p1 = 3% after a 5,000-label history, today's rules stop autonomy after a median",
-                f"of {today:,.0f} labels, about {today * per:,.0f} autonomous decisions of which about "
-                f"{today * per * 0.03:,.0f} are wrong; with the drift alarm at c = {PROPOSED_C:,.0f}, after "
-                f"{both:,.0f} labels, about {both * per:,.0f} decisions of which about {both * per * 0.03:,.0f} "
-                "are wrong.",
-            ]
+    out += [
+        "",
+        *_wrap(
+            "A history with errors. A history without a single wrong label, as above, is the slowest case for "
+            "today's rules, because every wrong label uses up part of the room that the certificate leaves. "
+            f"Here the history has errors at {_pct(HISTORY_RATE)}, about eps/3. Of {s.histories:,} histories per "
+            "n0, the table keeps those that hold the certificate at the jump and raised no drift alarm at "
+            f"c = {PROPOSED_C:,.0f} on the way. Before label "
+            f"{res.needed['uniform'][1]:,} the certificate allows no wrong label at all, so the table above "
+            f"covers n0 = {min(HISTORIES):,}. Cell: median labels until autonomy stops [95% interval]."
+        ),
+        "",
+        f"| p1 | n0 | histories kept | today's rules | e-SR c = {PROPOSED_C:,.0f} | today + e-SR c = {PROPOSED_C:,.0f} |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in res.delay_with_errors:
+        cells = [_median_with_interval(x, never) for x in (r.today, r.esr, np.minimum(r.today, r.esr))]
+        out.append(f"| {_pct(r.p1)} | {r.n0:,} | {len(r.today):,} | " + " | ".join(cells) + " |")
+
+    p1, n0 = EXAMPLE
+    clean = next(r for r in res.delay if (r.p1, r.n0) == EXAMPLE)
+    mixed = next(r for r in res.delay_with_errors if (r.p1, r.n0) == EXAMPLE)
+    out += [
+        "",
+        f"In autonomous decisions, for a jump to {_pct(p1)} in a stratum whose decisions move no money (medians):",
+    ]
+    for history, today, alarm in (
+        (f"{n0:,} correct labels", clean.today, clean.esr[PROPOSED_C]),
+        (f"{n0:,} labels with {_pct(HISTORY_RATE)} errors", mixed.today, mixed.esr),
+    ):
+        out += _wrap(
+            f"After {history}: today's rules stop autonomy after {_in_decisions(today, p1, never)}. With the "
+            f"drift alarm at c = {PROPOSED_C:,.0f} as well: {_in_decisions(np.minimum(today, alarm), p1, never)}.",
+            bullet=True,
+        )
 
     q_never = s.quiet_horizon + 1
     out += [
@@ -563,16 +739,32 @@ def render(res: Results) -> str:
             for p in QUIET_RATES
         ]
         out.append(f"| {c:,.0f} | " + " | ".join(cells) + " |")
+    chances = _words([f"within {h:,} labels with chance {c:.0%}" for h, c in res.healthy_stops.items()])
+    out += [
+        "",
+        *_wrap(
+            "The table counts the drift alarm only. Today's rules also stop healthy strata: one that is certified "
+            f"after {n_cert} correct labels and then runs at {_pct(HISTORY_RATE)} loses its certificate {chances} "
+            "(exact). It keeps its counts, so it can earn the certificate back."
+        ),
+    ]
 
     a_never = s.arl_horizon + 1
     out += [
         "",
         "## 3. Average run length at p = eps",
         "",
-        "While the error rate stays within the budget, the mean number of labels to a false alarm is at least c",
-        "(Shin, Ramdas and Rinaldo 2023, Theorem 2.4); p = eps is the worst case. "
-        f"{s.streams:,} streams, cut at {s.arl_horizon:,} labels",
-        "(a cut run counts as the horizon, so the mean is a lower bound).",
+        *_wrap(
+            "While each label's chance of being wrong, given the labels before it, is at most eps, the mean number "
+            "of labels to a false alarm is at least c (Shin, Ramdas and Rinaldo 2023, Theorem 2.4). Independent "
+            "labels at p = eps, simulated here, are the worst case. Labels may depend on each other, but wrong "
+            "labels that come in runs break the condition even if the overall rate is within the budget: once the "
+            f"detector has settled, three in a row raise the alarm at c = {PROPOSED_C:,.0f} (see the checks at the "
+            "end)."
+        ),
+        "",
+        f"{s.streams:,} streams, cut at {s.arl_horizon:,} labels (a cut run counts as the horizon, so the mean is a "
+        "lower bound).",
         "",
         "| c | mean labels to the first alarm [95% interval] | median | runs cut at the horizon | mean >= c |",
         "|---|---|---|---|---|",
@@ -591,10 +783,14 @@ def render(res: Results) -> str:
         "",
         "## 4. The certificate's mixing prior",
         "",
-        f"Today's uniform prior on (0, eps) against Beta({a_t:g}, {b_t:g}) = Beta(1, 3/eps) truncated to (0, eps),",
-        "tuned to strata that run at about eps/3.",
+        *_wrap(
+            f"Today's uniform prior on (0, eps) against Beta({a_t:g}, {b_t:g}) = Beta(1, 3/eps) truncated to "
+            f"(0, eps), tuned to strata that run at about eps/3. The {_pct(ALPHA)} guarantee holds for any prior "
+            "fixed before the first counted label (Howard, Ramdas, McAuliffe and Sekhon 2021, arXiv:1810.08240, "
+            "Lemma 2). So b = 3/eps comes from the design target, never from a stratum's own labels."
+        ),
         "",
-        "### Clean labels needed (decisions_needed)",
+        "### Labels needed (decisions_needed)",
         "",
         "Labels needed to certify with k wrong among them.",
         "",
@@ -636,12 +832,16 @@ def render(res: Results) -> str:
         "",
         "### Displayed bound",
         "",
-        f"anytime_upper_bound at alpha = {_pct(ALPHA)}: tighter for clean strata, looser for strata with errors.",
+        *_wrap(
+            f"anytime_upper_bound at alpha = {_pct(ALPHA)}. The tuned prior's bound is tighter for strata with no or "
+            f"few errors (up to {_words([f'{k} in {n:,}' for n, k in res.break_even.items()])} labels) and looser "
+            "beyond that, most of all for young strata with many errors."
+        ),
         "",
-        f"| k | n | uniform | Beta(1, {b_t:g}) |",
-        "|---|---|---|---|",
+        f"| k | n | uniform | Beta(1, {b_t:g}) | change |",
+        "|---|---|---|---|---|",
     ]
-    out += [f"| {k} | {n:,} | {u:.5f} | {t:.5f} |" for k, n, u, t in res.bounds]
+    out += [f"| {k} | {n:,} | {u:.5f} | {t:.5f} | {t / u - 1:+.1%} |" for k, n, u, t in res.bounds]
 
     settled = ", ".join(f"{x:.2f}" for x in res.settled_state)
     two = esr_update(esr_update(res.settled_state, True, EPS), True, EPS)
@@ -673,10 +873,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=None,
         help="streams for the delay table, the false-alarm table and the average run length (default 2000, "
-        "200 with --quick); the certification table uses ten times as many",
+        "200 with --quick); the certification table uses ten times as many and, without --quick, the histories "
+        "with errors five times as many",
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"default {DEFAULT_OUT}")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help=f"default {DEFAULT_OUT}; with --quick the report is printed instead, unless --out is given",
+    )
     parser.add_argument(
         "--quick", action="store_true", help="small sizes, for tests (seconds, rough numbers)"
     )
@@ -685,9 +891,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--streams must be at least 20")
     sizes = Sizes.make(args.streams, args.quick)
     res = run(sizes, args.seed, args.quick, log=lambda line: print(line, file=sys.stderr, flush=True))
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(render(res))
-    print(f"wrote {args.out} in {res.seconds:.0f} s")
+    out = args.out or (None if args.quick else DEFAULT_OUT)
+    if out is None:  # rough numbers must not replace the published report
+        print(render(res))
+        return 0
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render(res), encoding="utf-8")
+    print(f"wrote {out} in {res.seconds:.0f} s")
     return 0
 
 
