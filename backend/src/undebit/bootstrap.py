@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from undebit import __version__, ledger
 from undebit.agent.graph import approval_payload, build_graph
 from undebit.agent.runner import CaseNotWaiting, CaseRunner
+from undebit.agent.version import agent_version
 from undebit.autonomy.audits import decide_audit
 from undebit.channels.slack import (
     DecisionResult,
@@ -219,6 +220,7 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
     await events.start()
     tracing = Tracing(release=__version__, environment=settings.env)
     llm, llm_label = make_chat_model(settings)
+    version = agent_version(settings, llm_label)
     intent = await asyncio.to_thread(
         load_or_train,
         settings.data_dir / "banking77",
@@ -230,6 +232,11 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
         delta=settings.threshold_delta,
     )
     risk = RiskModel.load_latest(settings.model_dir)
+    seen = (risk.meta.get("agent_versions") or {}) if risk else {}
+    if seen and version not in seen:
+        # Not a reason to stop: a new agent has too few wrong answers to train a model of its own, and its fresh
+        # certificates already make a person decide until it has earned them.
+        log.warning("risk_model.other_agent_version", agent_version=version, trained_on=sorted(seen))
     if risk is None and settings.require_risk_model:
         log.warning(
             "risk_model.missing", effect="every decision needs a person until `undebit train-risk` has run"
@@ -256,6 +263,7 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
         llm=llm,
         llm_label=llm_label,
         risk=risk,
+        agent_version=version,
         publish=events.publish,
         notify_approval=notifier,
     )
@@ -305,6 +313,7 @@ async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_
     log.info(
         "undebit.started",
         llm=llm_label,
+        agent_version=version,
         sim_clock=settings.sim_clock,
         redis=redis is not None,
         slack=app.slack is not None,

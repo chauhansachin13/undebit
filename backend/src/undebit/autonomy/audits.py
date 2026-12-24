@@ -1,8 +1,9 @@
 """Post-hoc audits of autonomous decisions.
 
-A random share of AUTO decisions (settings.audit_rate) gets an audit request. Audit labels are the only
-unbiased evidence about autonomous behaviour, so they feed the stratum counters; one audited wrong payout
-revokes the stratum at once.
+A random share of AUTO decisions (settings.audit_rate) gets an audit request, drawn when the decision is made and
+independently of what is in it. Audit answers are the only unbiased evidence about autonomous behaviour, so they feed
+the stratum counters and, in decision order, the drift alarm (autonomy/strata.py); one audited wrong payout revokes
+the stratum at once.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ async def decide_audit(
                 alpha=deps.settings.autonomy_alpha,
                 note=note,
                 features=proposal.features,
+                prior=deps.settings.certificate_prior(),
+                drift_threshold=deps.settings.drift_threshold(),
             )
         await add_event(
             s, approval.case_id, "audit", f"human:{by}", now, text=note, data={"correct": correct, **change}

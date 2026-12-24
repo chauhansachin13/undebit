@@ -107,6 +107,7 @@ details.model-text summary { cursor: pointer; color: var(--muted); }
 
 .banner { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; }
 .banner.bad { background: var(--bad-bg); color: var(--bad); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
 .banner.good { background: var(--good-bg); color: var(--good); }
 .empty { color: var(--muted); padding: 28px; text-align: center; }
 

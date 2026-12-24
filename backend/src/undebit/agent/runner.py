@@ -53,7 +53,12 @@ class CaseRunner:
             "metadata": {
                 "case_reference": case.reference,
                 "langfuse_session_id": case.reference,
-                "langfuse_tags": [f"channel:{case.channel}", f"llm:{self.deps.llm_label}"],
+                "langfuse_tags": [
+                    f"channel:{case.channel}",
+                    f"llm:{self.deps.llm_label}",
+                    *([f"agent:{self.deps.agent_version}"] if self.deps.agent_version else []),
+                ],
+                "agent_version": self.deps.agent_version,
             },
             "run_name": f"case {case.reference}",
         }

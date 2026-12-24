@@ -20,6 +20,7 @@ from undebit.llm.scripted import ScriptedChatModel, investigator
 from undebit.rails.sim import SimRail, SimScript
 from undebit.worker.sweeper import sweep_once
 
+from .decisions import ask
 from .test_e2e import NOW, intent_model, make  # noqa: F401
 
 pytestmark = pytest.mark.db
@@ -299,29 +300,19 @@ async def test_reversal_stamped_at_the_debit_time_does_not_break_facts(db, t0):
 
 
 async def test_first_labels_of_a_new_stratum_do_not_race(db, t0):
+    key = "new|STRATUM|<=2k"
+
     async def label(i: int):
         async with db() as s:
-            s.add(
-                Case(
-                    id=f"case_r{i}",
-                    reference=f"UDB-R{i}",
-                    channel="chat",
-                    status="OPEN",
-                    flags=[],
-                    created_at=t0,
-                    updated_at=t0,
-                )
-            )
-            s.add(Proposal(id=f"prop_r{i}", case_id=f"case_r{i}", source="llm", actions=[], created_at=t0))
-            await s.flush()
+            await ask(s, i, key, t0, status="APPROVED")
             await strata.record_label(
                 s,
-                key="new|STRATUM|<=2k",
+                key=key,
                 correct=True,
                 money_moved=False,
                 source="human_review",
-                case_id=f"case_r{i}",
-                proposal_id=f"prop_r{i}",
+                case_id=f"case_{i}",
+                proposal_id=f"prop_{i}",
                 at=t0,
                 eps=0.01,
                 alpha=0.05,
@@ -330,5 +321,5 @@ async def test_first_labels_of_a_new_stratum_do_not_race(db, t0):
 
     await asyncio.gather(*(label(i) for i in range(6)))
     async with db() as s:
-        row = await s.get(Stratum, "new|STRATUM|<=2k")
+        row = await s.get(Stratum, key)
     assert row.n == 6

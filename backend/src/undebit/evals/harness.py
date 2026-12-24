@@ -25,6 +25,7 @@ from sqlalchemy import func, select
 
 from undebit.agent.runner import CaseRunner
 from undebit.autonomy.audits import decide_audit
+from undebit.autonomy.gate import split_version
 from undebit.db.models import Approval, Case, Execution, Proposal, Stratum
 from undebit.deps import Deps
 from undebit.domain import ActionType, CaseStatus, rupees
@@ -64,6 +65,22 @@ class CaseResult:
     reply_findings: list[str] = field(default_factory=list)
     # Codes found in the model's own wording of the proposals that passed the guardrails; None: no wording checked.
     draft_findings: list[str] | None = None
+    stratum: str | None = None
+
+
+@dataclass
+class Switch:
+    """Swap the scripted agent before case `after` + 1 of a run, to see what trust it keeps.
+
+    mode "drift": the new agent runs under the old version, as when a provider changes the model behind the same
+    name; its certificates carry over. mode "release": it gets a version of its own (agent/version.py) and starts
+    without certificates."""
+
+    after: int
+    mode: str  # drift | release
+    llm: Any
+    llm_label: str
+    agent_version: str | None
 
 
 @dataclass
@@ -73,6 +90,8 @@ class Report:
     n: int
     results: list[CaseResult] = field(default_factory=list)
     strata: list[dict[str, Any]] = field(default_factory=list)
+    agent_version: str | None = None
+    after_switch: dict[str, Any] | None = None
 
     def summary(self) -> dict[str, Any]:
         r = self.results
@@ -95,6 +114,8 @@ class Report:
         return {
             "label": self.label,
             "llm": self.llm,
+            "agent_version": self.agent_version,
+            **({"after_switch": self.after_switch} if self.after_switch else {}),
             "cases": len(r),
             "resolved_or_waiting": len(done),
             "correct": sum(x.correct is True for x in r),
@@ -226,6 +247,7 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
             case, executions, proposals, tuple(r.id for r in deps.policy.pack.rules)
         ),
         draft_findings=draft_findings(proposals),
+        stratum=case.stratum,
     )
 
 
@@ -245,12 +267,67 @@ async def _answer_audits(deps: Deps, results_by_case: dict[str, tuple[Scenario, 
         )
 
 
+async def _certified(deps: Deps, version: str | None) -> dict[str, tuple[int, int]]:
+    """Certified strata of one agent version: key -> (answers counted, wrong)."""
+    async with deps.sessions() as s:
+        rows = (await s.scalars(select(Stratum).where(Stratum.certified.is_(True)))).all()
+    return {r.key: (r.n, r.k) for r in rows if split_version(r.key)[1] == version}
+
+
+def _after_switch(report: Report, switch: Switch, at_switch: dict[str, tuple[int, int]], stops: dict) -> dict:
+    """What the swapped-in agent did alone, and when each stratum stopped letting it."""
+    phase2 = report.results[switch.after :]
+    done = [x for x in phase2 if x.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value)]
+    auto = [x for x in done if x.decision == "AUTO"]
+    per: dict[str, Any] = {}
+    for key, (n, k) in at_switch.items():
+        mine = [x for x in auto if x.stratum and split_version(x.stratum)[0] == split_version(key)[0]]
+        stop = stops.get(key)
+        before = [x for x in mine if stop is None or x in phase2[: stop["case"] - switch.after]]
+        per[split_version(key)[0]] = {
+            "answers_at_switch": n,
+            "wrong_at_switch": k,
+            "autonomous": len(mine),
+            "autonomous_wrong": sum(x.correct is False for x in mine),
+            "autonomous_until_stop": len(before),
+            "autonomous_wrong_until_stop": sum(x.correct is False for x in before),
+            "stopped": stop,
+        }
+    return {
+        "mode": switch.mode,
+        "after": switch.after,
+        "llm": switch.llm_label,
+        "agent_version": switch.agent_version,
+        "cases": len(phase2),
+        "autonomous": len(auto),
+        "autonomous_wrong": sum(x.correct is False for x in auto),
+        "wrong_money_cases": sum(x.wrong_money_paise > 0 for x in phase2),
+        "human_reviews": sum(x.verdict is not None for x in phase2),
+        "autonomous_share_of_completed": round(len(auto) / len(done), 4) if done else 0.0,
+        "certified_at_switch": len(at_switch),
+        "strata": per,
+    }
+
+
 async def run(
-    deps: Deps, runner: CaseRunner, scenarios: list[Scenario], *, label: str, progress: bool = False
+    deps: Deps,
+    runner: CaseRunner,
+    scenarios: list[Scenario],
+    *,
+    label: str,
+    progress: bool = False,
+    switch: Switch | None = None,
 ) -> Report:
-    report = Report(label=label, llm=deps.llm_label, n=len(scenarios))
+    report = Report(label=label, llm=deps.llm_label, n=len(scenarios), agent_version=deps.agent_version)
     by_case: dict[str, tuple[Scenario, CaseResult]] = {}
+    at_switch: dict[str, tuple[int, int]] = {}
+    watched: set[str] = set()
+    stops: dict[str, dict[str, Any]] = {}
     for i, sc in enumerate(scenarios, 1):
+        if switch is not None and i == switch.after + 1:
+            at_switch = await _certified(deps, deps.agent_version)
+            watched = set(at_switch)
+            deps.llm, deps.llm_label, deps.agent_version = switch.llm, switch.llm_label, switch.agent_version
         started = time.perf_counter()
         case = await runner.open(
             customer_id=sc.customer_id,
@@ -270,6 +347,13 @@ async def run(
         report.results.append(result)
         by_case[case.id] = (sc, result)
         await _answer_audits(deps, by_case)
+        if watched:
+            async with deps.sessions() as s:
+                rows = (await s.scalars(select(Stratum).where(Stratum.key.in_(watched)))).all()
+            for r in rows:
+                if not r.certified:
+                    watched.discard(r.key)
+                    stops[r.key] = {"case": i, "reason": r.revoke_reason if r.revoked else "certificate lost"}
         if progress and i % 100 == 0:
             s = report.summary()
             print(
@@ -290,6 +374,8 @@ async def run(
             for r in rows
         ]
         _ = await s.scalar(select(func.count()).select_from(Case))
+    if switch is not None:
+        report.after_switch = _after_switch(report, switch, at_switch, stops)
     return report
 
 
@@ -332,6 +418,31 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         "median_seconds_per_case",
     ):
         lines.append(f"| {key.replace('_', ' ')} | {summary[key]} |")
+    if report.agent_version:
+        lines.append(f"| agent version | `{report.agent_version}` |")
+    if report.after_switch:
+        a = report.after_switch
+        lines += [
+            "",
+            f"## After the switch (case {a['after'] + 1} on, mode {a['mode']})",
+            "",
+            f"New agent: `{a['llm']}`"
+            + (f", version `{a['agent_version']}`" if a["mode"] == "release" else ", same version")
+            + f". Strata certified at the switch: {a['certified_at_switch']}.",
+            "",
+            f"{a['autonomous']} decisions by the agent alone ({a['autonomous_share_of_completed']:.1%} of completed "
+            f"cases), {a['autonomous_wrong']} of them wrong; {a['wrong_money_cases']} cases moved money wrongly; "
+            f"{a['human_reviews']} decisions went to a person.",
+            "",
+            "| Certified stratum at the switch | answers | wrong | alone until stopped | of them wrong | stopped at case | why |",
+            "|---|---|---|---|---|---|---|",
+            *(
+                f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous_until_stop']} | "
+                f"{v['autonomous_wrong_until_stop']} | {v['stopped']['case'] if v['stopped'] else 'never'} | "
+                f"{v['stopped']['reason'] if v['stopped'] else ''} |"
+                for k, v in a["strata"].items()
+            ),
+        ]
     lo, hi = summary["drafts_with_findings_ci95"]
     lines += [
         "",

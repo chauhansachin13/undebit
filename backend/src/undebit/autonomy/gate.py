@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from datetime import datetime
 
 from undebit.autonomy.certify import decisions_needed
 from undebit.domain import IN_SCOPE_ROUTES, Decision, amount_band, rupees
@@ -19,6 +20,10 @@ class StratumState:
     k: int = 0
     certified: bool = False
     revoked: bool = False
+    pending_audits: int = 0  # audits of this stratum still waiting for an answer
+    oldest_pending_at: datetime | None = (
+        None  # the longest-waiting request (audit or approval) of this stratum
+    )
 
 
 @dataclass(frozen=True)
@@ -42,10 +47,21 @@ class GateResult:
 
 
 def stratum_key(
-    rule_id: str | None, action_types: list[str] | tuple[str, ...], money_total_paise: int
+    rule_id: str | None,
+    action_types: list[str] | tuple[str, ...],
+    money_total_paise: int,
+    version: str | None = None,
 ) -> str:
+    """rule|actions|amount band, and |v=<agent version> so that a certificate belongs to the agent that earned it."""
     actions = "+".join(sorted(set(action_types))) or "NONE"
-    return f"{rule_id or 'none'}|{actions}|{amount_band(money_total_paise)}"
+    key = f"{rule_id or 'none'}|{actions}|{amount_band(money_total_paise)}"
+    return f"{key}|v={version}" if version else key
+
+
+def split_version(key: str) -> tuple[str, str | None]:
+    """(key without its agent version, the version or None)."""
+    base, sep, version = key.rpartition("|v=")
+    return (base, version) if sep else (key, None)
 
 
 def decide(
@@ -57,6 +73,10 @@ def decide(
     alpha: float,
     audit_rate: float,
     rng: random.Random | None = None,
+    prior: tuple[float, float] = (1.0, 1.0),
+    now: datetime | None = None,
+    max_pending_audits: int = 0,
+    max_answer_age_hours: float = 0.0,
 ) -> GateResult:
     if not inp.guardrail_ok:
         return GateResult(Decision.BLOCK, ("the proposal failed the guardrails",))
@@ -79,14 +99,26 @@ def decide(
         reasons.append(f"the risk model rates this {inp.risk_score:.2f} (limit {risk_threshold:.2f})")
     if not inp.escalate_only:
         s = inp.stratum
+        name = split_version(s.key)[0]  # people read the kind of case, not the agent version
         if s.revoked and not s.certified:
             reasons.append(
-                f"autonomy for '{s.key}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)"
+                f"autonomy for '{name}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)"
             )
         elif not s.certified:
-            need = decisions_needed(s.k, eps, alpha)
+            need = decisions_needed(s.k, eps, alpha, *prior)
             more = f"about {max(0, need - s.n)} more correct decisions" if need else "a lower error rate"
-            reasons.append(f"'{s.key}' is not certified yet: {s.n} labelled, {s.k} wrong; needs {more}")
+            reasons.append(f"'{name}' is not certified yet: {s.n} labelled, {s.k} wrong; needs {more}")
+        if s.certified:
+            # The drift alarm reads audits in decision order, so it cannot see past one nobody has answered. While
+            # answers are overdue the agent does not act on its own (fail closed).
+            age_h = (now - s.oldest_pending_at).total_seconds() / 3600 if now and s.oldest_pending_at else 0.0
+            if (max_pending_audits and s.pending_audits > max_pending_audits) or (
+                max_answer_age_hours and age_h > max_answer_age_hours
+            ):
+                reasons.append(
+                    f"answers for '{name}' are overdue ({s.pending_audits} audits open, the oldest request "
+                    f"{age_h:.0f} h old): autonomy waits until they are answered"
+                )
     if reasons:
         return GateResult(Decision.HUMAN, tuple(reasons))
     rng = rng or random.Random()

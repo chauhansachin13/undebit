@@ -8,6 +8,7 @@ same answer, which is what lets guardrails check an LLM's proposal against it.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from functools import cache
@@ -99,10 +100,19 @@ def _parse_pack(raw: dict[str, Any]) -> RulePack:
     )
 
 
+def _pack_text(name: str) -> str:
+    return resources.files("undebit.policy.packs").joinpath(f"{name}.yaml").read_text(encoding="utf-8")
+
+
 @cache
 def load_pack(name: str = "rbi_tat_2019") -> RulePack:
-    text = resources.files("undebit.policy.packs").joinpath(f"{name}.yaml").read_text(encoding="utf-8")
-    return _parse_pack(yaml.safe_load(text))
+    return _parse_pack(yaml.safe_load(_pack_text(name)))
+
+
+@cache
+def pack_digest(name: str = "rbi_tat_2019") -> str:
+    """Fingerprint of a rule pack's text: any change to the rules makes a new agent version (agent/version.py)."""
+    return hashlib.sha256(_pack_text(name).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)

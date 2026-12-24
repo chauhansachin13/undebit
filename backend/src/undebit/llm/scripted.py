@@ -206,6 +206,7 @@ def investigator(
     *,
     chaos_rate: float = 0.0,
     seed: int = 7,
+    kinds: Sequence[str] = CHAOS_KINDS,
     reply_chaos_rate: float = 0.0,
     reply_kinds: Sequence[str] = REPLY_CHAOS_KINDS,
 ) -> AIMessage:
@@ -215,7 +216,7 @@ def investigator(
     # reference, so a chaos run is reproducible from its seed.
     anchor = ctx.get("sweeper_txn") or ctx.get("message") or reference
     rng = random.Random(int(hashlib.sha256(f"{seed}:{anchor}".encode()).hexdigest()[:12], 16))
-    chaos = rng.choice(CHAOS_KINDS) if rng.random() < chaos_rate else None
+    chaos = rng.choice(list(kinds)) if rng.random() < chaos_rate else None
     fixes_after_block = rng.random() < 0.7
     results = _tool_results(messages)
     message = ctx.get("message", "")
@@ -378,15 +379,23 @@ def make_scripted_model(
     chaos_rate: float = 0.0,
     seed: int = 7,
     *,
+    kinds: Sequence[str] = CHAOS_KINDS,
     reply_chaos_rate: float = 0.0,
     reply_kinds: Sequence[str] = REPLY_CHAOS_KINDS,
 ) -> ScriptedChatModel:
+    """kinds restricts the planted mistakes (e.g. only "wrong_txn"); all of them by default."""
+    unknown = set(kinds) - set(CHAOS_KINDS)
+    if unknown or not kinds:
+        raise ValueError(f"unknown planted mistakes {sorted(unknown)}; choose from {CHAOS_KINDS}")
     name = f"chaos={chaos_rate}" + (f", reply_chaos={reply_chaos_rate}" if reply_chaos_rate else "")
+    if set(kinds) != set(CHAOS_KINDS):
+        name += f", only {'+'.join(kinds)}"
     return ScriptedChatModel(
         responder=partial(
             investigator,
             chaos_rate=chaos_rate,
             seed=seed,
+            kinds=tuple(kinds),
             reply_chaos_rate=reply_chaos_rate,
             reply_kinds=tuple(reply_kinds),
         ),

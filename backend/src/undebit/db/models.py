@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     String,
@@ -198,6 +199,9 @@ class Approval(Base):
     slack_channel: Mapped[str | None] = mapped_column(String(40))
     slack_ts: Mapped[str | None] = mapped_column(String(40))
     audit: Mapped[bool] = mapped_column(Boolean, default=False)  # post-hoc audit of an autonomous decision
+    # The order in which decisions were asked for. The certificate counters and the drift alarm read answers in
+    # this order, not in the order people give them, so a slow answer cannot change what they conclude.
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(), index=True)
 
 
 class Execution(Base):
@@ -226,6 +230,14 @@ class Stratum(Base):
     revoke_reason: Mapped[str | None] = mapped_column(String(200))
     upper_bound: Mapped[float | None] = mapped_column(Float)
     updated_at: Mapped[datetime | None] = mapped_column(TS)
+    # Decisions with an approval seq up to last_seq are in n and k, or were left out by a reset. NULL on rows
+    # made before decisions were counted in order: their counters keep what they had and start here.
+    last_seq: Mapped[int | None] = mapped_column(BigInteger)
+    # The drift alarm (certify.esr_update): one value per alternative, None while the stratum is not certified.
+    # It is fed only by audits of decisions made after certification, up to esr_last_seq.
+    esr: Mapped[list[Any] | None] = mapped_column(JSON)
+    esr_value: Mapped[float | None] = mapped_column(Float)
+    esr_last_seq: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Label(Base):

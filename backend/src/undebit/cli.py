@@ -37,6 +37,7 @@ async def _eval(args: argparse.Namespace) -> int:
 
     from undebit.agent.graph import build_graph
     from undebit.agent.runner import CaseRunner
+    from undebit.agent.version import agent_version
     from undebit.clock import SimClock
     from undebit.db.session import create_schema, make_engine, make_sessionmaker
     from undebit.deps import Deps
@@ -90,6 +91,7 @@ async def _eval(args: argparse.Namespace) -> int:
         llm=llm,
         llm_label=label,
         risk=risk,
+        agent_version=agent_version(settings, label),
     )
     tracing = Tracing(release="eval", environment="eval")
     runner = CaseRunner(deps, build_graph(deps, InMemorySaver()), callbacks=tracing.callbacks)
@@ -110,7 +112,23 @@ async def _eval(args: argparse.Namespace) -> int:
         f"Running with {label}, chaos={args.chaos}, epsilon={args.eps}, audit rate={args.audit_rate} ...",
         flush=True,
     )
-    report = await harness.run(deps, runner, scs, label=args.label, progress=True)
+    switch = None
+    if args.switch_after:
+        from undebit.llm.scripted import CHAOS_KINDS, make_scripted_model
+
+        kinds = tuple(args.switch_chaos_kinds.split(",")) if args.switch_chaos_kinds else CHAOS_KINDS
+        new_llm = make_scripted_model(args.switch_chaos, settings.chaos_seed, kinds=kinds)
+        switch = harness.Switch(
+            after=args.switch_after,
+            mode=args.switch_mode,
+            llm=new_llm,
+            llm_label=new_llm.model_name,
+            # A release is a new agent version (the same agent, salted); drift keeps the old one.
+            agent_version=agent_version(settings, new_llm.model_name, salt="release-2")
+            if args.switch_mode == "release"
+            else deps.agent_version,
+        )
+    report = await harness.run(deps, runner, scs, label=args.label, progress=True, switch=switch)
     jpath, mpath = harness.write_report(report, ROOT / "reports")
     summary = report.summary()
     print(json.dumps({k: v for k, v in summary.items() if k != "by_kind"}, indent=2))
@@ -216,6 +234,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--use-risk", action="store_true", help="score proposals with the latest risk model")
     p.add_argument("--train-risk", action="store_true", help="train a risk model from this run's labels")
     p.add_argument(
+        "--switch-after",
+        type=int,
+        help="scripted model only: swap the agent before case N+1 (see harness.Switch)",
+    )
+    p.add_argument("--switch-chaos", type=float, default=0.03, help="planted-mistake rate of the new agent")
+    p.add_argument(
+        "--switch-chaos-kinds", help="comma-separated planted mistakes of the new agent (default all)"
+    )
+    p.add_argument(
+        "--switch-mode",
+        choices=["drift", "release"],
+        default="release",
+        help="drift: same version, certificates carry over; release: a new version starts without certificates",
+    )
+    p.add_argument(
         "--regressions",
         action="store_true",
         help="replay evals/regressions/*.json instead of random scenarios",
@@ -235,6 +268,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     p = sub.add_parser("train-risk", help="train the risk model from the labels in a database")
     p.add_argument("--database-url", required=True)
+
+    p = sub.add_parser(
+        "drift-bench",
+        help="Monte Carlo of the certificate and the drift alarm: labels needed, detection delay, false alarms",
+    )
+    p.add_argument("--streams", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=20261221)
+    p.add_argument("--out", type=Path, default=ROOT / "reports" / "drift-bench.md")
+    p.add_argument("--quick", action="store_true")
 
     p = sub.add_parser("seed", help="add simulated customers, payments and sample complaints")
     p.add_argument("--scenarios", type=int, default=20)
@@ -320,6 +362,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "train-risk":
         return asyncio.run(_train_risk(args))
+    if args.cmd == "drift-bench":
+        from undebit.evals.drift_bench import main as drift_bench
+
+        argv = ["--streams", str(args.streams), "--seed", str(args.seed), "--out", str(args.out)]
+        return drift_bench([*argv, "--quick"] if args.quick else argv) or 0
     if args.cmd == "seed":
         from undebit.evals import scenarios
 

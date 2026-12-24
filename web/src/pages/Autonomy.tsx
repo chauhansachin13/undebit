@@ -3,9 +3,18 @@ import { api, type StratumRow } from "../api";
 import StratumLabel from "../Stratum";
 
 interface StrataResponse {
+  agent_version?: string | null;
   epsilon: number;
   alpha: number;
+  drift_threshold?: number;
+  clean_answers_needed?: number | null;
   strata: StratumRow[];
+}
+
+/** "45 / 2,000": how close the drift alarm is to stopping this kind of case. */
+export function driftText(level: number | null | undefined, threshold: number | undefined): string {
+  if (level == null || !threshold) return "-";
+  return `${Math.round(level).toLocaleString("en-IN")} / ${Math.round(threshold).toLocaleString("en-IN")}`;
 }
 
 export default function Autonomy() {
@@ -31,6 +40,18 @@ export default function Autonomy() {
         </div>
       </div>
       {error && <div className="banner bad">{error}</div>}
+      {data?.agent_version && (
+        <p className="muted">
+          Agent version <span className="mono">{data.agent_version}</span>. Certificates belong to one version: a new model, prompt,
+          tool set or rule pack earns its own.
+        </p>
+      )}
+      {data && data.strata.length > 0 && !data.strata.some((s) => s.certified) && (
+        <div className="banner warn">
+          This agent version has not earned any certificates yet. Every decision goes to a person until each kind of case earns one
+          {data.clean_answers_needed ? ` (${data.clean_answers_needed} correct answers with none wrong)` : ""}.
+        </div>
+      )}
       <div className="card" style={{ padding: 0 }}>
         {!data || data.strata.length === 0 ? (
           <div className="empty">No labelled decisions yet. Approve or reject a few proposals to start collecting evidence.</div>
@@ -44,6 +65,10 @@ export default function Autonomy() {
                 <th className="num" title="95% anytime-valid upper bound on the error rate">Error below</th>
                 <th>Status</th>
                 <th className="num" title="Correct decisions still needed for a certificate">Still needed</th>
+                <th className="num" title="The drift alarm: audits of the agent's own decisions push it up when they are wrong. At the limit the agent stops deciding this kind of case alone.">
+                  Drift
+                </th>
+                <th className="num" title="Audits nobody has answered yet. While too many wait, the agent does not act alone.">Open audits</th>
               </tr>
             </thead>
             <tbody>
@@ -67,6 +92,8 @@ export default function Autonomy() {
                     )}
                   </td>
                   <td className="num">{s.certified ? "-" : s.needs_more ?? "error rate too high"}</td>
+                  <td className="num">{driftText(s.drift, data.drift_threshold)}</td>
+                  <td className="num">{s.pending_audits ?? 0}</td>
                 </tr>
               ))}
             </tbody>

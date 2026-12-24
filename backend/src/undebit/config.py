@@ -47,6 +47,23 @@ class Settings(BaseSettings):
     autonomy_epsilon: float = 0.01
     autonomy_alpha: float = 0.05
     autonomy_max_amount_paise: int = 10_000_00
+    # The certificate's prior over error rates below the budget: Beta(a, b) cut off at the budget. b = 3/eps (the
+    # default) puts its weight where certified strata are meant to run, about a third of the budget, so a clean
+    # stratum certifies after 374 answers instead of 449 (1% budget, 5% risk). It comes from this design target,
+    # never from results: a prior chosen after seeing a stratum's answers would break the guarantee. Set
+    # autonomy_prior_b=1 for the uniform prior.
+    autonomy_prior_a: float = Field(1.0, gt=0)
+    autonomy_prior_b: float | None = Field(None, ge=1)
+    # The drift alarm stops a certified stratum when its audits show the error rate rose. False alarms come after at
+    # least this many audited decisions on average; None means 20/eps (2,000 at 1%), 0 switches it off.
+    autonomy_drift_threshold: float | None = Field(None, ge=0)
+    # The alarm reads audits in decision order and cannot see past an unanswered one, so overdue answers pause a
+    # certified stratum: more open audits than this, or a request waiting longer than this. 0 switches a limit off.
+    autonomy_max_pending_audits: int = Field(25, ge=0)
+    autonomy_max_answer_age_hours: float = Field(72.0, ge=0)
+    # Certificates belong to one agent version (model, prompt, tools, rules, certificate settings: agent/version.py).
+    # Unset: computed. Set it to name releases yourself, and change it with every change of behaviour.
+    agent_version: str | None = Field(None, pattern=r"^[A-Za-z0-9._-]{1,24}$")
     audit_rate: float = 0.10
     risk_threshold: float = 0.25
     # Without a trained risk model nothing runs autonomously (fail closed). Evals without one switch this off.
@@ -109,6 +126,29 @@ class Settings(BaseSettings):
 
     # Simulation
     sim_clock: bool = True  # use the simulated clock stored in the database (demos, evals)
+
+    @field_validator("autonomy_drift_threshold")
+    @classmethod
+    def _not_a_hair_trigger(cls, v: float | None) -> float | None:
+        # Below 0.5/eps labels the alarm would fire on ordinary luck; eps is at least 0.0001 in practice.
+        if v is not None and 0 < v < 20:
+            raise ValueError("autonomy_drift_threshold must be 0 (off) or at least 20 labels")
+        return v
+
+    def certificate_prior(self) -> tuple[float, float]:
+        """Beta(a, b) of the certificate, fixed before any answer is counted."""
+        b = (
+            self.autonomy_prior_b
+            if self.autonomy_prior_b is not None
+            else float(round(3 / self.autonomy_epsilon))
+        )
+        return self.autonomy_prior_a, max(1.0, float(b))
+
+    def drift_threshold(self) -> float:
+        """Average answers to a false drift alarm, at least; 0 when the alarm is off."""
+        if self.autonomy_drift_threshold is not None:
+            return self.autonomy_drift_threshold
+        return 20 / self.autonomy_epsilon
 
     @field_validator("autonomy_max_amount_paise")
     @classmethod

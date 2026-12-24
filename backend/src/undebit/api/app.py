@@ -33,6 +33,7 @@ from undebit.agent.tools import txn_summary
 from undebit.api.limits import SlidingWindowLimiter
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.certify import decisions_needed
+from undebit.autonomy.gate import split_version
 from undebit.bootstrap import App, DbSimClock, start_app, stop_app
 from undebit.cases import add_event
 from undebit.config import Settings, get_settings
@@ -538,16 +539,37 @@ def create_app(
             raise HTTPException(404, "no such audit") from exc
 
     @api.get("/v1/strata", dependencies=[Depends(ops)])
-    async def list_strata(app: App = Depends(core)) -> dict[str, Any]:
-        eps, alpha = settings.autonomy_epsilon, settings.autonomy_alpha
+    async def list_strata(app: App = Depends(core), all_versions: bool = False) -> dict[str, Any]:
+        """Certificates of the running agent version (all_versions: of every version, for history)."""
+        eps, alpha, prior = settings.autonomy_epsilon, settings.autonomy_alpha, settings.certificate_prior()
+        current = app.deps.agent_version
         async with app.sessions() as s:
             rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc()))).all()
+            open_audits = dict(
+                (
+                    await s.execute(
+                        select(Proposal.stratum, func.count())
+                        .join(Approval, Approval.proposal_id == Proposal.id)
+                        .where(
+                            Approval.audit.is_(True),
+                            Approval.status == "PENDING",
+                            Proposal.stratum.is_not(None),
+                        )
+                        .group_by(Proposal.stratum)
+                    )
+                ).all()
+            )
         out = []
         for r in rows:
-            need = decisions_needed(r.k, eps, alpha)
+            base, version = split_version(r.key)
+            if not all_versions and version != current:
+                continue
+            need = decisions_needed(r.k, eps, alpha, *prior)
             out.append(
                 {
                     "stratum": r.key,
+                    "kind": base,
+                    "version": version,
                     "n": r.n,
                     "wrong": r.k,
                     "certified": r.certified,
@@ -557,9 +579,20 @@ def create_app(
                     "needs_more": None if r.certified or need is None else max(0, need - r.n),
                     # Rows written before strata.py cleared it can still hold the date of a lost certificate.
                     "certified_at": r.certified_at.isoformat() if r.certified and r.certified_at else None,
+                    # The drift alarm: it stops the stratum when this reaches drift_threshold.
+                    "drift": round(r.esr_value, 1) if r.certified and r.esr_value is not None else None,
+                    "pending_audits": open_audits.get(r.key, 0),
                 }
             )
-        return {"epsilon": eps, "alpha": alpha, "strata": out}
+        return {
+            "agent_version": current,
+            "epsilon": eps,
+            "alpha": alpha,
+            "prior": list(prior),
+            "drift_threshold": settings.drift_threshold(),
+            "clean_answers_needed": decisions_needed(0, eps, alpha, *prior),
+            "strata": out,
+        }
 
     @api.get("/v1/metrics", dependencies=[Depends(ops)])
     async def metrics(app: App = Depends(core)) -> dict[str, Any]:

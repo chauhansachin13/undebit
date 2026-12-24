@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +103,8 @@ class RiskModel:
             "heldout_average_precision": round(float(average_precision_score(y_te, p)), 4),
             "fit_seconds": round(time.perf_counter() - started, 2),
             "features": FEATURE_NAMES,
+            # Whose proposals it learned from (agent/version.py): a different agent is reported at start.
+            "agent_versions": dict(Counter(r.get("agent_version") or "unversioned" for r in rows)),
             "sklearn": sklearn.__version__,
             "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }

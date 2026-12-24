@@ -19,11 +19,12 @@ from undebit.api.limits import SlidingWindowLimiter
 from undebit.autonomy import strata
 from undebit.autonomy.gate import StratumState
 from undebit.cases import create_case
-from undebit.db.models import Approval, Case, CaseEvent, Customer, Proposal, Stratum, Transaction
+from undebit.db.models import Approval, Case, CaseEvent, Customer, Stratum, Transaction
 from undebit.domain import CaseStatus, rupees, to_paise
 from undebit.evals import scenarios
 from undebit.llm import scripted
 
+from .decisions import ask
 from .test_api import settings_for
 from .test_e2e import NOW, intent_model, make  # noqa: F401
 from .test_sandbox import client
@@ -227,28 +228,21 @@ async def test_a_stratum_without_its_certificate_has_no_certification_date(db, p
             ("revoked|X|<=2k", 449, True),
             ("old|X|<=2k", 10, False),
         ):
-            s.add(Stratum(key=key, n=n, k=0, certified=certified, revoked=False, certified_at=t0))
-        for i in range(3):
-            s.add(
-                Case(
-                    id=f"case_c{i}",
-                    reference=f"UDB-C{i}",
-                    channel="chat",
-                    status="OPEN",
-                    flags=[],
-                    created_at=t0,
-                    updated_at=t0,
-                )
-            )
-            s.add(Proposal(id=f"prop_c{i}", case_id=f"case_c{i}", source="llm", actions=[], created_at=t0))
+            s.add(Stratum(key=key, n=n, k=0, certified=certified, revoked=False, certified_at=t0, last_seq=0))
+        await s.flush()
+        await ask(s, 0, "lost|X|<=2k", t0, status="REJECTED")  # one wrong in 450: the certificate is lost
+        await ask(
+            s, 1, "revoked|X|<=2k", t0, status="REJECTED", audit=True
+        )  # an audited wrong payout: revoked
+        await ask(s, 2, "old|X|<=2k", t0, status="APPROVED")
         await s.commit()
     api = create_app(settings_for(pg_url), checkpointer="memory", with_slack=False)
     async with api.router.lifespan_context(api), client(api, "127.0.0.1") as http:
-        before = {r["stratum"]: r for r in (await http.get("/v1/strata")).json()["strata"]}
+        before = {r["stratum"]: r for r in (await http.get("/v1/strata?all_versions=true")).json()["strata"]}
         assert before["old|X|<=2k"]["certified_at"] is None  # a date left from before this fix is not shown
         labels = [
-            ("lost|X|<=2k", False, False, "human_review"),  # one wrong in 450: the certificate is lost
-            ("revoked|X|<=2k", False, True, "audit"),  # an audited wrong payout: revoked at once
+            ("lost|X|<=2k", False, False, "human_review"),
+            ("revoked|X|<=2k", False, True, "audit"),
             ("old|X|<=2k", True, False, "human_review"),
         ]
         changes = []
@@ -261,8 +255,8 @@ async def test_a_stratum_without_its_certificate_has_no_certification_date(db, p
                         correct=correct,
                         money_moved=moved,
                         source=source,
-                        case_id=f"case_c{i}",
-                        proposal_id=f"prop_c{i}",
+                        case_id=f"case_{i}",
+                        proposal_id=f"prop_{i}",
                         at=t0,
                         eps=0.01,
                         alpha=0.05,

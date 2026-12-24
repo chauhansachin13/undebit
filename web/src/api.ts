@@ -145,6 +145,12 @@ export interface ApprovalPayload {
 
 export interface StratumRow {
   stratum: string;
+  /** The kind of case, without the agent version. */
+  kind?: string;
+  version?: string | null;
+  /** The drift alarm's level; the stratum loses autonomy when it reaches drift_threshold. */
+  drift?: number | null;
+  pending_audits?: number;
   n: number;
   wrong: number;
   certified: boolean;

@@ -426,7 +426,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         money_total = sum(a.amount_paise for a in executable if a.action in MONEY_ACTIONS)
         action_names = [a.action.value for a in executable] or [a.action.value for a in proposal.actions]
         key = (
-            stratum_key(assessment.rule_id if assessment else None, action_names, money_total)
+            stratum_key(
+                assessment.rule_id if assessment else None, action_names, money_total, deps.agent_version
+            )
             if not escalate_only
             else None
         )
@@ -440,6 +442,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         except (ValueError, AttributeError):
             candidates = 0
         features = {
+            "agent_version": deps.agent_version,
             "candidates": candidates,
             "picked_status": txn.status if txn is not None else None,
             "steps": state.get("steps", 0),
@@ -477,6 +480,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 alpha=settings.autonomy_alpha,
                 audit_rate=settings.audit_rate,
                 rng=deps.rng,
+                prior=settings.certificate_prior(),
+                now=now,
+                max_pending_audits=settings.autonomy_max_pending_audits,
+                max_answer_age_hours=settings.autonomy_max_answer_age_hours,
             )
             decision, reasons = gate.decision, list(gate.reasons)
             reference = (await s.get(Case, state["case_id"])).reference
@@ -675,6 +682,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 )
             )
             if approval is None:
+                await strata.number_in_order(s)
                 approval = Approval(
                     id=new_id("apr"),
                     case_id=state["case_id"],
@@ -745,26 +753,33 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     text=approval.decision_note,
                     data={"verdict": verdict, "approval_id": approval.id},
                 )
-                if (
-                    state.get("stratum")
-                    and not state.get("escalate_only")
-                    and verdict in ("approve", "reject")
-                ):
-                    proposal = await s.get(Proposal, state["proposal_id"])
-                    change = await strata.record_label(
-                        s,
-                        key=state["stratum"],
-                        correct=verdict == "approve",
-                        money_moved=False,
-                        source="human_review",
-                        case_id=state["case_id"],
-                        proposal_id=state["proposal_id"],
-                        at=now,
-                        eps=settings.autonomy_epsilon,
-                        alpha=settings.autonomy_alpha,
-                        note=approval.decision_note,
-                        features=proposal.features,
-                    )
+                if state.get("stratum") and not state.get("escalate_only"):
+                    rules = {
+                        "at": now,
+                        "eps": settings.autonomy_epsilon,
+                        "alpha": settings.autonomy_alpha,
+                        "prior": settings.certificate_prior(),
+                        "drift_threshold": settings.drift_threshold(),
+                    }
+                    if verdict == "take_over":
+                        # A person who takes a real proposal over did not accept it: it counts as wrong for the
+                        # certificate. (Leaving it out would let a stratum certify on the answers it was given.)
+                        # It is not a label for the risk model, which learns from judged proposals only.
+                        change = await strata.advance(s, state["stratum"], **rules)
+                    else:
+                        proposal = await s.get(Proposal, state["proposal_id"])
+                        change = await strata.record_label(
+                            s,
+                            key=state["stratum"],
+                            correct=verdict == "approve",
+                            money_moved=False,
+                            source="human_review",
+                            case_id=state["case_id"],
+                            proposal_id=state["proposal_id"],
+                            note=approval.decision_note,
+                            features=proposal.features,
+                            **rules,
+                        )
                     await add_event(s, state["case_id"], "label", f"human:{by}", now, data=change)
                 if verdict != "approve" or state.get("escalate_only") or not state.get("executable"):
                     case = await s.get(Case, state["case_id"])
@@ -968,6 +983,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             audit_id = None
             if state.get("decision") == Decision.AUTO.value and state.get("audit"):
                 audit_id = new_id("apr")
+                await strata.number_in_order(s)
                 s.add(
                     Approval(
                         id=audit_id,

@@ -36,6 +36,9 @@ class Deps:
     llm: BaseChatModel
     llm_label: str
     risk: Any = None  # undebit.ml.risk.RiskModel | None
+    agent_version: str | None = (
+        None  # certificates belong to it (agent/version.py); None leaves keys unversioned
+    )
     publish: EventSink = _no_events
     notify_approval: ApprovalNotifier | None = None
     rng: random.Random = field(default_factory=lambda: random.Random(1234))
