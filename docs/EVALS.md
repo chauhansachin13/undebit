@@ -112,6 +112,9 @@ comparison.
 out one or more commits and runs a list of evaluations a few at a time. The large runs in `reports/` were made this way,
 in Azure Container Instances.
 
+The scenarios of a run follow from its seed alone, so a risk model must be trained on another seed than the one it is
+evaluated on. The script trains on seed 7 when it is given no model; the evaluations here use seed 42.
+
 ## Regressions
 
 The postmortem agent saves failures to `evals/regressions/*.json` (scenario kind + the customer's words).

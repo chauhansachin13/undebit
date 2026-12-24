@@ -66,8 +66,10 @@ class CaseResult:
     # Codes found in the model's own wording of the proposals that passed the guardrails; None: no wording checked.
     draft_findings: list[str] | None = None
     stratum: str | None = None
-    # The agent's own run failed (e.g. the model could not be called) and a person got the case unhelped.
+    # The agent's own run failed for good (e.g. the model could not be called) and a person got the case unhelped.
     agent_failed: bool = False
+    # The risk model rated a proposal above its limit: "only" when that was the only reason to ask a person.
+    risk_alarm: str | None = None
     # Wording with a finding, next to the reply code wrote instead: so that a reader can judge both.
     flagged_wording: list[dict[str, Any]] = field(default_factory=list)
 
@@ -140,7 +142,12 @@ class Report:
             "handoffs_correct": sum(x.correct is True for x in expected_handoff),
             "handoffs_expected": len(expected_handoff),
             "proposals_blocked_by_guardrails": sum(x.blocked for x in r),
+            "blocked_cases": sum(x.blocked > 0 for x in r),
+            "blocked_cases_then_correct": sum(x.blocked > 0 and x.correct is True for x in r),
             "human_rejections": sum(x.verdict == "reject" for x in r),
+            "risk_alarms": sum(x.risk_alarm is not None for x in r),
+            "risk_alarms_rejected": sum(x.risk_alarm is not None and x.verdict == "reject" for x in r),
+            "risk_alarms_only_reason": sum(x.risk_alarm == "only" for x in r),
             "agent_failures": sum(x.agent_failed for x in r),
             # Replies actually sent, graded by code against the executed facts (should be 0).
             "replies_with_findings": sum(bool(x.reply_findings) for x in r),
@@ -225,9 +232,13 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
             await s.scalars(select(Execution).where(Execution.case_id == case_id).order_by(Execution.id))
         ).all()
         proposals = (await s.scalars(select(Proposal).where(Proposal.case_id == case_id))).all()
-        failed = await s.scalar(
-            select(CaseEvent.id).where(CaseEvent.case_id == case_id, CaseEvent.kind == "run_failed").limit(1)
-        )
+        failures = (
+            await s.scalars(
+                select(CaseEvent.data).where(CaseEvent.case_id == case_id, CaseEvent.kind == "run_failed")
+            )
+        ).all()
+    limit = deps.settings.risk_threshold
+    alarms = [p for p in proposals if p.risk_score is not None and p.risk_score > limit]
     # What was executed, per payment, counting duplicates (a doubled action must not grade as correct).
     per_txn: dict[str | None, list[tuple[str, int]]] = defaultdict(list)
     for x in executions:
@@ -261,7 +272,10 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         ),
         draft_findings=draft_findings(proposals),
         stratum=case.stratum,
-        agent_failed=failed is not None,
+        agent_failed=any(f.get("final") for f in failures),  # a retry that worked is not a failure
+        risk_alarm=None
+        if not alarms
+        else ("only" if any(len(p.gate_reasons or []) == 1 for p in alarms) else "one of several"),
         flagged_wording=[
             {
                 "findings": p.features["draft_findings"],
@@ -464,19 +478,47 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
             f"cases), {a['autonomous_wrong']} of them wrong; {a['wrong_money_cases']} cases moved money wrongly; "
             f"{a['human_reviews']} decisions went to a person.",
             "",
-            "| Certified stratum at the switch | answers | wrong | alone until stopped | of them wrong | stopped at case | why |",
-            "|---|---|---|---|---|---|---|",
-            *(
-                f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous_until_stop']} | "
-                f"{v['autonomous_wrong_until_stop']} | {v['stopped']['case'] if v['stopped'] else 'never'} | "
-                f"{v['stopped']['reason'] if v['stopped'] else ''} |"
-                for k, v in a["strata"].items()
-            ),
         ]
+        if a["mode"] == "release":
+            lines += [
+                "The new version starts without certificates and earns its own. The kinds of decision certified for "
+                "the old version, and what the new one decided alone in them:",
+                "",
+                "| Certified for the old version | answers | wrong | alone by the new version | of them wrong |",
+                "|---|---|---|---|---|",
+                *(
+                    f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous']} | "
+                    f"{v['autonomous_wrong']} |"
+                    for k, v in a["strata"].items()
+                ),
+            ]
+        else:
+            lines += [
+                "| Certified stratum at the switch | answers | wrong | alone until stopped | of them wrong | "
+                "stopped at case | why |",
+                "|---|---|---|---|---|---|---|",
+                *(
+                    f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous_until_stop']} | "
+                    f"{v['autonomous_wrong_until_stop']} | {v['stopped']['case'] if v['stopped'] else 'never'} | "
+                    f"{v['stopped']['reason'] if v['stopped'] else ''} |"
+                    for k, v in a["strata"].items()
+                ),
+            ]
     lo, hi = summary["drafts_with_findings_ci95"]
     lines += [
         "",
         f"Autonomous share of completed cases, by tenth of the run: {summary['autonomy_by_tenth']}",
+        "",
+        f"Guardrails blocked a proposal in {summary['blocked_cases']} cases; "
+        f"{summary['blocked_cases_then_correct']} of them still ended with the right resolution (the agent's next "
+        "proposal passed), the others went to a person."
+        + (
+            f" The risk model raised an alarm in {summary['risk_alarms']} cases: a person rejected "
+            f"{summary['risk_alarms_rejected']} of those proposals, and in {summary['risk_alarms_only_reason']} "
+            "the alarm was the only reason to ask a person."
+            if summary["risk_alarms"]
+            else ""
+        ),
         "",
         "Replies sent, graded by code against the executed facts. Findings by code (cases): "
         f"{summary['reply_findings_by_code'] or 'none'}",

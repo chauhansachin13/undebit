@@ -107,8 +107,9 @@ if [[ -n ${BLOB_URL:-} ]]; then
 fi
 ls "$UNDEBIT_MODEL_DIR"
 if ! ls "$UNDEBIT_MODEL_DIR"/risk-*.joblib >/dev/null 2>&1; then
+  # Seed 7, as for the published risk model: with the default seed (42) it would train on the evaluation's own cases.
   echo "no risk model given: training one from a 3,000-case stress run"
-  run risk-train "$main" eval --cases 3000 --chaos 0.5 --label risk-train --train-risk || true
+  run risk-train "$main" eval --cases 3000 --chaos 0.5 --seed 7 --label risk-train --train-risk || true
 fi
 echo "=== setup done ($(date -u +%H:%M:%SZ))"
 
