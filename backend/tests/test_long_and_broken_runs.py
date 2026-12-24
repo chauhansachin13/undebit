@@ -260,6 +260,39 @@ async def test_a_run_that_was_taken_over_stops(db, monkeypatch):
     assert [x.action for x in await rows(db, Execution)].count("REVERSE_DEBIT") == 1
 
 
+async def test_a_run_that_wakes_up_after_its_case_went_to_a_person_pays_nothing(db, monkeypatch):
+    """It was about to pay on its own. While it slept, the process that took it over failed for good and told the
+    customer that a colleague takes care of the case. It may wake up long before its next look at the marker."""
+    saver, asleep, awake = Saver(), asyncio.Event(), asyncio.Event()
+    slow, slow_runner = await bank(db, saver)
+    certify_on_sight(monkeypatch, slow)
+    other, other_runner = await bank(db, saver)
+    other.clock = other.rail.clock = slow.clock
+
+    async def sleeping(_case_id, event):
+        if event["kind"] == "proposal":  # decided; the next step pays
+            asleep.set()
+            await awake.wait()
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the network is out of reach")
+
+    slow.publish = sleeping
+    monkeypatch.setattr(other.rail, "live_status", unreachable)
+    sc = (await scenarios.build(slow, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    run = asyncio.create_task(
+        slow_runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    )
+    await asyncio.wait_for(asleep.wait(), 10)
+    slow.clock.advance(hours=1)
+    assert (await sweep_once(other, other_runner))["recovered"] == 1
+    awake.set()
+    await asyncio.wait_for(run, 10)
+    case = (await rows(db, Case))[0]
+    assert (case.status, await told(db, case.id)) == ("ESCALATED", [holding_reply(case.reference)])
+    assert await rows(db, Execution) == []
+
+
 async def test_a_sweep_waits_for_a_complaint_that_is_still_being_worked_on(db, monkeypatch):
     """A slow complaint has not said yet which payment it is about: the sweeper must not open a second case for it."""
     monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)

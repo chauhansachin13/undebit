@@ -55,9 +55,13 @@ export interface ProposalView {
   customer_message: string | null;
   /** The reply the customer gets if this proposal runs, written by code (absent on rows made before it existed). */
   outgoing_reply?: string | null;
+  /** Whether the customer was sent this proposal's reply (not after a rejection, for example). */
+  reply_sent?: boolean;
   /** What code found in the agent's own wording; null when it was not checked. */
   draft_findings?: DraftFinding[] | null;
   rationale: string | null;
+  /** "code" for the rule pack's own fix, and for an escalation that code made because the model did not finish. */
+  rationale_source?: "model" | "code";
   guardrail_ok: boolean | null;
   findings: Finding[];
   risk_score: number | null;
@@ -140,6 +144,8 @@ export interface ApprovalPayload {
   reasons: string[];
   audit: boolean;
   status: string;
+  /** Once the request is decided: what the customer has been told since (null: nothing yet). */
+  customer_got?: string | null;
   requested_at: string;
 }
 

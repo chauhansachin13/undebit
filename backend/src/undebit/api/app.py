@@ -528,8 +528,7 @@ def create_app(
             rows = (await s.execute(q)).all()
         return {
             "approvals": [
-                approval_view(a, proposal, case, txn)
-                | {"status": a.status, "requested_at": a.requested_at.isoformat()}
+                approval_view(a, proposal, case, txn) | {"requested_at": a.requested_at.isoformat()}
                 for a, proposal, case, txn in rows
             ]
         }

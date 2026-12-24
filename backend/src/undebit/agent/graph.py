@@ -24,7 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing_extensions import TypedDict
 
@@ -62,6 +62,7 @@ from undebit.ml.intent import route_from_transaction
 from undebit.policy import Assessment
 
 MAX_AGENT_STEPS = 10
+BY_CODE = "by_code"  # how the id of an escalation starts that code submitted in the model's place
 
 
 class CaseState(TypedDict, total=False):
@@ -94,6 +95,13 @@ def _last_ai(state: CaseState) -> AIMessage | None:
         if isinstance(m, AIMessage):
             return m
     return None
+
+
+def _give_up(reason: str, step: int) -> AIMessage:
+    """An escalation that code submits because the model cannot (go on). It carries no message to the customer: the
+    model wrote none, so none may be shown or graded as the model's."""
+    args = {"reason": reason, "customer_message": ""}
+    return AIMessage(content="", tool_calls=[{"name": "escalate", "id": f"{BY_CODE}_{step}", "args": args}])
 
 
 def _invalid_calls(ai: AIMessage) -> list[dict[str, Any]]:
@@ -298,37 +306,13 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     async def agent(state: CaseState, config: RunnableConfig) -> dict[str, Any]:
         steps = state.get("steps", 0)
         if steps >= MAX_AGENT_STEPS:
-            forced = AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "escalate",
-                        "id": f"forced_{steps}",
-                        "args": {
-                            "reason": "The agent used its step budget without finishing.",
-                            "customer_message": "A colleague will review your case and get back to you.",
-                        },
-                    }
-                ],
-            )
+            forced = _give_up("The agent used its step budget without finishing.", steps)
             return {"messages": [forced], "steps": steps + 1}
         model = deps.llm.bind_tools(tool_specs())
         reply = await model.ainvoke([SystemMessage(content=SYSTEM_PROMPT), *state["messages"]], config=config)
         meta = getattr(reply, "response_metadata", {}) or {}
         if meta.get("stop_reason") == "refusal" or meta.get("finish_reason") == "refusal":
-            reply = AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "escalate",
-                        "id": f"refusal_{steps}",
-                        "args": {
-                            "reason": "The model declined this request.",
-                            "customer_message": "A colleague will review your case and get back to you.",
-                        },
-                    }
-                ],
-            )
+            reply = _give_up("The model declined this request.", steps)
         return {"messages": [reply], "steps": steps + 1}
 
     def after_agent(state: CaseState) -> str:
@@ -392,6 +376,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         attempts = state.get("attempts", 0) + 1
         customer_id = state.get("customer_id")
 
+        to_a_person = (ProposedAction(ActionType.ESCALATE_TO_HUMAN, 0),)
+        by_model = bool(submit) and not str(submit[0]["id"]).startswith(BY_CODE)  # who wrote its texts
         call = (
             submit[0]
             if submit
@@ -400,7 +386,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 "id": None,
                 "args": {
                     "reason": "The agent finished without submitting a proposal.",
-                    "customer_message": "A colleague will review your case and get back to you.",
+                    "customer_message": "",
                 },
             }
         )
@@ -410,13 +396,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             try:
                 esc = Escalate.model_validate(call["args"])
             except ValidationError:
-                esc = Escalate(
-                    reason="Escalation with unreadable arguments.",
-                    customer_message="A colleague will get back to you.",
-                )
-            proposal = ProposalIn(
-                None, (ProposedAction(ActionType.ESCALATE_TO_HUMAN, 0),), esc.customer_message, esc.reason
-            )
+                by_model = False
+                esc = Escalate(reason="Escalation with unreadable arguments.", customer_message="")
+            proposal = ProposalIn(None, to_a_person, esc.customer_message, esc.reason)
         else:
             try:
                 args = ProposeResolution.model_validate(call["args"])
@@ -443,12 +425,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     return {"messages": replies, "attempts": attempts, "decision": Decision.BLOCK.value}
                 args = None
             if args is None:
-                proposal = ProposalIn(
-                    None,
-                    (ProposedAction(ActionType.ESCALATE_TO_HUMAN, 0),),
-                    "A colleague will review your case and get back to you.",
-                    "The agent's proposals could not be read.",
-                )
+                by_model = False
+                proposal = ProposalIn(None, to_a_person, "", "The agent's proposals could not be read.")
             else:
                 proposal = ProposalIn(
                     args.txn_id,
@@ -534,10 +512,11 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             )
             if facts is not None:  # what a reply may say (the eval grades sent replies with it)
                 features["reply_facts"] = facts.to_json()
-            # The model's own wording (masked). It is kept on the proposal and shown to approvers as unverified
-            # model text; it is never sent.
+            # The model's own wording (masked; empty when code wrote this proposal in its place). It is kept on the
+            # proposal and shown to approvers as unverified model text; it is never sent.
             draft = result.safe_message
-            if result.ok:
+            features["written_by"] = "model" if by_model else "code"
+            if result.ok and by_model:
                 # Split into atomic facts and checked against what code computed (amounts, dates, reference,
                 # claims that money was paid, links, requests for an OTP or PIN). It decides nothing.
                 features["draft_findings"] = finding_codes(
@@ -786,8 +765,15 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             case = await s.get(Case, state["case_id"], with_for_update=True)
             proposal = await s.get(Proposal, state["proposal_id"])
             txn_id = state.get("txn_id") or case.txn_id
-            if case.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value):
+            executed = await s.scalar(
+                select(func.count()).select_from(Execution).where(Execution.proposal_id == proposal.id)
+            )
+            if executed or case.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value):
                 step = await _carried_out_before(s, state, proposal)
+            elif case.status == CaseStatus.ESCALATED.value:
+                # This run was taken for dead (a suspended machine, say), and the one that went on handed the case to a
+                # person and told the customer so.
+                step = {"actions": [], "outcome": "with_person"}
             else:
                 step = await _carry_out(s, state, case, proposal, txn_id, now)
             audit_id = await s.scalar(
@@ -1154,12 +1140,14 @@ def approval_view(
     """approval_payload from rows already loaded (the API loads a whole page of them in one query).
 
     Every text says who wrote it. `reply` is what the customer gets if the proposal is approved (for an audit: the
-    reply that was sent), written by code. The agent's own wording (`model_draft`) and reasoning are model text,
-    unverified, and never sent; `draft_findings` is what code found in that wording. Rows made before replies were
-    kept apart from the agent's wording have no outgoing reply: their text is shown as the reply, labelled as the
-    model's, since code cannot tell who wrote it."""
+    reply that was sent), written by code. Once the request is decided, `customer_got` is what the customer was told
+    since (nothing yet: None), which after a rejection is another text. The agent's own wording (`model_draft`) and
+    reasoning are model text, unverified, and never sent; `draft_findings` is what code found in that wording. Rows
+    made before replies were kept apart from the agent's wording have no outgoing reply: their text is shown as the
+    reply, labelled as the model's, since code cannot tell who wrote it."""
     by_agent = proposal.source == "llm"
     by_code = proposal.outgoing_reply is not None or not by_agent
+    decided = approval.status not in strata.UNANSWERED
     return {
         "approval_id": approval.id,
         "case_id": case.id,
@@ -1174,10 +1162,10 @@ def approval_view(
             if proposal.outgoing_reply is not None
             else proposal.customer_message,
             "reply_source": "code" if by_code else "model",
-            "model_draft": proposal.customer_message if by_agent else None,
+            "model_draft": (proposal.customer_message or None) if by_agent else None,
             "draft_findings": describe_findings((proposal.features or {}).get("draft_findings")),
             "rationale": proposal.rationale,
-            "rationale_source": "model" if by_agent else "code",
+            "rationale_source": rationale_source(proposal),
             "findings": proposal.findings,
             "risk_score": proposal.risk_score,
             "stratum": proposal.stratum,
@@ -1185,4 +1173,13 @@ def approval_view(
         },
         "reasons": approval.reasons,
         "audit": approval.audit,
+        "status": approval.status,
+        "customer_got": case.reply if decided else None,
     }
+
+
+def rationale_source(proposal: Proposal) -> str:
+    """Who wrote a proposal's reasoning: the model, unless code submitted it (the rule pack's own fix, or an escalation
+    in the place of a model that did not come to an end)."""
+    by_model = proposal.source == "llm" and (proposal.features or {}).get("written_by") != "code"
+    return "model" if by_model else "code"

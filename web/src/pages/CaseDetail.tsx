@@ -17,18 +17,20 @@ export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolea
   const byCode = p.outgoing_reply != null || !byAgent || stopped;
   const reply = p.outgoing_reply ?? (stopped ? null : p.customer_message);
   const findings = p.draft_findings ?? [];
+  const what = p.reply_sent
+    ? "Reply the customer got"
+    : pending
+      ? "Reply the customer gets if you approve"
+      : "Reply prepared for this proposal, not sent";
+  const writer = byCode ? "written by code" : "the agent's wording: model text, unverified";
   return (
     <>
       {reply && (
         <>
           <p className="muted" style={{ marginBottom: 4 }}>
-            {!byCode
-              ? "Reply to the customer (the agent's wording: model text, unverified)"
-              : pending
-                ? "Reply the customer will get (written by code)"
-                : "Reply (written by code)"}
+            {what} ({writer})
           </p>
-          <div className="reply">{reply}</div>
+          <div className={p.reply_sent || pending ? "reply" : "draft"}>{reply}</div>
         </>
       )}
       {byAgent && byCode && p.customer_message && (
@@ -53,7 +55,7 @@ export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolea
       )}
       {p.rationale && (
         <p className="muted">
-          {byAgent ? "Agent's reasoning (model text, unverified):" : "Reason:"} {p.rationale}
+          {byAgent && p.rationale_source !== "code" ? "Agent's reasoning (model text, unverified):" : "Reason:"} {p.rationale}
         </p>
       )}
     </>

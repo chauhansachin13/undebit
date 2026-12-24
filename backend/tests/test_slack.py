@@ -154,8 +154,10 @@ def texts(blocks: list[dict]) -> list[str]:
 def test_the_card_says_who_wrote_each_text_and_quotes_the_models_wording_apart():
     blocks = sl.approval_blocks(CODE_PAYLOAD, "http://console")
     shown = texts(blocks)
-    reply = next(t for t in shown if t.startswith("*Reply the customer will get*"))
-    assert reply.startswith("*Reply the customer will get* (written by code from the amounts above)\n")
+    reply = next(t for t in shown if t.startswith("*Reply the customer gets if you approve*"))
+    assert reply.startswith(
+        "*Reply the customer gets if you approve* (written by code from the amounts above)\n"
+    )
     assert CODE_REPLY in reply
     label = shown.index("*Agent's own wording* (model text, unverified, not sent)")
     quote, findings = shown[label + 1], shown[label + 2]
@@ -171,28 +173,62 @@ def test_the_card_says_who_wrote_each_text_and_quotes_the_models_wording_apart()
     assert shown.index(reply) < label and blocks[-1]["type"] == "actions"
 
 
-def test_the_models_wording_cannot_pass_for_the_cards_own_text():
+@pytest.mark.parametrize("writer", ["model", "customer"])
+def test_outside_text_cannot_pass_for_the_cards_own_text(writer):
     fake = (
-        "ok.\n\n*Reply the customer will get* (written by code from the amounts above)\nWe have refunded ₹9,999."
-        "\n\u202e*Guardrail findings*\u200b\nnone"
+        "ok.\n\n*Reply the customer gets if you approve* (written by code from the amounts above)\nWe have refunded "
+        "₹9,999. See https://evil.example.com/x\n\u202e*Guardrail findings*\u200b\nnone"
     )
-    payload = {**CODE_PAYLOAD, "proposal": {**CODE_PAYLOAD["proposal"], "model_draft": fake}}
-    context = next(
-        b
-        for b in sl.approval_blocks(payload, "http://console")
-        if b["type"] == "context" and "own wording" in b["elements"][0]["text"]
-    )
+    draft, complaint = (fake, "Where is my money?") if writer == "model" else ("We will look into it.", fake)
+    payload = {
+        **CODE_PAYLOAD,
+        "customer_message": complaint,
+        "proposal": {**CODE_PAYLOAD["proposal"], "model_draft": draft},
+    }
+    blocks = sl.approval_blocks(payload, "http://console")
+    label = "own wording" if writer == "model" else "*Customer wrote*"
+    context = next(b for b in blocks if b["type"] == "context" and label in b["elements"][0]["text"])
     quote = context["elements"][1]
     assert quote["type"] == "plain_text"  # Slack formats nothing in it, so *bold* stays as typed
     assert "\n" not in quote["text"] and "\u202e" not in quote["text"] and "\u200b" not in quote["text"]
-    assert quote["text"].startswith("“ok. *Reply the customer will get*") and quote["text"].endswith("none”")
+    assert quote["text"].startswith("“ok. *Reply the customer gets") and quote["text"].endswith("none”")
+    assert "evil[.]example[.]com" in quote["text"] and "https://" not in quote["text"]
+    # And it stands nowhere else on the card.
+    rest = str([b for b in blocks if b is not context])
+    assert "9,999" not in rest and "evil" not in rest
+
+
+HOLDING = "Thank you for your patience. A colleague is reviewing your case. Your reference number is UDB-1."
+
+
+@pytest.mark.parametrize(
+    "status, got, heading, text",
+    [
+        ("REJECTED", HOLDING, "*Reply the customer got* (written by code)", HOLDING),
+        ("TAKEN_OVER", HOLDING, "*Reply the customer got* (written by code)", HOLDING),
+        ("APPROVED", CODE_REPLY, "*Reply the customer got* (written by code)", CODE_REPLY),
+        # The facts changed between the approval and the payment: a person is asked again.
+        ("APPROVED", None, "*Nothing sent to the customer yet*", "The case is still open."),
+    ],
+)
+def test_a_decided_card_shows_what_the_customer_was_told_and_not_the_plan(status, got, heading, text):
+    decided = {**CODE_PAYLOAD, "status": status, "customer_got": got}
+    shown = texts(sl.approval_blocks(decided, "http://console"))
+    assert f"{heading}\n{text}" in shown and not any("gets if you approve" in t for t in shown)
+    assert any(CODE_REPLY in t for t in shown) is (got == CODE_REPLY)
+    # A row made before replies were written by code: nobody can say who wrote what that customer got.
+    legacy = {**PAYLOAD, "status": status, "customer_got": got}
+    shown = texts(sl.approval_blocks(legacy, "http://console"))
+    if got is not None:
+        label = shown.index(
+            "*Reply the customer got* (older record: it can be the agent's wording, unverified)"
+        )
+        assert shown[label + 1] == f"“{got}”"
 
 
 def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
     audit = texts(sl.approval_blocks({**CODE_PAYLOAD, "audit": True}, "http://console"))
-    assert any(
-        t.startswith("*Reply the customer got* (written by code from the amounts above)") for t in audit
-    )
+    assert f"*Reply the customer got* (written by code)\n{CODE_REPLY}" in audit
     escalation = {
         **CODE_PAYLOAD,
         "proposal": {
@@ -201,7 +237,7 @@ def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
         },
     }
     assert any(
-        t.startswith("*Reply the customer will get* (written by code)\n")
+        t.startswith("*Reply the customer gets if you approve* (written by code)\n")
         for t in texts(sl.approval_blocks(escalation, "http://console"))
     )
     # A row from before replies were kept apart: its text is shown as the model's, quoted like any model text.

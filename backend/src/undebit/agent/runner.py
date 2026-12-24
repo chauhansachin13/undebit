@@ -17,11 +17,12 @@ from langgraph.types import Command
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from undebit.agent.graph import rationale_source
 from undebit.agent.messages import holding_reply
 from undebit.autonomy import strata
 from undebit.autonomy.audits import apply_verdict
 from undebit.cases import add_event, create_case, set_status, tell_customer
-from undebit.db.models import Approval, Case, CaseEvent, Execution, Proposal
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
 from undebit.deps import Deps
 from undebit.domain import CaseStatus
 from undebit.guardrails.reply_facts import describe_findings
@@ -397,6 +398,7 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
         executions = (
             await s.scalars(select(Execution).where(Execution.case_id == case_id).order_by(Execution.id))
         ).all()
+        told = set((await s.scalars(select(Notification.body).where(Notification.case_id == case_id))).all())
     return {
         "id": case.id,
         "reference": case.reference,
@@ -428,8 +430,11 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
                 # source llm: the model's own wording, never sent; the reply is outgoing_reply, written by code.
                 "customer_message": p.customer_message,
                 "outgoing_reply": p.outgoing_reply,
+                # Whether the customer was sent this proposal's text (not after a rejection, for example).
+                "reply_sent": (p.outgoing_reply or p.customer_message) in told,
                 "draft_findings": describe_findings((p.features or {}).get("draft_findings")),
                 "rationale": p.rationale,
+                "rationale_source": rationale_source(p),
                 "guardrail_ok": p.guardrail_ok,
                 "findings": p.findings,
                 "risk_score": p.risk_score,

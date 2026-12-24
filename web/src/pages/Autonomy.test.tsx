@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StratumRow } from "../api";
-import { driftText, standing } from "./Autonomy";
+import { driftText, noCertificates, standing } from "./Autonomy";
 
 describe("driftText", () => {
   it("shows the level against the limit, and a dash when there is no alarm", () => {
@@ -39,5 +39,11 @@ describe("standing", () => {
       why: "error rate rose recently",
     });
     expect(standing({ ...row, certified: false }).label).toBe("Shadow mode");
+  });
+
+  it("does not say 'not earned yet' about a certificate that was taken away", () => {
+    const fresh = { ...row, certified: false };
+    expect(noCertificates([fresh])).toContain("has not earned any certificates yet");
+    expect(noCertificates([fresh, { ...fresh, revoked: true }])).toContain("holds no certificate at the moment");
   });
 });

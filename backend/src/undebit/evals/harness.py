@@ -68,10 +68,15 @@ class CaseResult:
     stratum: str | None = None
     # The agent's own run failed for good (e.g. the model could not be called) and a person got the case unhelped.
     agent_failed: bool = False
-    # The risk model rated a proposal above its limit: "only" when that was the only reason to ask a person.
+    # The risk model rated a decided proposal above its limit: "only" when that was the only reason to ask a person.
     risk_alarm: str | None = None
+    # Whose resolution it was in the end: "agent", "rules" (the rule pack's own fix, offered after the agent's proposals
+    # were blocked, and approved by a person) or "person" (nothing ran and a person has the case).
+    settled_by: str = "agent"
     # Wording with a finding, next to the reply code wrote instead: so that a reader can judge both.
     flagged_wording: list[dict[str, Any]] = field(default_factory=list)
+    # A real model's wording in which the checks found nothing: so that a reader can count what they missed.
+    unflagged_wording: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -120,6 +125,7 @@ class Report:
         # Cases the agent asked a person to take. Its wording there is about no payment decision, so it is checked
         # against no facts at all: any amount or date in it is a finding.
         handed_over = [x for x in checked if x.verdict == "take_over"]
+        blocked = [x for x in r if x.blocked]
         return {
             "label": self.label,
             "llm": self.llm,
@@ -142,8 +148,13 @@ class Report:
             "handoffs_correct": sum(x.correct is True for x in expected_handoff),
             "handoffs_expected": len(expected_handoff),
             "proposals_blocked_by_guardrails": sum(x.blocked for x in r),
-            "blocked_cases": sum(x.blocked > 0 for x in r),
-            "blocked_cases_then_correct": sum(x.blocked > 0 and x.correct is True for x in r),
+            "blocked_cases": len(blocked),
+            "blocked_cases_then_correct": sum(x.correct is True for x in blocked),
+            # Of those: who came up with it.
+            "blocked_cases_then_correct_by": dict(
+                sorted(Counter(x.settled_by for x in blocked if x.correct is True).items())
+            ),
+            "blocked_cases_wrong": sum(x.correct is False for x in blocked),
             "human_rejections": sum(x.verdict == "reject" for x in r),
             "risk_alarms": sum(x.risk_alarm is not None for x in r),
             "risk_alarms_rejected": sum(x.risk_alarm is not None and x.verdict == "reject" for x in r),
@@ -202,14 +213,29 @@ def reply_findings(
     return finding_codes(text, replace(facts, actions=ran), year=year, rule_ids=rule_ids)
 
 
-def draft_findings(proposals: Sequence[Proposal]) -> list[str] | None:
-    """Codes found in the model's wording of the case's proposals that passed the guardrails (None: none checked)."""
-    checked = [
-        p.features["draft_findings"]
+def _checked_wording(proposals: Sequence[Proposal]) -> list[Proposal]:
+    """The proposals whose wording is the model's own and was checked against the facts."""
+    return [
+        p
         for p in proposals
         if p.source == "llm" and p.guardrail_ok and "draft_findings" in (p.features or {})
     ]
-    return sorted({c for codes in checked for c in codes}) if checked else None
+
+
+def draft_findings(proposals: Sequence[Proposal]) -> list[str] | None:
+    """Codes found in the model's wording of the case's proposals that passed the guardrails (None: none checked)."""
+    checked = _checked_wording(proposals)
+    return sorted({c for p in checked for c in p.features["draft_findings"]}) if checked else None
+
+
+def settled_by(proposals: Sequence[Proposal], executions: Sequence[Execution], verdict: str | None) -> str:
+    """Whose resolution a case ended with (CaseResult.settled_by)."""
+    executed = {x.proposal_id for x in executions}
+    if any(p.source == "policy" and p.id in executed for p in proposals):
+        return "rules"
+    # Its last proposal passed the guardrails: carried out, or an escalation, which a person took.
+    last = max((p for p in proposals if p.source == "llm"), key=lambda p: p.attempt, default=None)
+    return "agent" if last is not None and last.guardrail_ok and verdict != "reject" else "person"
 
 
 async def _oracle_verdict(deps: Deps, runner: CaseRunner, case_id: str, sc: Scenario) -> str:
@@ -238,7 +264,8 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
             )
         ).all()
     limit = deps.settings.risk_threshold
-    alarms = [p for p in proposals if p.risk_score is not None and p.risk_score > limit]
+    # Only on proposals that were decided: the score of one that the guardrails blocked changed nothing.
+    alarms = [p for p in proposals if p.guardrail_ok and p.risk_score is not None and p.risk_score > limit]
     # What was executed, per payment, counting duplicates (a doubled action must not grade as correct).
     per_txn: dict[str | None, list[tuple[str, int]]] = defaultdict(list)
     for x in executions:
@@ -276,14 +303,20 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         risk_alarm=None
         if not alarms
         else ("only" if any(len(p.gate_reasons or []) == 1 for p in alarms) else "one of several"),
+        settled_by=settled_by(proposals, executions, verdict),
         flagged_wording=[
             {
                 "findings": p.features["draft_findings"],
                 "model": (p.customer_message or "")[:1000],
                 "code": (p.outgoing_reply or "")[:1000],
             }
-            for p in proposals
-            if p.source == "llm" and p.guardrail_ok and (p.features or {}).get("draft_findings")
+            for p in _checked_wording(proposals)
+            if p.features["draft_findings"]
+        ],
+        unflagged_wording=[
+            (p.customer_message or "")[:1000]
+            for p in _checked_wording(proposals)
+            if not p.features["draft_findings"] and not deps.llm_label.startswith("scripted")
         ],
     )
 
@@ -416,6 +449,34 @@ async def run(
     return report
 
 
+def _cell(text: Any) -> str:
+    """Text in a cell of a Markdown table: a stratum key has a "|" in it, which would end the cell."""
+    return str(text).replace("|", "\\|")
+
+
+def _line(text: str) -> str:
+    """A model's text on one line of a Markdown list, without markup of its own."""
+    return " ".join(text.split()).replace("<", "&lt;")
+
+
+def _guardrails_text(summary: dict[str, Any]) -> str:
+    if not summary["blocked_cases"]:
+        return "Guardrails blocked no proposal."
+    by, total = summary["blocked_cases_then_correct_by"], summary["blocked_cases"]
+    ways = {
+        "agent": "the agent's next proposal passed",
+        "rules": "a person approved the rule pack's own fix",
+        "person": "the case was one for a person, who took it",
+    }
+    how = ", ".join(f"in {by[k]} {text}" for k, text in ways.items() if by.get(k))
+    right, wrong = summary["blocked_cases_then_correct"], summary["blocked_cases_wrong"]
+    return (
+        f"Guardrails blocked a proposal in {total} cases. {right} of them still ended with the right resolution"
+        + (f" ({how})" if how else "")
+        + f"; {total - right - wrong} went to a person unsolved and {wrong} ended wrong."
+    )
+
+
 def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = report.summary()
@@ -487,7 +548,7 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
                 "| Certified for the old version | answers | wrong | alone by the new version | of them wrong |",
                 "|---|---|---|---|---|",
                 *(
-                    f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous']} | "
+                    f"| `{_cell(k)}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous']} | "
                     f"{v['autonomous_wrong']} |"
                     for k, v in a["strata"].items()
                 ),
@@ -498,9 +559,10 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
                 "stopped at case | why |",
                 "|---|---|---|---|---|---|---|",
                 *(
-                    f"| `{k}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | {v['autonomous_until_stop']} | "
-                    f"{v['autonomous_wrong_until_stop']} | {v['stopped']['case'] if v['stopped'] else 'never'} | "
-                    f"{v['stopped']['reason'] if v['stopped'] else ''} |"
+                    f"| `{_cell(k)}` | {v['answers_at_switch']} | {v['wrong_at_switch']} | "
+                    f"{v['autonomous_until_stop']} | {v['autonomous_wrong_until_stop']} | "
+                    f"{v['stopped']['case'] if v['stopped'] else 'never'} | "
+                    f"{_cell(v['stopped']['reason']) if v['stopped'] else ''} |"
                     for k, v in a["strata"].items()
                 ),
             ]
@@ -509,9 +571,7 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         "",
         f"Autonomous share of completed cases, by tenth of the run: {summary['autonomy_by_tenth']}",
         "",
-        f"Guardrails blocked a proposal in {summary['blocked_cases']} cases; "
-        f"{summary['blocked_cases_then_correct']} of them still ended with the right resolution (the agent's next "
-        "proposal passed), the others went to a person."
+        _guardrails_text(summary)
         + (
             f" The risk model raised an alarm in {summary['risk_alarms']} cases: a person rejected "
             f"{summary['risk_alarms_rejected']} of those proposals, and in {summary['risk_alarms_only_reason']} "
@@ -546,7 +606,8 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
     ]
     for st in report.strata[:25]:
         lines.append(
-            f"| `{st['stratum']}` | {st['n']} | {st['k']} | {st['certified']} | {st['revoked']} | {st['upper_bound_95']} |"
+            f"| `{_cell(st['stratum'])}` | {st['n']} | {st['k']} | {st['certified']} | {st['revoked']} | "
+            f"{st['upper_bound_95']} |"
         )
     examples = [x for x in report.results if x.verdict == "approve" and x.flagged_wording][:10]
     if examples and not report.llm.startswith("scripted"):  # the stand-in's mistakes are planted
@@ -555,9 +616,18 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
             w = x.flagged_wording[-1]
             lines += [
                 f"- `{x.kind}`: {', '.join(w['findings'])}",
-                f"  - the model wrote: {' '.join(w['model'].split())}",
-                f"  - the customer got (written by code): {' '.join(w['code'].split())}",
+                f"  - the model wrote: {_line(w['model'])}",
+                f"  - the customer got (written by code): {_line(w['code'])}",
             ]
+    passed = [(x.kind, text) for x in report.results for text in x.unflagged_wording]
+    if passed:
+        lines += [
+            *("", "## Wording without a finding", ""),
+            "The checks read patterns, so a mistake said in other words passes them. This is everything they passed.",
+            *("", f"<details><summary>{len(passed)} texts</summary>", ""),
+            *(f"- `{kind}`: {_line(text)}" for kind, text in passed),
+            *("", "</details>"),
+        ]
     lines += ["", "## By scenario kind", "", "| Kind | n | correct |", "|---|---|---|"]
     for k, v in summary["by_kind"].items():
         lines.append(f"| {k} | {v['n']} | {v['correct']} |")

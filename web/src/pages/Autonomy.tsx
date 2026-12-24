@@ -25,6 +25,11 @@ export function standing(s: StratumRow): { label: string; tone: string; why?: st
   return { label: "Shadow mode", tone: "" };
 }
 
+/** Why nothing runs alone: this agent has not earned a certificate yet, or it has lost those it had. */
+export function noCertificates(strata: StratumRow[]): string {
+  return strata.some((s) => s.revoked) ? "This agent version holds no certificate at the moment." : "This agent version has not earned any certificates yet.";
+}
+
 function Standing({ row }: { row: StratumRow }) {
   const { label, tone, why } = standing(row);
   return (
@@ -66,7 +71,7 @@ export default function Autonomy() {
       )}
       {data && data.strata.length > 0 && !data.strata.some((s) => s.certified) && (
         <div className="banner warn">
-          This agent version has not earned any certificates yet. Every decision goes to a person until each kind of case earns one
+          {noCertificates(data.strata)} Every decision goes to a person until its kind of case earns one
           {data.clean_answers_needed ? ` (${data.clean_answers_needed} correct answers with none wrong)` : ""}.
         </div>
       )}

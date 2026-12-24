@@ -73,6 +73,7 @@ def fallback_text(p: dict[str, Any]) -> str:
 
 
 DRAFT_CHARS = 300  # how much of the agent's own wording a card quotes
+COMPLAINT_CHARS = 600  # and of what the customer wrote
 _DOTS = ".\u3002\uff0e\uff61"  # browsers read the three other full stops as dots in an address too
 # Anything Slack or a browser could turn into a link: a scheme, "www.", a dotted name in any script, an IPv4 address
 # (only run on the short quoted draft).
@@ -88,8 +89,8 @@ def _clip(text: str, limit: int) -> str:
 
 
 def defang(text: str) -> str:
-    """Model text shown to a person, with every link made unclickable (example[.]com, hxxps[://]): Slack turns
-    a dotted name into a link, and an approver should see that the model wrote a link, not be one click from it."""
+    """Text from outside shown to a person, with every link made unclickable (example[.]com, hxxps[://]): Slack turns
+    a dotted name into a link, and an approver should see that there was a link, not be one click from it."""
 
     def cut(m: re.Match[str]) -> str:
         broken = re.sub(f"[{_DOTS}]", "[.]", m.group(0).replace("://", "[://]"))
@@ -98,39 +99,52 @@ def defang(text: str) -> str:
     return _LINKISH.sub(cut, text)
 
 
-def model_text(text: str) -> dict[str, Any]:
-    """Text a model wrote, as one quoted paragraph of plain text: without line breaks, formatting or invisible
-    characters it cannot pass for the card's own headings, and no link in it works."""
+def quoted(text: str, limit: int = DRAFT_CHARS) -> dict[str, Any]:
+    """Text that a model or a customer wrote, as one quoted paragraph of plain text: without line breaks, formatting
+    or invisible characters it cannot pass for the card's own headings, and no link in it works."""
     visible = "".join(c for c in text if unicodedata.category(c) != "Cf")
-    quote = defang(_clip(" ".join(visible.split()), DRAFT_CHARS))
+    quote = defang(_clip(" ".join(visible.split()), limit))
     return {"type": "plain_text", "text": f"“{esc(quote)}”", "emoji": False}
 
 
+def _said(heading: str, text: str) -> dict[str, Any]:
+    """What code wrote to the customer."""
+    return {"type": "section", "text": {"type": "mrkdwn", "text": f"{heading}\n{esc(_clip(text, 600))}"}}
+
+
 def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
-    """The reply the customer gets, labelled by who wrote it, and the agent's own wording apart from it, labelled
-    as unverified model text with what code found in it. Payloads without reply_source come from rows made before
-    replies were written by code: their text is shown as the agent's."""
+    """The reply, labelled by who wrote it and by whether the customer gets it, got it or never will, and the agent's
+    own wording apart from it, labelled as unverified model text with what code found in it. Payloads without
+    reply_source come from rows made before replies were written by code: their text is shown as the agent's."""
     prop = p["proposal"]
-    money = any(a.get("amount_paise") for a in prop.get("actions", []))
-    if prop.get("reply_source") != "code":
+    by_code = prop.get("reply_source") == "code"
+    if not p.get("audit") and p.get("status", "PENDING") not in ("PENDING", "CLAIMED"):
+        # Decided. What the customer was told depends on the answer and on what happened next, not on this proposal.
+        got = p.get("customer_got")
+        if not got:
+            blocks = [_said("*Nothing sent to the customer yet*", "The case is still open.")]
+        elif by_code:
+            blocks = [_said("*Reply the customer got* (written by code)", got)]
+        else:
+            heading = "*Reply the customer got* (older record: it can be the agent's wording, unverified)"
+            blocks = [{"type": "context", "elements": [{"type": "mrkdwn", "text": heading}, quoted(got)]}]
+    elif not by_code:
         heading = "*Reply to the customer* (older record: the agent's wording, model text, unverified)"
-        return [
-            {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": heading}, model_text(prop.get("reply") or "")],
-            }
-        ]
-    heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer will get*"
-    heading += " (written by code from the amounts above)" if money else " (written by code)"
-    blocks: list[dict[str, Any]] = [
-        {
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": f"{heading}\n{esc(prop.get('reply') or '')[:600]}"},
-        }
-    ]
+        text = quoted(prop.get("reply") or "")
+        return [{"type": "context", "elements": [{"type": "mrkdwn", "text": heading}, text]}]
+    else:
+        money = any(a.get("amount_paise") for a in prop.get("actions", []))
+        heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer gets if you approve*"
+        # An audit shows what was sent, for amounts that can be a day later than those proposed.
+        heading += (
+            " (written by code from the amounts above)"
+            if money and not p.get("audit")
+            else " (written by code)"
+        )
+        blocks = [_said(heading, prop.get("reply") or "")]
     if prop.get("model_draft"):
         label = {"type": "mrkdwn", "text": "*Agent's own wording* (model text, unverified, not sent)"}
-        elements = [label, model_text(prop["model_draft"])]
+        elements = [label, quoted(prop["model_draft"])]
         if notes := "\n".join(f"• {esc(f['message'])}" for f in prop.get("draft_findings") or []):
             elements.append({"type": "mrkdwn", "text": notes})
         blocks.append({"type": "context", "elements": elements})
@@ -168,8 +182,11 @@ def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]
         },
         {"type": "section", "fields": fields},
         {
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*Customer wrote*\n>{esc(p['customer_message'])[:600]}"},
+            "type": "context",
+            "elements": [
+                {"type": "mrkdwn", "text": "*Customer wrote*"},
+                quoted(p["customer_message"], COMPLAINT_CHARS),
+            ],
         },
         *reply_blocks(p),
         {"type": "section", "text": {"type": "mrkdwn", "text": f"*Why a person is needed*\n{why}"}},
