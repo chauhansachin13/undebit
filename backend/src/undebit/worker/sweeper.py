@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -171,8 +171,9 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
     return stats
 
 
-async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> set[str]:
-    """Cases whose run stopped half way, and cases with a decision that was claimed but never applied.
+async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> dict[str, datetime | None]:
+    """Cases whose run stopped half way, and cases with a decision that was claimed but never applied, each with the run
+    marker it has.
 
     With `now`, only those that have looked stuck for a while: another process may still be running them (it
     refreshes the case's marker every minute). Without it, all of them, which is right only where no other
@@ -180,7 +181,9 @@ async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> set[str]:
     unfinished: Any = Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value])
     marked: Any = Case.run_started_at.is_not(None)  # the run marker was never cleared
     claimed = (
-        select(Approval.case_id).join(Case, Case.id == Approval.case_id).where(Approval.status == "CLAIMED")
+        select(Case.id, Case.run_started_at)
+        .join(Approval, Case.id == Approval.case_id)
+        .where(Approval.status == "CLAIMED")
     )
     if now is not None:
         unfinished = and_(
@@ -190,9 +193,9 @@ async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> set[str]:
         since = now - CLAIM_STALE_AFTER
         claimed = claimed.where(Approval.decided_at < since, _no_sign_of_life(since))
     async with deps.sessions() as s:
-        stale = (await s.scalars(select(Case.id).where(or_(unfinished, marked)))).all()
-        decided = (await s.scalars(claimed)).all()
-    return {*stale, *decided}
+        stale = (await s.execute(select(Case.id, Case.run_started_at).where(or_(unfinished, marked)))).all()
+        decided = (await s.execute(claimed)).all()
+    return {case_id: marker for case_id, marker in (*stale, *decided)}
 
 
 def _no_sign_of_life(since: datetime) -> Any:
@@ -200,13 +203,14 @@ def _no_sign_of_life(since: datetime) -> Any:
     return or_(Case.run_started_at.is_(None), Case.run_started_at < since)
 
 
-async def recover_cases(runner: CaseRunner, case_ids: Iterable[str]) -> int:
-    """Re-drive each case from its last checkpoint (CaseRunner.recover is safe to repeat: approvals are
-    reused and every money movement has an idempotency key). Returns how many were re-driven."""
+async def recover_cases(runner: CaseRunner, cases: Mapping[str, datetime | None]) -> int:
+    """Re-drive each case from its last checkpoint, one after the other (CaseRunner.recover is safe to repeat: approvals
+    are reused and every money movement has an idempotency key). By the time a case's turn comes its run may have shown
+    that it is alive; then its marker is another one, and it is left alone. Returns how many were re-driven."""
     recovered = 0
-    for case_id in case_ids:
+    for case_id, marker in cases.items():
         try:
-            if await runner.recover(case_id):
+            if await runner.recover(case_id, marker):
                 recovered += 1
         except Exception as exc:  # one broken case must not stop the others
             log.warning("sweeper.recover_failed", case_id=case_id, error=str(exc))

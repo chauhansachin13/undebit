@@ -121,9 +121,9 @@ export interface ApprovalPayload {
   case_id: string;
   reference: string;
   route: string | null;
-  /** What the customer wrote (customer_message_source "customer"). */
+  /** What the customer wrote, or ("code") a note that there was no complaint. */
   customer_message: string;
-  customer_message_source?: "customer";
+  customer_message_source?: "customer" | "code";
   transaction: TxnSummary | null;
   proposal: {
     actions: Action[];
@@ -157,7 +157,7 @@ export interface StratumRow {
   /** The drift alarm's level; the stratum loses autonomy when it reaches drift_threshold. */
   drift?: number | null;
   pending_audits?: number;
-  /** Certified, but people decide until overdue answers are in: how many wait, and for how long. */
+  /** Certified, but every case of this kind goes to a person at the moment: why. */
   paused?: string | null;
   n: number;
   wrong: number;

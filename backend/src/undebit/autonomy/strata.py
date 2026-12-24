@@ -81,6 +81,16 @@ async def open_request(
     return request, True
 
 
+async def newest_request(session: AsyncSession, case_id: str) -> Approval | None:
+    """The last approval request of a case (not an audit). A person can answer it while it is PENDING."""
+    return await session.scalar(
+        select(Approval)
+        .where(Approval.case_id == case_id, Approval.audit.is_(False))
+        .order_by(Approval.seq.desc())
+        .limit(1)
+    )
+
+
 async def waiting(session: AsyncSession, key: str | None = None) -> dict[str, tuple[int, datetime]]:
     """For every stratum (or one) with unanswered requests: how many of them are audits, and when the oldest was
     asked."""
@@ -109,6 +119,7 @@ def state_of(key: str, row: Stratum | None, open_requests: tuple[int, datetime] 
         revoked=row.revoked,
         pending_audits=audits,
         oldest_pending_at=oldest,
+        rules=row.rules,
     )
 
 
@@ -170,6 +181,7 @@ async def record_label(
         prior=prior,
         drift_threshold=drift_threshold,
         version=version,
+        wrong=not correct,
     )
 
 
@@ -183,9 +195,11 @@ async def advance(
     prior: Prior = (1.0, 1.0),
     drift_threshold: float = 0.0,
     version: str | None = None,
+    wrong: bool = False,
 ) -> dict[str, Any]:
     """Count every answer that is next in line, in decision order, and act on what they say. `version` is the agent
-    version that runs now; eps, alpha, the prior and the threshold are its settings (see rules_of)."""
+    version that runs now; eps, alpha, the prior and the threshold are its settings (see rules_of). `wrong`: the answer
+    that has just come in says that the decision was wrong."""
     row, newest = await _lock(session, key)
     change: dict[str, Any] = {"stratum": key}
     if split_version(key)[1] == version:
@@ -199,21 +213,17 @@ async def advance(
     # None: asked by another version that has not counted an answer of this kind itself. The answers are counted, and
     # the first one that comes in under that version runs its test.
     rules = row.rules
+    ends = wrong and rules is None
     if row.last_seq is None:
         # A row from before decisions were counted in order: its counters hold the answers it had. The few decisions
-        # waiting for an answer at that moment are not counted.
+        # waiting for an answer at that moment are not counted (but see `ends`).
         row.last_seq = newest
-    for seq, wrong in await _answered(session, key, after=row.last_seq):
+    for seq, was_wrong in await _answered(session, key, after=row.last_seq):
         row.last_seq = seq
         row.n += 1
-        row.k += wrong
+        row.k += was_wrong
         if rules is None:
-            if wrong and row.certified:
-                # Certified by a release that did not store its settings here yet, so neither its test nor its alarm
-                # can be run on this answer: the certificate ends.
-                _reset(row, NO_SETTINGS, at, newest)
-                change.update(revoked=True, reason=NO_SETTINGS)
-                break
+            ends |= was_wrong
             continue
         # A stratum that loses its certificate keeps every answer it has: starting it afresh whenever it looks bad
         # would hand a bad agent one attempt after another at a certificate.
@@ -228,10 +238,15 @@ async def advance(
             row.esr = row.esr_value = None
             change["lost_certificate"] = True
             change.pop("certified", None)
+    if ends and row.certified:
+        # Certified by a release that did not store its settings here yet, so neither its test nor its alarm can be run
+        # on a wrong answer: the certificate ends, whichever decision the answer was about.
+        _reset(row, NO_SETTINGS, at, newest)
+        change.update(revoked=True, reason=NO_SETTINGS)
     if rules and row.certified and row.esr is not None and rules["drift_threshold"] > 0:
         state = list(row.esr)
-        for seq, wrong in await _answered(session, key, after=row.esr_last_seq or 0, audits_only=True):
-            state = esr_update(state, wrong, rules["eps"], rules["drift_alternatives"])
+        for seq, was_wrong in await _answered(session, key, after=row.esr_last_seq or 0, audits_only=True):
+            state = esr_update(state, was_wrong, rules["eps"], rules["drift_alternatives"])
             row.esr_last_seq = seq
             if esr_statistic(state) >= rules["drift_threshold"]:
                 change.update(revoked=True, reason=DRIFT, detector=round(esr_statistic(state), 1))

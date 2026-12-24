@@ -336,6 +336,20 @@ _TO_YOU = re.compile(r"\b(?:to|in|into)\s+(?:you|your)\b|\bback\b", re.I)
 _EITHER_WAY = re.compile(
     r"\b(?:credited|paid|transferred|deposited|remitted)(?:\s+(?:to|into|in)\s+your?)?$", re.I
 )
+# "The beneficiary's account was credited", "the merchant was paid", "Ravi Kumar's account was credited".
+_THEY_GOT = re.compile(
+    r"\b(?:(?:beneficiary|receiver|recipient|payee|merchant|seller|shop)(?:['’]s)?|(?-i:[A-Z])\w+['’]s)"
+    r"\s+(?:(?:bank\s+)?account\s+)?$",
+    re.I,
+)
+# What was handed on is the case, not money: "transferred to a colleague", "returned to our review team".
+_HANDED_ON = re.compile(r"\b(?:transferr|return)(?:ed|ing)$", re.I)
+_A_SUM = re.compile(_MONEY, re.I)
+_TO_STAFF = re.compile(
+    r"[^.!?;]{0,30}?\bto\s+(?:an?|the|our|another|one)\s+(?:\w+\s+){0,4}?"
+    r"(?:colleagues?|teams?|specialists?|agents?|person|department|desk|officer|executive)\b",
+    re.I,
+)
 _CLAUSE = re.compile(r"[.!?;:](?=\s|$)|,(?=\s)|\s[-–—]\s|\b(?:but|so)\b", re.I)
 _TLDS = "com|in|net|org|co|io|app|link|xyz|info|biz|me|ly"
 # A scheme, "www.", or a name ending in a known top-level domain. Model text is untrusted, so every pattern here
@@ -366,6 +380,10 @@ _SECRET_PLEASE = re.compile(
     rf"(?:\byour\s+(?:\w+\s+)?|{_HEADLINE}){_SECRET_WORDS}\s*,?\s+(?:please|pls|plz)\s*(?:[,.!?]|$|and\b)",
     re.I,
 )
+# "Your OTP is required to confirm the refund."
+_SECRET_NEEDED = re.compile(
+    rf"{_SECRET_WORDS}\s+(?:is|are|will\s+be)\s+(?:\w+\s+)?(?:required|needed|necessary|mandatory)\b", re.I
+)
 _POINTS_BACK = re.compile(
     r"(?:\w+\s+){1,3}?(?:it|them|both|these|those|the\s+same)\b", re.I
 )  # "..., so please provide it", "key it in"
@@ -391,6 +409,12 @@ _WARNS = _any_of(
     r"\b(?:any|some)(?:one|body)\b[^.!?,;]{0,40}?\b(?:ask(?:s|ed|ing)?|wants?|tells?)\b",
     r"\b(?:fraud(?:ster)?s?|scam(?:mer)?s?|criminals?|phishing|fake|unsafe|dangerous|risky)\b",
 )
+# "Ignore any call or message asking for your OTP": what others do, unless the call is ours ("our call asking for ...").
+_THEIR_CALL = re.compile(
+    r"^(?!.*\b(?:we|our|i|my)\b).*\b(?:calls?|callers?|messages?|sms|e-?mails?|links?|requests?|person|people|text)\s+$",
+    re.I,
+)
+_WHEN = re.compile(r"\b(?:if|when|whenever|where|wherever|whether)\b", re.I)
 _ONLY_THERE = re.compile(
     r"\bonly\s+(?:on|in|at|when|while|to|inside)\b|\b(?:to|with)\s+(?:no\s+one|nobody|none)\b", re.I
 )
@@ -529,6 +553,10 @@ def _sentence_around(text: str, start: int, end: int) -> tuple[str, str]:
 def _asks_for_secret(text: str) -> bool:
     if _SECRET_PLEASE.search(text):
         return True
+    for m in _SECRET_NEEDED.finditer(text):
+        before, after = _sentence_around(text, m.start(), m.end())
+        if not (_NEGATION.search(before + m.group()) or _WHEN.search(before) or _ONLY_THERE.search(after)):
+            return True  # not "no PIN is needed", or "when your PIN is needed, enter it only in your own app"
     for m in _ASK.finditer(text):
         before, after = _sentence_around(text, m.start(), m.end())
         if stop := _ENDS_REACH.search(after):
@@ -552,6 +580,8 @@ def _asks_for_secret(text: str) -> bool:
         if _AS_YOU_DO.search(before) and not _TO_US.search(asked):
             continue
         if not before.strip() and _THE_ACT.match(asked):
+            continue
+        if _THEIR_CALL.search(before) and m.group().lower().startswith("asking"):
             continue
         if _WE_DO.search(before) and not _WE_WANT.match(m.group()):
             continue
@@ -583,9 +613,12 @@ def _claims(pattern: re.Pattern[str], text: str) -> bool:
             continue
         if (
             _EITHER_WAY.search(m.group())
-            and (_ELSEWHERE.search(after) or _ELSEWHERE.search(clause))
+            and (_ELSEWHERE.search(after) or _ELSEWHERE.search(clause) or _THEY_GOT.search(clause))
             and not _TO_YOU.search(after)
         ):
+            continue
+        staff = _TO_STAFF.match(after) if _HANDED_ON.search(m.group()) else None
+        if staff and not _A_SUM.search(clause + m.group() + staff.group()):
             continue
         return True
     return False
@@ -645,7 +678,7 @@ def extract_claims(text: str, *, year: int, rule_ids: Iterable[str] = ()) -> Cla
     chars = list(clean)
     for m in found:  # a reference is not an amount, a date or a look-alike number
         chars[m.start() : m.end()] = " " * (m.end() - m.start())
-    rest = "".join(chars)
+    rest = re.sub(" {2,}", " ", "".join(chars))  # the patterns are linear only without runs of blanks
     pattern = _codes_pattern(tuple(rule_ids))
     codes = sorted({m.group(0).lower() for m in pattern.finditer(rest)}) if pattern else []
     if _ANNEX_ROW.search(rest):

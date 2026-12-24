@@ -133,3 +133,7 @@ def amount_band(paise: int) -> str:
     if paise <= 1_00_000_00:
         return "<=1L"
     return ">1L"
+
+
+# Every amount of a band is above this. The first band also holds decisions that pay nothing, which no limit stops.
+BAND_FLOOR = {"<=2k": -1, "<=10k": 2_000_00, "<=1L": 10_000_00, ">1L": 1_00_000_00}

@@ -15,6 +15,7 @@ import math
 import re
 import unicodedata
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -34,7 +35,7 @@ from undebit.api.limits import SlidingWindowLimiter
 from undebit.autonomy import strata
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.certify import decisions_needed
-from undebit.autonomy.gate import answers_still_needed, overdue_answers, split_version
+from undebit.autonomy.gate import answers_still_needed, held_back, split_version
 from undebit.bootstrap import App, DbSimClock, start_app, stop_app
 from undebit.cases import add_event
 from undebit.config import Settings, get_settings
@@ -140,10 +141,10 @@ def create_app(
             "UNDEBIT_CHANNEL_TOKEN must be set outside dev: the customer endpoint would be open to anyone"
         )
 
-    async def finish_cut_off_runs(app: App, case_ids: set[str]) -> None:
-        retry, give_up = set(), set()
+    async def finish_cut_off_runs(app: App, cases: dict[str, datetime | None]) -> None:
+        retry, give_up = {}, set()
         async with app.sessions() as s:
-            for case_id in sorted(case_ids):
+            for case_id, marker in sorted(cases.items()):
                 tries = await s.scalar(
                     select(func.count())
                     .select_from(CaseEvent)
@@ -155,17 +156,20 @@ def create_app(
                 await add_event(
                     s, case_id, "startup_recovery", "system", app.deps.now(), text=f"restart {tries + 1}"
                 )
-                retry.add(case_id)
+                retry[case_id] = marker
             await s.commit()
         for case_id in give_up:
-            await app.runner.give_up(case_id, f"its run was cut off by {MAX_STARTUP_RECOVERIES} restarts")
+            try:
+                await app.runner.give_up(case_id, f"its run was cut off by {MAX_STARTUP_RECOVERIES} restarts")
+            except Exception as exc:  # one broken case must not stop the others
+                log.warning("sandbox.give_up_failed", case_id=case_id, error=str(exc))
         recovered = await recover_cases(app.runner, retry)
         log.info("sandbox.startup_recovery", cases=len(retry), recovered=recovered, gave_up=len(give_up))
 
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         app = api.state.core = await start_app(settings, checkpointer=checkpointer, with_slack=with_slack)
-        cut_off: set[str] = set()
+        cut_off: dict[str, datetime | None] = {}
         if settings.sandbox:
             # The sandbox runs everything in this one process and nothing has started yet, so an unfinished
             # case, a run marker or a claimed decision can only be what a restart cut off. The sweeper would
@@ -553,7 +557,6 @@ def create_app(
             base, version = split_version(r.key)
             if not all_versions and version != current:
                 continue
-            rules = r.rules or {"eps": eps, "alpha": alpha, "prior": prior}
             state = strata.state_of(r.key, r, waiting.get(r.key))
             out.append(
                 {
@@ -566,18 +569,19 @@ def create_app(
                     "revoked": r.revoked,
                     "revoke_reason": r.revoke_reason,
                     "upper_bound": r.upper_bound,
-                    "needs_more": None
-                    if r.certified
-                    else answers_still_needed(r.n, r.k, rules["eps"], rules["alpha"], tuple(rules["prior"])),
+                    "needs_more": None if r.certified else answers_still_needed(state, eps, alpha, prior),
                     # Rows written before strata.py cleared it can still hold the date of a lost certificate.
                     "certified_at": r.certified_at.isoformat() if r.certified and r.certified_at else None,
                     # The drift alarm: it stops the stratum when this reaches drift_threshold.
                     "drift": round(r.esr_value, 1) if r.certified and r.esr_value is not None else None,
                     "pending_audits": state.pending_audits,
-                    # Certified, but the gate sends its cases to people until overdue answers are in.
-                    "paused": overdue_answers(
+                    # Certified, but the gate sends every case of this kind to people at the moment, and why.
+                    "paused": held_back(
                         state,
                         now,
+                        kill_switch=settings.kill_switch,
+                        risk_model_missing=settings.require_risk_model and app.deps.risk is None,
+                        max_amount_paise=settings.autonomy_max_amount_paise,
                         max_pending_audits=settings.autonomy_max_pending_audits,
                         max_answer_age_hours=settings.autonomy_max_answer_age_hours,
                     )

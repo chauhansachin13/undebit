@@ -59,10 +59,13 @@ from undebit.guardrails.reply_facts import (
 )
 from undebit.ledger import step_id
 from undebit.ml.intent import route_from_transaction
-from undebit.policy import Assessment
+from undebit.policy import Assessment, RecommendedAction
 
 MAX_AGENT_STEPS = 10
 BY_CODE = "by_code"  # how the id of an escalation starts that code submitted in the model's place
+
+
+RUNNING = (CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value)  # no request yet, and nothing carried out
 
 
 class RunTakenOver(Exception):
@@ -131,6 +134,33 @@ def _answer_invalid(ai: AIMessage) -> list[ToolMessage]:
     ]
 
 
+async def state_at(s: AsyncSession, request: Approval) -> dict[str, Any]:
+    """The state of a run that has asked for this decision, from what is stored with the request: what the approver
+    was shown is what runs."""
+    proposal = await s.get(Proposal, request.proposal_id)
+    actions = [
+        {"action": a["action"], "amount_paise": a["amount_paise"], "reason": ""}
+        for a in (proposal.actions if proposal.guardrail_ok else [])
+        if a["action"] != ActionType.ESCALATE_TO_HUMAN.value
+    ]
+    return {
+        "case_id": request.case_id,
+        "proposal_id": proposal.id,
+        "decision": Decision.HUMAN.value,
+        "gate_reasons": list(request.reasons),
+        "audit": False,
+        "stratum": proposal.stratum,
+        "escalate_only": not actions,
+        "executable": actions,
+        "txn_id": proposal.txn_id,
+    }
+
+
+def _to_run(a: Assessment | None) -> list[RecommendedAction]:
+    """What the rule pack says code can carry out."""
+    return [r for r in (a.recommended if a else ()) if r.action != ActionType.ESCALATE_TO_HUMAN]
+
+
 def _assessment_view(a: Assessment) -> dict[str, Any]:
     return {
         "status": a.status,
@@ -179,6 +209,21 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         if used:
             raise RunTakenOver(proposal.case_id)
         return await s.merge(proposal)
+
+    async def _ahead(s: AsyncSession, case: Case, state: CaseState) -> dict[str, Any] | None:
+        """Two runs of a case can overlap: one was taken for dead, another went on, and then the first woke up. A run that
+        comes to a step the case has left behind must not do it again. While the case waits for a person, this returns
+        the state that waits for the same request, and both runs wait there. A settled case needs no run at all."""
+        if case.status in RUNNING:
+            return None
+        if case.status != CaseStatus.AWAITING_APPROVAL.value:
+            raise RunTakenOver(case.id)
+        request = await strata.newest_request(s, case.id)
+        if request is None or request.proposal_id == state.get("proposal_id"):
+            return None  # this run's own request
+        if state.get("outcome") == "ask_a_person" and request.status not in strata.UNANSWERED:
+            return None  # its own request was answered, and then the facts changed: it asks again
+        return await state_at(s, request)
 
     async def show_request(approval_id: str, kind: str) -> None:
         """Show a request in Slack, once. If a restart cut a step off before the post was recorded, the recovered run
@@ -235,6 +280,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 )
                 if fraud_p >= fraud_cut:  # certified (see ml/intent.py), and never above the configured cap
                     route = Route.FRAUD.value
+            await s.refresh(case, with_for_update=True)
+            if case.status not in RUNNING:
+                raise RunTakenOver(case.id)  # while this step slept, another run did the whole case
             case.route, case.intent_confidence = route, confidence
             case.intent = top[0][0] if top else None
             if verdict.flagged:
@@ -294,6 +342,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         fraud = state["route"] == Route.FRAUD.value
         async with deps.sessions() as s:
             case = await s.get(Case, state["case_id"], with_for_update=True)
+            if case.status not in (*RUNNING, CaseStatus.ESCALATED.value):
+                raise RunTakenOver(case.id)
             if fraud:
                 text = (
                     "Thank you for telling us. Because this may be a payment you did not make, our fraud team will contact you "
@@ -510,6 +560,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         risk_score = deps.risk.score(features) if deps.risk is not None and not escalate_only else None
 
         async with deps.sessions() as s:
+            case = await s.get(Case, state["case_id"], with_for_update=True)
+            ahead = await _ahead(s, case, {})
+            if ahead is not None:
+                return ahead
             stratum_state = await strata.get_state(s, key) if key else None
             gate = ask_gate(
                 GateInput(
@@ -526,7 +580,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 now,
             )
             decision, reasons = gate.decision, list(gate.reasons)
-            reference = (await s.get(Case, state["case_id"])).reference
+            reference = case.reference
             facts = (
                 reply_facts_for(assessment, executable, reference, txn.amount_paise)
                 if assessment is not None and txn is not None
@@ -577,9 +631,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     *(f.message for f in result.blocking),
                 ]
                 if assessment is not None and assessment.covered and txn is not None:
-                    executable = [
-                        r for r in assessment.recommended if r.action != ActionType.ESCALATE_TO_HUMAN
-                    ]
+                    executable = _to_run(assessment)
                     message = compose_reply(
                         {"transaction_date": assessment.t_date.isoformat(), **_assessment_view(assessment)},
                         txn_summary(txn),
@@ -647,7 +699,6 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             row = await _store(s, row)
             if policy_row is not None:
                 policy_row = await _store(s, policy_row)
-            case = await s.get(Case, state["case_id"])
             if txn is not None and (result.ok or policy_row is not None or case.txn_id is None):
                 case.txn_id = txn.id
             if policy_row is not None:
@@ -716,6 +767,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     async def request_approval(state: CaseState) -> dict[str, Any]:
         now = deps.now()
         async with deps.sessions() as s:
+            case = await s.get(Case, state["case_id"], with_for_update=True)
+            ahead = await _ahead(s, case, state)
+            if ahead is not None:
+                return ahead
             approval, created = await strata.open_request(
                 s,
                 case_id=state["case_id"],
@@ -725,7 +780,6 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 audit=False,
             )
             if created:
-                case = await s.get(Case, state["case_id"])
                 await set_status(
                     s,
                     case,
@@ -745,17 +799,18 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     Approval.proposal_id == state["proposal_id"], Approval.audit.is_(False)
                 )
             )
-        interrupt(
-            {"approval_id": approval.id, "case_id": state["case_id"], "proposal_id": state["proposal_id"]}
-        )
-        # The decision is the one claimed atomically in the database (CaseRunner.resume), never the resume
-        # payload: LangGraph can replay an earlier resume value if a previous run of this node failed.
+        if approval.status == "PENDING":
+            interrupt(
+                {"approval_id": approval.id, "case_id": state["case_id"], "proposal_id": state["proposal_id"]}
+            )
+        # The decision is the one claimed atomically in the database (CaseRunner.resume), which then runs this step
+        # again: LangGraph carries no answer of its own, which it could replay after a failure.
         now = deps.now()
         async with deps.sessions() as s:
             approval = await s.get(Approval, approval.id, with_for_update=True)
             verdict = approval.verdict
             if verdict not in VERDICT_STATUS:
-                raise RuntimeError(f"approval {approval.id} resumed without a claimed decision")
+                raise RuntimeError(f"approval {approval.id} has no decision")
             carry_out = (
                 verdict == "approve" and not state.get("escalate_only") and bool(state.get("executable"))
             )
@@ -794,6 +849,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 # This run was taken for dead (a suspended machine, say), and the one that went on handed the case to a
                 # person and told the customer so.
                 step = {"actions": [], "outcome": "with_person"}
+            elif (
+                case.status == CaseStatus.AWAITING_APPROVAL.value and state["decision"] == Decision.AUTO.value
+            ):
+                raise RunTakenOver(case.id)  # the run that went on asked a person instead
             else:
                 step = await _carry_out(s, state, case, proposal, txn_id, now)
             audit_id = await s.scalar(
@@ -863,6 +922,64 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             return []
         return ["decided without a person, then stopped before it ran: " + gate.reasons[0], *gate.reasons[1:]]
 
+    async def _ask_again(
+        s: AsyncSession,
+        case: Case,
+        proposal: Proposal,
+        txn: Transaction | None,
+        fresh: Assessment | None,
+        reasons: list[str],
+        now: datetime,
+    ) -> dict[str, Any]:
+        """What is owed is not what was decided on: a person decides on what the rule pack says now. Returns the state that
+        asks them."""
+        redo = _to_run(fresh)
+        message = (
+            compose_reply(
+                {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
+                txn_summary(txn),
+                case.reference,
+            )
+            if redo
+            else holding_reply(case.reference)  # nothing to run: a person takes the case
+        )
+        again = Proposal(
+            id=step_id("prop", proposal.id, "again"),
+            case_id=case.id,
+            txn_id=txn.id if txn else None,
+            attempt=0,
+            source="policy",
+            actions=[{"action": r.action.value, "amount_paise": r.amount_paise} for r in redo],
+            customer_message=mask_text(message),
+            outgoing_reply=mask_text(message),
+            rationale="Re-computed by the rule pack at execution time.",
+            guardrail_ok=True,
+            findings=[],
+            risk_score=None,
+            decision=Decision.HUMAN.value,
+            gate_reasons=reasons,
+            stratum=None,
+            features={"reply_facts": reply_facts_for(fresh, redo, case.reference, txn.amount_paise).to_json()}
+            if fresh is not None and txn is not None
+            else {},
+            created_at=now,
+        )
+        again = await _store(s, again)
+        case.decision = Decision.HUMAN.value  # whoever decided before: a person decides what runs now
+        await add_event(s, case.id, "execution_stopped", "system", now, text="; ".join(reasons)[:500])
+        return {
+            "outcome": "ask_a_person",
+            "proposal_id": again.id,
+            "decision": Decision.HUMAN.value,
+            "gate_reasons": reasons,
+            "audit": False,
+            "stratum": None,
+            "escalate_only": not redo,
+            "executable": [
+                {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason} for r in redo
+            ],
+        }
+
     async def _carry_out(
         s: AsyncSession, state: CaseState, case: Case, proposal: Proposal, txn_id: str | None, now: datetime
     ) -> dict[str, Any]:
@@ -900,12 +1017,8 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 ]
             else:
                 # Anything else changed (the network returned money, the deadline passed, ...): ask again.
-                redo = [
-                    r
-                    for r in (fresh.recommended if fresh else ())
-                    if r.action != ActionType.ESCALATE_TO_HUMAN
-                ]
-                reasons = [
+                redo = _to_run(fresh)
+                reason = (
                     "the facts changed after the decision: approved "
                     + (", ".join(f"{k} {rupees(v)}" if v else k for k, v in approved.items()) or "nothing")
                     + "; now the rules say "
@@ -916,60 +1029,14 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         )
                         or "a person should decide"
                     )
-                ]
-                message = (
-                    compose_reply(
-                        {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
-                        txn_summary(txn),
-                        case.reference,
-                    )
-                    if fresh is not None and redo
-                    else holding_reply(case.reference)  # nothing to run: a person takes the case
                 )
-                again = Proposal(
-                    id=step_id("prop", proposal.id, "again"),
-                    case_id=case.id,
-                    txn_id=txn.id if txn else None,
-                    attempt=0,
-                    source="policy",
-                    actions=[{"action": r.action.value, "amount_paise": r.amount_paise} for r in redo],
-                    customer_message=mask_text(message),
-                    outgoing_reply=mask_text(message),
-                    rationale="Re-computed by the rule pack at execution time.",
-                    guardrail_ok=True,
-                    findings=[],
-                    risk_score=None,
-                    decision=Decision.HUMAN.value,
-                    gate_reasons=reasons,
-                    stratum=None,
-                    features={
-                        "reply_facts": reply_facts_for(
-                            fresh, redo, case.reference, txn.amount_paise
-                        ).to_json()
-                    }
-                    if fresh is not None and txn is not None
-                    else {},
-                    created_at=now,
-                )
-                again = await _store(s, again)
-                case.decision = Decision.HUMAN.value  # whoever decided before: a person decides what runs now
-                await add_event(s, case.id, "execution_stopped", "system", now, text=reasons[0])
-                ask = {
-                    "outcome": "ask_a_person",
-                    "proposal_id": again.id,
-                    "decision": Decision.HUMAN.value,
-                    "gate_reasons": reasons,
-                    "stratum": None,
-                    "escalate_only": not redo,
-                    "executable": [
-                        {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
-                        for r in redo
-                    ],
-                }
-                return {"ask": ask}
+                return {"ask": await _ask_again(s, case, proposal, txn, fresh, [reason], now)}
 
         if state.get("decision") == Decision.AUTO.value:
             reasons = await _reasons_to_ask(s, state, proposal, actions, fresh, now)
+            if reasons and changed:
+                # The approver has to see what is owed today, not on the day of the decision.
+                return {"ask": await _ask_again(s, case, proposal, txn, fresh, reasons, now)}
             if reasons:
                 proposal.decision = case.decision = Decision.HUMAN.value
                 proposal.gate_reasons = reasons
@@ -1116,6 +1183,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 text = paid_reply(
                     amounts.get("REVERSE_DEBIT", 0), amounts.get("PAY_COMPENSATION", 0), case.reference
                 )
+                if not any(amounts.values()) and case.status != CaseStatus.ESCALATED.value:
+                    # Closed, or waiting for the network: nobody is looking at it. The reply that was approved is code's.
+                    proposal = await s.get(Proposal, state["proposal_id"])
+                    text = proposal.outgoing_reply or text
                 await tell_customer(s, case, text, deps.now())
             await s.commit()
         await deps.publish(state["case_id"], {"kind": "reply", "text": case.reply})
@@ -1174,8 +1245,9 @@ def approval_view(
         "case_id": case.id,
         "reference": case.reference,
         "route": case.route,
+        # What the customer wrote (not a reply), unless code says that there was no complaint.
         "customer_message": mask_text(case.message or "(no message: opened by the sweeper)"),
-        "customer_message_source": "customer",  # what the customer wrote, not a reply
+        "customer_message_source": "customer" if case.message else "code",
         "transaction": txn_summary(txn) if txn else None,
         "proposal": {
             "actions": proposal.actions,

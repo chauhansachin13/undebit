@@ -64,9 +64,13 @@ function Section({ title, items }: { title: string; items: ApprovalPayload[] }) 
                   <Link to={`/cases/${a.case_id}`} className="mono">
                     {a.reference}
                   </Link>
-                  <div className="muted clip" style={{ maxWidth: 260 }} title="What the customer wrote">
-                    Customer: “{a.customer_message}”
-                  </div>
+                  {a.customer_message_source === "code" ? (
+                    <div className="muted">{a.customer_message}</div>
+                  ) : (
+                    <div className="muted clip" style={{ maxWidth: 260 }} title="What the customer wrote">
+                      Customer: “{a.customer_message}”
+                    </div>
+                  )}
                 </td>
                 <td>
                   {a.proposal.actions.map((x) => (

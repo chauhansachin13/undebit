@@ -64,6 +64,13 @@ async def _eval(args: argparse.Namespace) -> int:
     if args.model:
         overrides["llm_model"] = args.model
     settings = Settings(**overrides)
+    risk = RiskModel.load_latest(settings.model_dir) if args.use_risk else None
+    if args.use_risk and risk is None:
+        print(
+            f"--use-risk: no risk model in {settings.model_dir} that this version can read, so every case would go to a "
+            "person. Train one first (undebit eval --train-risk)."
+        )
+        return 2
     url = _fresh_database(
         args.database_url or base.database_url, f"undebit_eval_{args.label.replace('-', '_')}"
     )
@@ -80,7 +87,6 @@ async def _eval(args: argparse.Namespace) -> int:
         abstain_error_target=settings.intent_abstain_error_target,
         delta=settings.threshold_delta,
     )
-    risk = RiskModel.load_latest(settings.model_dir) if args.use_risk else None
     deps = Deps(
         settings=settings,
         sessions=sessions,

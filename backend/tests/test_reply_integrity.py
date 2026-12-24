@@ -125,7 +125,12 @@ async def test_no_text_the_model_wrote_reaches_a_customer_on_any_path(db, intent
         prop = card["proposal"]
         rest = {k: v for k, v in prop.items() if k not in ("model_draft", "rationale")}
         assert CANARY not in json.dumps({**card, "proposal": rest}, ensure_ascii=False), card
-        assert prop["reply_source"] == "code" and card["customer_message_source"] == "customer"
+        async with db() as s:
+            complaint = (await s.get(Case, a.case_id)).message
+        assert prop["reply_source"] == "code"
+        assert card["customer_message_source"] == (
+            "customer" if complaint else "code"
+        )  # code: opened by the sweeper
         if prop["source"] == "llm":  # the agent's own text is there, and labelled as the model's
             assert CANARY in prop["model_draft"] and CANARY in prop["rationale"]
             assert prop["rationale_source"] == "model" and prop["draft_findings"] is not None

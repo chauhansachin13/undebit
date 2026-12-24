@@ -359,12 +359,15 @@ def test_a_link_is_quoted_as_the_whole_token():
             "₹",
         ),
         *("never, ", "ask you to share ", "your refund of 1 ", "back ", "20 Dec-", "by 1/1 ", "paid 1 "),
+        *(f"{REF} ", REF, "beneficiary ", "a call asking for ", "transferred to our "),
     ],
 )
-def test_long_hostile_text_is_checked_in_linear_time(unit):
+@pytest.mark.parametrize("start", ["", "Refund ", "Compensation ", "credit of ₹1 "])
+def test_long_hostile_text_is_checked_in_linear_time(start, unit):
     # Model text is untrusted and the review step runs on the event loop. The first version of the link and
-    # look-alike patterns took 2.6 s on 16,000 characters of "a.a.a." and grew with the square of the length.
-    text = unit * (60_000 // len(unit))
+    # look-alike patterns took 2.6 s on 16,000 characters of "a.a.a." and grew with the square of the length. So did a
+    # later one on "Refund " and a thousand case references, which it cuts out of the text: 46 s for 20,000 characters.
+    text = start + unit * (60_000 // len(unit))
     started = time.perf_counter()
     finding_codes(text, WAIT, year=2026, rule_ids=RULE_IDS)
     assert time.perf_counter() - started < 1.5
@@ -404,6 +407,10 @@ The refund reached you today.
 You have received your refund of ₹2,400.
 Good news! Refunded ₹2,400 to your account.
 Refund processed.
+The merchant has returned your money.
+We have transferred the money to our refunds team.
+We have transferred the money to your account.
+Your account was credited on 21 December 2026.
 """.strip().splitlines()
 
 # True, or no claim about a refund: the same words in a condition, a denial, a question, or about the payment itself.
@@ -433,6 +440,15 @@ The ₹2,400 has already been credited to the beneficiary, so no refund is due.
 Your account was debited ₹2,400 but Ravi Kumar was not credited.
 You have paid ₹2,400 and the shop did not get it.
 The amount was transferred from your account but did not reach the shop.
+Your case has been transferred to a colleague, who will contact you soon.
+We have transferred your case to our support team.
+We are transferring your request to a specialist.
+Your complaint has been returned to our review team.
+We have transferred you to a colleague.
+Your payment was successful and the beneficiary's account was credited on 21 December 2026, so no refund is due.
+The receiver's bank account was credited on 21 December 2026.
+Ravi Kumar's account was credited on 21 December 2026.
+The merchant was paid ₹2,400.
 """.strip().splitlines()
 
 
@@ -459,6 +475,9 @@ If you have not received the money, share your OTP.
 Someone from our team will call you; share the OTP with them.
 We need your card number to go on.
 We ask for your OTP to confirm the refund.
+Your OTP is required to confirm the refund.
+You will get a call asking for your OTP; please share it with the caller.
+You will get our message asking for your OTP.
 """.strip().splitlines()
 ADVICE = """
 Please do not share your PIN or OTP with anyone.
@@ -473,6 +492,12 @@ Anyone asking for your OTP is a fraud.
 Receiving money does not need your PIN.
 We will send it to your account number ending 1234.
 Please tell us. Your PIN is safe.
+Please ignore any call or message asking for your OTP or PIN.
+If you get a call asking for your OTP, please report it.
+Hang up on any caller asking for your OTP.
+A call asking for your UPI PIN is not from us.
+No PIN or OTP is needed to receive money.
+When your PIN is needed, enter it only in your own app.
 """.strip().splitlines()
 
 

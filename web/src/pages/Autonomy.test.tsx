@@ -23,13 +23,10 @@ describe("standing", () => {
     certified_at: null,
   };
 
-  it("does not call a kind of case autonomous while overdue answers keep people deciding it", () => {
+  it("does not call a kind of case autonomous while something keeps people deciding it", () => {
     expect(standing(row).label).toBe("Autonomous");
-    expect(standing({ ...row, paused: "0 audits open, the oldest request 80 h old" })).toEqual({
-      label: "Paused",
-      tone: "warn",
-      why: "Answers are overdue: 0 audits open, the oldest request 80 h old",
-    });
+    const why = "answers are overdue: 0 audits open, the oldest request 80 h old";
+    expect(standing({ ...row, paused: why })).toEqual({ label: "Paused", tone: "warn", why });
   });
 
   it("says why autonomy was taken away", () => {
@@ -49,5 +46,10 @@ describe("standing", () => {
       );
     }
     expect(nothingRunsAlone([shadow, row], 374)).toBeNull();
+    const held = { ...row, paused: "the global kill switch is on" };
+    expect(nothingRunsAlone([shadow, held], 374)).toBe(
+      "Every decision goes to a person at the moment, also for the kinds of case with a certificate.",
+    );
+    expect(nothingRunsAlone([held, row], 374)).toBeNull();
   });
 });

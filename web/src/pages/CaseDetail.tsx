@@ -128,7 +128,8 @@ export default function CaseDetail() {
 
   const pending = c.approvals.find((a) => a.status === "PENDING" && !a.audit);
   const pendingAudit = c.approvals.find((a) => a.status === "PENDING" && a.audit);
-  const last = c.proposals[c.proposals.length - 1];
+  // The one a person has to decide on, else the newest.
+  const last = c.proposals.find((p) => p.id === (pending ?? pendingAudit)?.proposal_id) ?? c.proposals[c.proposals.length - 1];
 
   return (
     <div className="page">
@@ -173,7 +174,8 @@ export default function CaseDetail() {
           {last && (
             <div className="card">
               <h2>
-                Agent's proposal {c.proposals.length > 1 && <span className="muted">(attempt {last.attempt})</span>}
+                {last.source === "policy" ? "The rule pack's own fix" : "Agent's proposal"}{" "}
+                {last.source !== "policy" && c.proposals.length > 1 && <span className="muted">(attempt {last.attempt})</span>}
               </h2>
               <table>
                 <tbody>

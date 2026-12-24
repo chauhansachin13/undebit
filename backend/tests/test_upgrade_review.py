@@ -4,6 +4,7 @@ Each test names the failure it pins down."""
 
 import asyncio
 import contextlib
+import dataclasses
 import inspect
 from datetime import timedelta
 
@@ -19,9 +20,9 @@ from undebit.agent.runner import CaseNotWaiting, CaseRunner
 from undebit.agent.version import agent_version
 from undebit.api.app import create_app
 from undebit.autonomy import strata
-from undebit.autonomy.audits import decide_audit
+from undebit.autonomy.audits import apply_verdict, decide_audit
 from undebit.autonomy.certify import esr_clean_level, esr_statistic, esr_update
-from undebit.autonomy.gate import StratumState
+from undebit.autonomy.gate import KILL_SWITCH, NO_RISK_MODEL, StratumState
 from undebit.config import Settings
 from undebit.db.models import Approval, Case, CaseEvent, Execution, Label, Notification, Proposal, Stratum
 from undebit.db.session import create_schema
@@ -174,12 +175,16 @@ async def test_a_decision_that_may_no_longer_run_alone_goes_to_a_person(db, monk
     request = (await rows(db, Approval, Approval.case_id == case.id))[0]
     assert request.id == pending["approval_id"] and reason in request.reasons[0]
     assert (await rows(db, Notification)) == []  # and nobody has been told it was paid
+    shown = (await approval_payload(deps, request.id))["proposal"]
 
     await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
     assert (await rows(db, Case, Case.id == case.id))[0].status == CaseStatus.RESOLVED.value
     paid = {x.action: x.amount_paise for x in await rows(db, Execution)}
     assert paid["REVERSE_DEBIT"] == sc.expected.actions["REVERSE_DEBIT"]
     assert paid["PAY_COMPENSATION"] == sc.expected.actions["PAY_COMPENSATION"] + days * 100_00
+    # The person who approved it saw the amounts of today, not those of the day of the decision, and today's reply.
+    assert {a["action"]: a["amount_paise"] for a in shown["actions"]} == paid
+    assert [n.body for n in await rows(db, Notification)] == [shown["reply"]]
 
 
 class Saver(InMemorySaver):
@@ -200,7 +205,9 @@ class Saver(InMemorySaver):
 
 @pytest.mark.db
 @pytest.mark.parametrize("how", ["every attempt failed", "given up after restarts"])
-async def test_a_request_nobody_can_answer_any_more_does_not_stop_the_counters(db, how):
+async def test_a_request_can_be_answered_although_its_run_failed_for_good(db, how):
+    """A person is asked, and then nothing can be saved any more, or every restart dies. The request stays in the queue:
+    nobody answers it in a person's place, and the answer starts the case again."""
     deps, _ = make(db, None)
     deps.agent_version = "v1"
     saver = Saver()
@@ -221,10 +228,13 @@ async def test_a_request_nobody_can_answer_any_more_does_not_stop_the_counters(d
     saver.down, deps.notify_approval = False, None
 
     first, request = (await rows(db, Case))[0], (await rows(db, Approval))[0]
-    assert first.status == CaseStatus.ESCALATED.value and first.run_started_at is None
-    assert request.status == "TAKEN_OVER" and request.decided_by == "system"
+    assert (first.status, first.run_started_at) == (CaseStatus.AWAITING_APPROVAL.value, None)
+    assert request.status == "PENDING" and await rows(db, Notification) == []
     with pytest.raises(CaseNotWaiting):
-        await runner.resume(first.id, verdict="approve", by="ops", approval_id=request.id)
+        await runner.resume(first.id, verdict="approve", by="ops", approval_id="another request")
+    await runner.resume(first.id, verdict="approve", by="ops", approval_id=request.id)
+    first = (await rows(db, Case))[0]
+    assert first.status == CaseStatus.WAITING_ON_RAIL.value and len(await rows(db, Notification)) == 1
 
     same_kind = 0
     for sc in scs[1:]:
@@ -233,7 +243,7 @@ async def test_a_request_nobody_can_answer_any_more_does_not_stop_the_counters(d
             await runner.resume(case.id, verdict="approve", by="ops")
             same_kind += 1
     row = await stratum(db, first.stratum)
-    assert same_kind and (row.n, row.k) == (same_kind + 1, 1)  # counted as not accepted, and the rest follow
+    assert same_kind and (row.n, row.k) == (same_kind + 1, 0)
     async with db() as s:
         (await s.get(Stratum, first.stratum)).certified = True
         await s.commit()
@@ -338,6 +348,49 @@ async def test_a_certificate_without_its_settings_ends_at_the_first_wrong_answer
 
 
 @pytest.mark.db
+@pytest.mark.parametrize("answer", ["rejected", "taken over", "audited wrong"])
+async def test_a_wrong_answer_to_a_request_from_before_the_upgrade_ends_the_certificate(db, t0, answer):
+    """The same for a certificate from before decisions were numbered. The requests waiting at the upgrade are not
+    counted, but a person who rejects one says that this agent was wrong."""
+    deps, _ = make(db, None)
+    deps.agent_version = "new"
+    key = f"{KEY}|v=old"
+    async with db() as s:
+        state = {"n": 449, "k": 0, "certified": True, "certified_at": t0, "revoked": False}
+        s.add(Stratum(key=key, **state, last_seq=None, rules=None))
+        await s.flush()
+        for i in range(3):
+            await ask(s, i, key, t0, status="CLAIMED", audit=False)
+        await ask(s, 3, key, t0, audit=True)
+        for i, verdict in enumerate(["approve", "reject", "take_over"]):
+            (await s.get(Approval, f"apr_{i}")).verdict = verdict
+        await s.commit()
+
+    async def answered(i: int) -> None:
+        async with db() as s:
+            await apply_verdict(s, deps, await s.get(Approval, f"apr_{i}"), t0)
+            await s.commit()
+
+    await answered(0)
+    row = await stratum(db, key)
+    assert (row.certified, row.n) == (True, 449)
+    if answer == "audited wrong":
+        await decide_audit(deps, "apr_3", correct=False, by="auditor")
+    else:
+        await answered(1 if answer == "rejected" else 2)
+    row = await stratum(db, key)
+    assert (row.certified, row.revoked, row.revoke_reason) == (False, True, strata.NO_SETTINGS)
+
+
+def test_the_answers_still_needed_are_counted_by_the_strata_own_rules(t0):
+    """A request of the version before, shown while a version with a larger budget runs."""
+    before = StratumState(f"{KEY}|v=old", 99, 0, rules={"eps": 0.01, "alpha": 0.05, "prior": [1.0, 300.0]})
+    for state, needed in [(before, 275), (dataclasses.replace(before, rules=None), 1)]:
+        reasons = gate_result(state, t0, eps=0.05, prior=(1.0, 60.0)).reasons
+        assert f"about {needed} more correct decisions" in reasons[0], reasons
+
+
+@pytest.mark.db
 async def test_a_version_that_never_counted_an_answer_of_a_kind_is_not_certified_by_another(db, t0):
     key = f"{KEY}|v=old"
     async with db() as s:
@@ -365,7 +418,7 @@ async def test_a_version_that_never_counted_an_answer_of_a_kind_is_not_certified
 
 
 @pytest.mark.db
-async def test_the_strata_page_says_when_overdue_answers_pause_a_kind_of_case(db, pg_url, t0):
+async def test_the_strata_page_says_when_a_certified_kind_of_case_still_goes_to_people(db, pg_url, t0):
     api = create_app(settings_for(pg_url), checkpointer="memory", with_slack=False)
     async with api.router.lifespan_context(api):
         core = api.state.core
@@ -383,11 +436,27 @@ async def test_the_strata_page_says_when_overdue_answers_pause_a_kind_of_case(db
                 (await s.get(Approval, "apr_0")).status = "APPROVED"
                 await s.commit()
             answered = (await http.get("/v1/strata")).json()["strata"][0]
-    assert overdue["certified"] and overdue["paused"] == "0 audits open, the oldest request 80 h old"
+            others, core.deps.risk = [], None
+            for name, value in [("kill_switch", True), ("require_risk_model", True)]:
+                setattr(core.settings, name, value)
+                others.append((await http.get("/v1/strata")).json()["strata"][0]["paused"])
+                setattr(core.settings, name, False)
+            core.settings.autonomy_max_amount_paise = 2_000_00
+            small = (await http.get("/v1/strata")).json()["strata"][0]
+            async with db() as s:
+                state_at_80_h = "0 audits open, the oldest request 80 h old"
+                (await s.get(Stratum, key)).key = key.replace("<=2k", "<=10k")
+                await s.commit()
+            large = (await http.get("/v1/strata")).json()["strata"][0]
+    assert overdue["certified"] and overdue["paused"] == f"answers are overdue: {state_at_80_h}"
     assert any(
-        overdue["paused"] in r for r in gate_result(state, now).reasons
+        state_at_80_h in r for r in gate_result(state, now).reasons
     )  # what the gate tells the approver
     assert answered["certified"] and answered["paused"] is None
+    assert others == [KILL_SWITCH, NO_RISK_MODEL]
+    # The band up to ₹2,000 can still run alone under a limit of ₹2,000, the one above it cannot.
+    assert small["paused"] is None
+    assert large["paused"] == "every amount of this kind is above the autonomy limit of ₹2,000"
 
 
 @pytest.mark.db

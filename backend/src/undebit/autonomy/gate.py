@@ -6,11 +6,16 @@ Every reason to involve a person is collected (not just the first), so the appro
 from __future__ import annotations
 
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from undebit.autonomy.certify import decisions_needed
-from undebit.domain import IN_SCOPE_ROUTES, Decision, amount_band, rupees
+from undebit.domain import BAND_FLOOR, IN_SCOPE_ROUTES, Decision, amount_band, rupees
+
+KILL_SWITCH = "the global kill switch is on"
+NO_RISK_MODEL = "no risk model is loaded, so nothing runs without a person"
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,8 @@ class StratumState:
     oldest_pending_at: datetime | None = (
         None  # the longest-waiting request (audit or approval) of this stratum
     )
+    # The certificate settings its answers are tested with (Stratum.rules). None: those of the running version.
+    rules: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -78,11 +85,37 @@ def overdue_answers(
     return None
 
 
-def answers_still_needed(n: int, k: int, eps: float, alpha: float, prior: tuple[float, float]) -> int | None:
+def held_back(
+    state: StratumState,
+    now: datetime | None,
+    *,
+    kill_switch: bool,
+    risk_model_missing: bool,
+    max_amount_paise: int,
+    max_pending_audits: int,
+    max_answer_age_hours: float,
+) -> str | None:
+    """Why the gate sends every case of a certified stratum to a person at the moment, or None if some run alone."""
+    if kill_switch:
+        return KILL_SWITCH
+    if risk_model_missing:
+        return NO_RISK_MODEL
+    band = split_version(state.key)[0].rpartition("|")[2]
+    if BAND_FLOOR.get(band, -1) >= max_amount_paise:
+        return f"every amount of this kind is above the autonomy limit of {rupees(max_amount_paise)}"
+    overdue = overdue_answers(
+        state, now, max_pending_audits=max_pending_audits, max_answer_age_hours=max_answer_age_hours
+    )
+    return f"answers are overdue: {overdue}" if overdue else None
+
+
+def answers_still_needed(s: StratumState, eps: float, alpha: float, prior: tuple[float, float]) -> int | None:
     """Correct answers an uncertified stratum still needs, or None if its error rate is too high for any number. At
-    least one: the test runs when an answer comes in."""
-    need = decisions_needed(k, eps, alpha, *prior)
-    return None if need is None else max(1, need - n)
+    least one: the test runs when an answer comes in. eps, alpha and the prior are the running version's settings,
+    for a stratum that has none of its own yet."""
+    rules = s.rules or {"eps": eps, "alpha": alpha, "prior": prior}
+    need = decisions_needed(s.k, rules["eps"], rules["alpha"], *rules["prior"])
+    return None if need is None else max(1, need - s.n)
 
 
 def decide(
@@ -105,7 +138,7 @@ def decide(
     if inp.escalate_only:
         reasons.append("the agent asked for a person")
     if inp.kill_switch:
-        reasons.append("the global kill switch is on")
+        reasons.append(KILL_SWITCH)
     if inp.route not in IN_SCOPE_ROUTES:
         reasons.append(f"messages routed as '{inp.route}' always go to a person")
     if inp.injection_flagged:
@@ -115,7 +148,7 @@ def decide(
             f"{rupees(inp.money_total_paise)} is above the autonomy limit of {rupees(max_amount_paise)}"
         )
     if inp.risk_score is None and inp.risk_required and not inp.escalate_only:
-        reasons.append("no risk model is loaded, so nothing runs without a person")
+        reasons.append(NO_RISK_MODEL)
     if inp.risk_score is not None and inp.risk_score > risk_threshold:
         reasons.append(f"the risk model rates this {inp.risk_score:.2f} (limit {risk_threshold:.2f})")
     if not inp.escalate_only:
@@ -126,7 +159,7 @@ def decide(
                 f"autonomy for '{name}' was revoked and is being re-earned ({s.n} labelled, {s.k} wrong)"
             )
         elif not s.certified:
-            need = answers_still_needed(s.n, s.k, eps, alpha, prior)
+            need = answers_still_needed(s, eps, alpha, prior)
             more = f"about {need} more correct decisions" if need else "a lower error rate"
             reasons.append(f"'{name}' is not certified yet: {s.n} labelled, {s.k} wrong; needs {more}")
         overdue = overdue_answers(

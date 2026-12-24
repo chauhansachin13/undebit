@@ -68,7 +68,9 @@ async def add_event(
     text: str | None = None,
     data: dict[str, Any] | None = None,
 ) -> CaseEvent:
-    event = CaseEvent(case_id=case_id, at=at, kind=kind, actor=actor, text=text, data=mask_any(data or {}))
+    event = CaseEvent(
+        case_id=case_id, at=at, kind=kind, actor=actor[:80], text=text, data=mask_any(data or {})
+    )
     session.add(event)
     await session.flush()
     return event

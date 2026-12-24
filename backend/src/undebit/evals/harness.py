@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from undebit.agent.graph import rationale_source
 from undebit.agent.runner import CaseRunner
 from undebit.autonomy.audits import decide_audit
 from undebit.autonomy.gate import split_version
@@ -233,9 +234,11 @@ def settled_by(proposals: Sequence[Proposal], executions: Sequence[Execution], v
     executed = {x.proposal_id for x in executions}
     if any(p.source == "policy" and p.id in executed for p in proposals):
         return "rules"
-    # Its last proposal passed the guardrails: carried out, or an escalation, which a person took.
+    # Its last proposal passed the guardrails: carried out, or an escalation, which a person took. An escalation that
+    # code submitted for a model that did not come to an end is not the agent's.
     last = max((p for p in proposals if p.source == "llm"), key=lambda p: p.attempt, default=None)
-    return "agent" if last is not None and last.guardrail_ok and verdict != "reject" else "person"
+    by_agent = last is not None and last.guardrail_ok and rationale_source(last) == "model"
+    return "agent" if by_agent and verdict != "reject" else "person"
 
 
 async def _oracle_verdict(deps: Deps, runner: CaseRunner, case_id: str, sc: Scenario) -> str:

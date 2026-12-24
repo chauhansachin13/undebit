@@ -6,14 +6,14 @@ import pytest
 from langchain_core.messages import AIMessage
 from sqlalchemy import select
 
-from undebit import ledger
+from undebit import cli, ledger
 from undebit.agent.graph import approval_payload
 from undebit.agent.messages import holding_reply
 from undebit.agent.runner import case_view
 from undebit.channels import slack
-from undebit.db.models import Approval, Proposal, Transaction
+from undebit.db.models import Approval, Label, Proposal, Stratum, Transaction
 from undebit.evals import harness, scenarios
-from undebit.llm.scripted import ScriptedChatModel, investigator
+from undebit.llm.scripted import ScriptedChatModel, investigator, make_scripted_model
 
 from .test_e2e import intent_model, make  # noqa: F401
 from .test_upgrade_review import only
@@ -137,7 +137,70 @@ async def test_a_request_approved_too_late_does_not_say_that_the_customer_got_it
     assert sent == {first["proposal_id"]: False, again["proposal_id"]: True}
 
 
+@pytest.mark.db
+async def test_a_stopped_proposal_is_not_shown_as_sent_although_the_next_one_has_its_words(db, intent_model):
+    deps, runner = make(db, intent_model)
+    deps.llm = make_scripted_model(1.0, seed=2, kinds=("amount_typo",))  # its first proposal is always wrong
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2m_breached")))[0]
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    await runner.resume(case.id, verdict="approve", by="ops")
+    view = await case_view(deps, case.id)
+    first, second = view["proposals"]
+    assert (first["attempt"], first["decision"], second["attempt"]) == (1, "BLOCK", 2)
+    assert first["customer_message"] == second["outgoing_reply"] == view["reply"]
+    assert (first["reply_sent"], second["reply_sent"]) == (False, True)
+
+
 # ------------------------------------------------------------------------------------------- the reports
+
+
+def refund_on(sc, then):
+    """A model that proposes to refund a payment outside the rules, and once that is refused, `then`."""
+
+    async def respond(messages, tools):
+        proposed = sum(bool(getattr(m, "tool_calls", None)) for m in messages)
+        if proposed and then != "again":
+            return MODELS[then]()
+        action = {"action": "REVERSE_DEBIT", "amount_rupees": 1500}
+        args = {"txn_id": sc.expected.target_txn, "actions": [action], "rationale": "r"}
+        return calls("propose_resolution", {**args, "customer_message": "We have refunded you."})()
+
+    return ScriptedChatModel(responder=respond)
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("verdict", ["approve", "reject", "take_over"])
+async def test_an_answer_about_a_refused_proposal_is_no_evidence_about_the_agent(db, intent_model, verdict):
+    """The guardrails refused it every time, so code asks for a person. "Approve" does not make the refund right."""
+    deps, runner = make(db, intent_model)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("international_card")))[0]
+    deps.llm = refund_on(sc, "again")
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    async with db() as s:
+        refused = (await s.scalars(select(Proposal))).all()
+    assert refused and not any(p.guardrail_ok for p in refused)
+    await runner.resume(case.id, verdict=verdict, by="ops")
+    async with db() as s:
+        assert (await s.scalars(select(Label))).all() == (await s.scalars(select(Stratum))).all() == []
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("then", ["never submits", "declines", "goes round in circles"])
+async def test_the_report_does_not_credit_the_agent_with_an_escalation_that_code_made(db, intent_model, then):
+    """Its proposal was blocked, and then it never came to an end, so code asked for a person."""
+    deps, runner = make(db, intent_model)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("international_card")))[0]
+    deps.llm = refund_on(sc, then)
+    s = (await harness.run(deps, runner, [sc], label="gave-up")).summary()
+    assert (s["correct"], s["blocked_cases_then_correct_by"]) == (1, {"person": 1})
+
+
+def test_an_evaluation_with_the_risk_model_needs_one(monkeypatch, tmp_path, capsys):
+    """Without this check every case would silently go to a person."""
+    monkeypatch.setenv("UNDEBIT_MODEL_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "_fresh_database", lambda *_: pytest.fail("the run must not start"))
+    assert cli.main(["eval", "--use-risk", "--cases", "1", "--provider", "scripted", "--label", "none"]) == 2
+    assert "no risk model" in capsys.readouterr().out
 
 
 @pytest.mark.db

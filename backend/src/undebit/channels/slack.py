@@ -112,6 +112,17 @@ def _said(heading: str, text: str) -> dict[str, Any]:
     return {"type": "section", "text": {"type": "mrkdwn", "text": f"{heading}\n{esc(_clip(text, 600))}"}}
 
 
+def complaint_block(p: dict[str, Any]) -> dict[str, Any]:
+    if p.get("customer_message_source") == "code":  # a note that there was no complaint
+        elements = [{"type": "mrkdwn", "text": f"*No complaint*\n{esc(p['customer_message'])}"}]
+    else:
+        elements = [
+            {"type": "mrkdwn", "text": "*Customer wrote*"},
+            quoted(p["customer_message"], COMPLAINT_CHARS),
+        ]
+    return {"type": "context", "elements": elements}
+
+
 def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
     """The reply, labelled by who wrote it and by whether the customer gets it, got it or never will, and the agent's
     own wording apart from it, labelled as unverified model text with what code found in it. Payloads without
@@ -142,7 +153,7 @@ def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
             else " (written by code)"
         )
         blocks = [_said(heading, prop.get("reply") or "")]
-    if prop.get("model_draft"):
+    if prop.get("model_draft") and (by_code or prop["model_draft"] != p.get("customer_got")):
         label = {"type": "mrkdwn", "text": "*Agent's own wording* (model text, unverified, not sent)"}
         elements = [label, quoted(prop["model_draft"])]
         if notes := "\n".join(f"• {esc(f['message'])}" for f in prop.get("draft_findings") or []):
@@ -181,13 +192,7 @@ def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]
             },
         },
         {"type": "section", "fields": fields},
-        {
-            "type": "context",
-            "elements": [
-                {"type": "mrkdwn", "text": "*Customer wrote*"},
-                quoted(p["customer_message"], COMPLAINT_CHARS),
-            ],
-        },
+        complaint_block(p),
         *reply_blocks(p),
         {"type": "section", "text": {"type": "mrkdwn", "text": f"*Why a person is needed*\n{why}"}},
     ]

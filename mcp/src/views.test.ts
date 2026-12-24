@@ -71,6 +71,9 @@ test("a pending approval carries what the reviewer has to check", () => {
   assert.deepEqual(shown.reply, { text: REPLY, written_by: "code", sent_to_customer: false });
   assert.deepEqual(shown.agent_wording?.code_found, [FINDING.message]);
   assert.equal(approvalForModel({ ...request, audit: true }).reply?.sent_to_customer, true);
+  // The sweeper opened it: the text there is a note that code wrote.
+  const swept = { ...request, customer_message: "(no message: opened by the sweeper)", customer_message_source: "code" };
+  assert.equal(approvalForModel(swept).customer_wrote, null);
 });
 
 test("a list row keeps its fields and says that the customer wrote the message", () => {

@@ -22,34 +22,30 @@ from undebit.domain import MONEY_ACTIONS
 VERDICT_STATUS = {"approve": "APPROVED", "reject": "REJECTED", "take_over": "TAKEN_OVER"}
 
 
-async def apply_verdict(
-    s: AsyncSession, deps: Deps, approval: Approval, now: datetime, *, by_person: bool = True
-) -> None:
-    """Record a claimed decision: the request's final status, the timeline, and the label for its kind of case. Not
-    `by_person`: the system closed the request, because nobody can answer it any more."""
+async def apply_verdict(s: AsyncSession, deps: Deps, approval: Approval, now: datetime) -> None:
+    """Record a claimed decision: the request's final status, the timeline, and the label for its kind of case."""
     verdict = approval.verdict
-    actor = f"human:{approval.decided_by or 'unknown'}" if by_person else "system"
+    actor = f"human:{approval.decided_by or 'unknown'}"
     approval.status = VERDICT_STATUS[verdict]
     await s.flush()
-    if by_person:
-        await add_event(
-            s,
-            approval.case_id,
-            "human_decision",
-            actor,
-            now,
-            text=approval.decision_note,
-            data={"verdict": verdict, "approval_id": approval.id},
-        )
+    await add_event(
+        s,
+        approval.case_id,
+        "human_decision",
+        actor,
+        now,
+        text=approval.decision_note,
+        data={"verdict": verdict, "approval_id": approval.id},
+    )
     proposal = await s.get(Proposal, approval.proposal_id)
-    if not proposal.stratum:
-        return  # an escalation, or the rule pack's own fix: not a decision of the agent
+    if not (proposal.stratum and proposal.guardrail_ok):
+        return  # an escalation, the rule pack's own fix, or refused by the guardrails: no decision of the agent
     rules = {"at": now, **strata.rules_of(deps.settings, deps.agent_version)}
     if verdict == "take_over":
         # A person who takes a real proposal over did not accept it: it counts as wrong for the certificate. (Leaving
         # it out would let a stratum certify on the answers it was given.) It is not a label for the risk model,
         # which learns from judged proposals only.
-        change = await strata.advance(s, proposal.stratum, **rules)
+        change = await strata.advance(s, proposal.stratum, wrong=True, **rules)
     else:
         change = await strata.record_label(
             s,

@@ -212,16 +212,14 @@ def gate_input(state: StratumState) -> GateInput:
 
 
 def gate_result(state: StratumState, now, **limits):
+    rules = {"eps": 0.01, "alpha": 0.05, "prior": (1.0, 300.0)}
     return decide(
         gate_input(state),
         max_amount_paise=10**9,
         risk_threshold=0.25,
-        eps=0.01,
-        alpha=0.05,
         audit_rate=0.0,
-        prior=(1.0, 300.0),
         now=now,
-        **{"max_pending_audits": 25, "max_answer_age_hours": 72.0, **limits},
+        **{**rules, "max_pending_audits": 25, "max_answer_age_hours": 72.0, **limits},
     )
 
 

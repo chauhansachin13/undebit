@@ -19,7 +19,7 @@ export function driftText(level: number | null | undefined, threshold: number | 
 
 /** What the agent may do with this kind of case at the moment, and why if it may not. */
 export function standing(s: StratumRow): { label: string; tone: string; why?: string } {
-  if (s.certified && s.paused) return { label: "Paused", tone: "warn", why: `Answers are overdue: ${s.paused}` };
+  if (s.certified && s.paused) return { label: "Paused", tone: "warn", why: s.paused };
   if (s.certified) return { label: "Autonomous", tone: "good" };
   if (s.revoked) return { label: "Revoked", tone: "bad", why: s.revoke_reason ?? undefined };
   return { label: "Shadow mode", tone: "" };
@@ -27,7 +27,9 @@ export function standing(s: StratumRow): { label: string; tone: string; why?: st
 
 /** What the page says while nothing runs alone. It speaks of now: a certificate can have been earned and lost again. */
 export function nothingRunsAlone(strata: StratumRow[], needed?: number | null): string | null {
-  if (strata.some((s) => s.certified)) return null;
+  const certified = strata.filter((s) => s.certified);
+  if (certified.some((s) => !s.paused)) return null;
+  if (certified.length > 0) return "Every decision goes to a person at the moment, also for the kinds of case with a certificate.";
   const answers = needed ? ` (${needed} correct answers with none wrong)` : "";
   return `This agent version holds no certificate at the moment. Every decision goes to a person until its kind of case earns one${answers}.`;
 }

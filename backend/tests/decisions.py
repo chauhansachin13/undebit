@@ -18,7 +18,8 @@ async def ask(s, i: int, key: str, at, *, status: str = "PENDING", audit: bool =
             updated_at=at,
         )
     )
-    s.add(Proposal(id=f"prop_{i}", case_id=f"case_{i}", source="llm", actions=[], stratum=key, created_at=at))
+    row = {"source": "llm", "actions": [], "guardrail_ok": True, "stratum": key, "created_at": at}
+    s.add(Proposal(id=f"prop_{i}", case_id=f"case_{i}", **row))
     await s.flush()
     s.add(
         Approval(

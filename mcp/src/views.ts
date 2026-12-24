@@ -55,7 +55,7 @@ export function approvalForModel(a: any) {
     case_id: a.case_id,
     reference: a.reference,
     audit: a.audit,
-    customer_wrote: a.customer_message,
+    customer_wrote: a.customer_message_source === "code" ? null : a.customer_message, // else a note that nobody complained
     payment: a.transaction,
     actions: p.actions,
     why_a_person: a.reasons,

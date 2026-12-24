@@ -218,7 +218,10 @@ def test_a_decided_card_shows_what_the_customer_was_told_and_not_the_plan(status
     assert any(CODE_REPLY in t for t in shown) is (got == CODE_REPLY)
     # A row made before replies were written by code: nobody can say who wrote what that customer got.
     legacy = {**PAYLOAD, "status": status, "customer_got": got}
+    legacy["proposal"] = {**PAYLOAD["proposal"], "model_draft": CODE_REPLY}
     shown = texts(sl.approval_blocks(legacy, "http://console"))
+    # The agent's wording was the reply: if that is what the customer got, no second block may call it "not sent".
+    assert any("Agent's own wording" in t for t in shown) is (got != CODE_REPLY)
     if got is not None:
         label = shown.index(
             "*Reply the customer got* (older record: it can be the agent's wording, unverified)"
@@ -247,6 +250,14 @@ def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
     )
     assert legacy[label + 1].startswith("“We refunded ₹2,400.")
     assert not any("Agent's own wording" in t for t in legacy)
+
+
+def test_a_case_without_a_complaint_does_not_quote_the_customer():
+    note = "(no message: opened by the sweeper)"
+    swept = {**CODE_PAYLOAD, "customer_message": note, "customer_message_source": "code"}
+    shown = texts(sl.approval_blocks(swept, "http://console"))
+    assert f"*No complaint*\n{note}" in shown and "*Customer wrote*" not in shown
+    assert "*Customer wrote*" in texts(sl.approval_blocks(CODE_PAYLOAD, "http://console"))
 
 
 def test_defang_leaves_amounts_dates_and_references_alone():
