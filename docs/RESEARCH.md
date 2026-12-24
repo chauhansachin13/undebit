@@ -245,7 +245,8 @@ What they give this change:
 ### Results
 
 - Cross-validation on the 88 Indian-phrasing rows (5 folds, Banking77's training rows in every fold;
-  `undebit train-intent --cv`, run on Azure). The same predictions under both route maps:
+  `undebit train-intent --cv`, run on Azure, raw output in `reports/intent-triage.md`). The same predictions under both
+  route maps:
 
 | | Before the remap | With it |
 |---|---|---|
