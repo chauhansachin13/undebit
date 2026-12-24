@@ -7,16 +7,19 @@ import psycopg
 import pytest
 from sqlalchemy import select
 
+from undebit import ledger
 from undebit.agent import graph, runner
 from undebit.agent.graph import build_graph
 from undebit.agent.messages import holding_reply
 from undebit.agent.runner import CaseNotWaiting, CaseRunner
 from undebit.autonomy import strata
 from undebit.autonomy.gate import StratumState
-from undebit.bootstrap import open_checkpoints
+from undebit.bootstrap import DbSimClock, open_checkpoints, open_database
 from undebit.cases import create_case
+from undebit.config import Settings
 from undebit.db import session as schema
 from undebit.db.models import (
+    Account,
     Approval,
     Case,
     CaseEvent,
@@ -169,6 +172,8 @@ async def test_a_case_handed_to_a_person_is_not_paid_by_a_later_sweep(db, monkey
                 m.setattr(runner, name, broken)
             await runner_.resume(case.id, verdict="approve", by="ops")
 
+    # The hand-over closes the decision as well: nothing is left for a sweep to do.
+    assert (await rows(db, Approval))[0].status == "APPROVED" and await cut_off_cases(deps) == {}
     for _ in range(3):
         deps.clock.advance(hours=1)
         await sweep_once(deps, runner_)
@@ -290,19 +295,24 @@ async def test_a_run_that_shows_a_sign_of_life_before_its_turn_keeps_its_case(db
     assert (await rows(db, CaseEvent, CaseEvent.kind == "run_failed")) == []
 
 
-async def test_a_run_that_was_taken_over_stops(db, monkeypatch):
-    """A suspended machine: its run looks dead, another process goes on with the case, and then it wakes up."""
-    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
-    awake = asyncio.Event()
-    still_mine = CaseRunner._still_mine
-    slow, slow_runner, other, other_runner, run = await two_processes(db)
+async def suspend(monkeypatch, runner_) -> asyncio.Event:
+    """The machine of this process is suspended before its next sign of life, until the event is set."""
+    awake, still_mine = asyncio.Event(), runner_._still_mine
 
     async def asleep(case_id, marker):
         await awake.wait()
-        return await still_mine(slow_runner, case_id, marker)
+        return await still_mine(case_id, marker)
 
-    monkeypatch.setattr(slow_runner, "_still_mine", asleep)
+    monkeypatch.setattr(runner_, "_still_mine", asleep)
     await asyncio.sleep(0.05)
+    return awake
+
+
+async def test_a_run_that_was_taken_over_stops(db, monkeypatch):
+    """Its run looks dead, another process goes on with the case, and then it wakes up."""
+    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
+    slow, slow_runner, other, other_runner, run = await two_processes(db)
+    awake = await suspend(monkeypatch, slow_runner)
     slow.clock.advance(hours=2)
     assert (await sweep_once(other, other_runner))["recovered"] == 1
     awake.set()
@@ -313,6 +323,25 @@ async def test_a_run_that_was_taken_over_stops(db, monkeypatch):
     await other_runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
     assert len(await told(db, case.id)) == 1
     assert [x.action for x in await rows(db, Execution)].count("REVERSE_DEBIT") == 1
+
+
+async def test_a_run_that_stops_leaves_the_marker_of_the_one_that_took_over(db, monkeypatch):
+    """Without the marker nobody would find the case again if that one is cut off too."""
+    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
+    slow, slow_runner, other, other_runner, run = await two_processes(db)
+    awake = await suspend(monkeypatch, slow_runner)
+    other.llm = SlowModel(other.llm)
+    slow.clock.advance(hours=2)
+    sweep = asyncio.create_task(sweep_once(other, other_runner))
+    await asyncio.wait_for(other.llm.asked.wait(), 10)
+    awake.set()
+    await asyncio.wait_for(run, 10)
+    sweep.cancel()
+    await asyncio.gather(sweep, return_exceptions=True)
+    other.llm.go.set()
+    slow.clock.advance(hours=1)
+    assert (await sweep_once(other, other_runner))["recovered"] == 1
+    assert (await rows(db, Case))[0].status == "AWAITING_APPROVAL" and len(await rows(db, Approval)) == 1
 
 
 async def test_a_run_that_wakes_up_after_its_case_went_to_a_person_pays_nothing(db, monkeypatch):
@@ -476,23 +505,52 @@ async def test_a_case_that_died_before_its_first_step_is_still_recovered(db):
 
 
 async def test_processes_can_start_together_on_an_empty_database(pg_url):
-    """LangGraph's own set-up of its tables fails when two processes run it at the same time."""
+    """Each finds nothing there and creates it: our tables, the first rows, and LangGraph's tables."""
     name = pg_url.rsplit("/", 1)[1] + "_new"
     url = f"{pg_url.rsplit('/', 1)[0]}/{name}"
+    settings = Settings(
+        _env_file=None, database_url=url.replace("postgresql://", "postgresql+psycopg://", 1), sim_clock=True
+    )
+
+    async def together(start):
+        done = await asyncio.gather(*(start() for _ in range(3)), return_exceptions=True)
+        assert [d for d in done if isinstance(d, BaseException)] == []
+        return done
+
+    async def first_rows():
+        engine, _, clock = await open_database(settings)
+        await engine.dispose()
+        return clock.now()
+
+    async def checkpoints():
+        pool, _ = await open_checkpoints(url)
+        await pool.close()
+
     with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
     try:
         for _ in range(6):
-            opened = await asyncio.gather(*(open_checkpoints(url) for _ in range(3)), return_exceptions=True)
-            for pool, _ in (o for o in opened if not isinstance(o, BaseException)):
-                await pool.close()
-            assert [o for o in opened if isinstance(o, BaseException)] == []
+            assert len(set(await together(first_rows))) == 1  # one clock for all
+            await together(checkpoints)
             with psycopg.connect(url, autocommit=True) as conn:
                 conn.execute("DROP SCHEMA public CASCADE")
                 conn.execute("CREATE SCHEMA public")
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+async def test_the_first_rows_can_be_written_by_several_processes_at_once(db):
+    async def accounts():
+        async with db() as s:
+            await ledger.ensure_system_accounts(s)
+            await s.commit()
+
+    await asyncio.gather(*(accounts() for _ in range(4)))
+    assert {a.id for a in await rows(db, Account)} == set(ledger.SYSTEM_ACCOUNTS)
+    clocks = [DbSimClock(db) for _ in range(4)]
+    await asyncio.gather(*(c.refresh() for c in clocks))
+    assert len({c.now() for c in clocks}) == 1
 
 
 async def test_two_processes_can_start_together_on_the_database_of_an_earlier_release(pg_url):

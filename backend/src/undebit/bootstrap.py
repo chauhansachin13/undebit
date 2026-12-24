@@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from undebit import __version__, ledger
@@ -83,10 +84,13 @@ class DbSimClock:
     async def refresh(self) -> datetime:
         async with self.sessions() as s:
             row = await s.get(SimState, 1)
-            if row is None:
-                row = SimState(id=1, now=datetime.now().astimezone().replace(microsecond=0))
-                s.add(row)
+            if (
+                row is None
+            ):  # the first start; another process may be starting too, and then the first one's time counts
+                now = datetime.now().astimezone().replace(microsecond=0)
+                await s.execute(insert(SimState).values(id=1, now=now).on_conflict_do_nothing())
                 await s.commit()
+                row = await s.get(SimState, 1)
             self._now = row.now
         return self._now
 
@@ -225,21 +229,24 @@ async def _connect_redis(url: str | None) -> Any:
         return None
 
 
-async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_slack: bool = True) -> App:
-    setup_logging()
+async def open_database(settings: Settings) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession], Any]:
+    """Connect, create what is missing, and return the clock too. Several processes may start at the same moment."""
     engine = make_engine(settings.database_url)
     sessions = make_sessionmaker(engine)
     await create_schema(engine)
     async with sessions() as s:
         await ledger.ensure_system_accounts(s)
         await s.commit()
+    if not settings.sim_clock:
+        return engine, sessions, SystemClock()
+    clock = DbSimClock(sessions)
+    await clock.refresh()
+    return engine, sessions, clock
 
-    if settings.sim_clock:
-        clock: Any = DbSimClock(sessions)
-        await clock.refresh()
-    else:
-        clock = SystemClock()
 
+async def start_app(settings: Settings, *, checkpointer: str = "postgres", with_slack: bool = True) -> App:
+    setup_logging()
+    engine, sessions, clock = await open_database(settings)
     redis = await _connect_redis(settings.redis_url)
     events = EventBroker(redis)
     await events.start()

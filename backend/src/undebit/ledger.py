@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,11 +61,9 @@ def customer_account(customer_id: str) -> str:
 
 
 async def ensure_system_accounts(session: AsyncSession) -> None:
-    existing = set((await session.scalars(select(Account.id).where(Account.id.in_(SYSTEM_ACCOUNTS)))).all())
-    for acc_id, (kind, name) in SYSTEM_ACCOUNTS.items():
-        if acc_id not in existing:
-            session.add(Account(id=acc_id, kind=kind, name=name))
-    await session.flush()
+    """Another process may be doing the same at this moment."""
+    accounts = [{"id": id_, "kind": kind, "name": name} for id_, (kind, name) in SYSTEM_ACCOUNTS.items()]
+    await session.execute(insert(Account).values(accounts).on_conflict_do_nothing())
 
 
 async def ensure_customer_account(session: AsyncSession, customer_id: str, name: str) -> str:

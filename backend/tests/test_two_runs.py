@@ -99,13 +99,13 @@ async def one_case(
     verdict,
     order="before",
     dies=None,
-    clumsy=False,
+    clumsy=None,
     hours=1,
     **settings,
 ) -> tuple[int, dict]:
     """One case from complaint to end. The first process sleeps at its write number `at`; some hours later the second one
-    sweeps. The first wakes up before a person answers, or (order="after") when that is done. With `clumsy` the second
-    one's model needs two attempts, so the two runs have different proposals."""
+    sweeps. The first wakes up before a person answers, or (order="after") when that is done. The model of the `clumsy`
+    one (0: first, 1: second) needs two attempts, so the two runs have different proposals."""
     async with db() as s:
         for table in reversed(Base.metadata.sorted_tables):
             await s.execute(text(f'TRUNCATE "{table.name}" RESTART IDENTITY CASCADE'))
@@ -115,8 +115,8 @@ async def one_case(
     second, _ = make(db, model, **settings)
     first.agent_version = second.agent_version = "v1"
     second.clock = second.rail.clock = first.clock
-    if clumsy:
-        second.llm = make_scripted_model(1.0, seed=2, kinds=("amount_typo",))
+    if clumsy is not None:
+        (first, second)[clumsy].llm = make_scripted_model(1.0, seed=2, kinds=("amount_typo",))
     slow = CaseRunner(first, build_graph(first, Store(shared, nap)))
     other = CaseRunner(second, build_graph(second, shared))
     sc = (await scenarios.build(second, 1, seed=31, weights=only(kind)))[0]
@@ -164,7 +164,7 @@ async def one_case(
         case_id = await s.scalar(select(Case.id))
     got = await outcome(db, case_id)
     if (
-        clumsy or hours > 24
+        clumsy is not None or hours > 24
     ):  # one attempt or two, and (if the amounts change in between) maybe the rule pack's own fix
         del got["proposals"], got["strata"]
     got["failures"] = len(await rows(db, CaseEvent, CaseEvent.kind == "run_failed"))
@@ -179,7 +179,8 @@ async def one_case(
         ("upi_p2p_breached", "approve", {"dies": 1}),
         ("upi_p2p_breached", "approve", {"dies": 2}),
         ("upi_p2p_breached", "reject", {"order": "after"}),
-        ("upi_p2p_breached", "approve", {"clumsy": True}),
+        ("upi_p2p_breached", "approve", {"clumsy": 1}),
+        ("upi_p2p_breached", "approve", {"clumsy": 0}),
         ("upi_p2p_breached", "approve", {"hours": 30}),
         ("upi_p2p_breached", None, {"audit_rate": 1.0}),
         ("fraud_claim", None, {}),
@@ -191,6 +192,7 @@ async def one_case(
         "dead after two",
         "rejected while it slept",
         "two proposals",
+        "two proposals, the other way round",
         "the amounts changed while it slept",
         "autonomous",
         "fraud",
