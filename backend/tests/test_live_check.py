@@ -10,7 +10,7 @@ from langchain_core.messages import HumanMessage
 from sqlalchemy import event, func, select, update
 
 from undebit.agent.graph import approval_payload
-from undebit.agent.messages import compose_reply
+from undebit.agent.messages import compose_reply, holding_reply
 from undebit.agent.prompts import context_message
 from undebit.agent.runner import case_view
 from undebit.agent.tools import tool_specs
@@ -629,7 +629,7 @@ async def test_a_case_cut_off_by_three_restarts_goes_to_a_person_instead(db, pg_
                 .select_from(CaseEvent)
                 .where(CaseEvent.case_id == stuck.id, CaseEvent.kind == "startup_recovery")
             )
-        assert a.run_started_at is None and "a colleague will reply soon" in a.reply
+        assert a.run_started_at is None and a.reply == holding_reply(a.reference)
         assert tries == 3  # not re-driven a fourth time
 
 

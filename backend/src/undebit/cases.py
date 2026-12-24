@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from undebit.db.models import Case, CaseEvent
+from undebit.db.models import Case, CaseEvent, Notification
 from undebit.domain import IST, CaseStatus
 from undebit.guardrails.pii import mask_any, mask_text
 
@@ -91,6 +91,43 @@ async def set_status(
     if status in (CaseStatus.RESOLVED, CaseStatus.REJECTED):
         case.resolved_at = at
     await add_event(session, case.id, "status", actor, at, text=note, data={"from": old, "to": status.value})
+
+
+async def tell_customer(
+    session: AsyncSession, case: Case, text: str, at: datetime, *, actor: str = "system"
+) -> None:
+    """The reply to the customer. It is stored in the transaction that settles the case, so what was done and what the
+    customer is told become true together: a run that is cut off can neither pay without telling, nor tell twice, nor
+    tell later what is no longer so. An earlier complaint about the same payment that was told to wait gets the
+    outcome as well."""
+    case.reply = mask_text(text)
+    case.updated_at = at
+    session.add(Notification(case_id=case.id, channel=case.channel, body=case.reply, sent_at=at))
+    await add_event(session, case.id, "reply_sent", actor, at, text=case.reply)
+    resolved = case.status == CaseStatus.RESOLVED.value
+    if case.txn_id is None or not (resolved or case.status == CaseStatus.ESCALATED.value):
+        return
+    waiting = await session.scalars(
+        select(Case).where(
+            Case.txn_id == case.txn_id, Case.id != case.id, Case.status == CaseStatus.WAITING_ON_RAIL.value
+        )
+    )
+    for old in waiting.all():
+        old.reply = mask_text(
+            f"Update on your case {old.reference}: "
+            + (text if resolved else f"a colleague is now handling it (see {case.reference}).")
+        )
+        session.add(Notification(case_id=old.id, channel=old.channel, body=old.reply, sent_at=at))
+        await add_event(
+            session, old.id, "follow_up_done", "system", at, text=f"Handled in case {case.reference}."
+        )
+        await set_status(
+            session,
+            old,
+            CaseStatus.RESOLVED if resolved else CaseStatus.ESCALATED,
+            at,
+            note=f"handled in case {case.reference}",
+        )
 
 
 async def timeline(session: AsyncSession, case_id: str) -> list[CaseEvent]:

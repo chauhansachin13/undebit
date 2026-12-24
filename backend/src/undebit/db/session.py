@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from undebit.db.models import Base
@@ -51,10 +52,22 @@ _ADDED: tuple[tuple[str, str, str], ...] = (
 )
 
 
+SCHEMA_LOCK_KEY = 0x75646273  # PostgreSQL advisory-lock key for creating the schema ("udbs")
+
+
 async def create_schema(engine: AsyncEngine) -> None:
-    """Create what is missing. Every process runs this when it starts, so a database that is up to date must see no
-    lock from it: ALTER TABLE, and CREATE INDEX even for an index that exists, wait for running transactions and can
-    deadlock with them. So the catalog is asked first, and each missing piece gets a transaction of its own."""
+    """Create what is missing, one process at a time: two that start together would both find the same piece missing,
+    and the second to create it would fail."""
+    async with engine.connect() as gate:
+        if gate.dialect.name == "postgresql":
+            await gate.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_LOCK_KEY})
+        await _create_missing(engine)  # the lock is released when `gate` closes
+
+
+async def _create_missing(engine: AsyncEngine) -> None:
+    """Every process runs this when it starts, so a database that is up to date must see no table lock from it: ALTER
+    TABLE, and CREATE INDEX even for an index that exists, wait for running transactions and can deadlock with them.
+    So the catalog is asked first, and each missing piece gets a transaction of its own."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         if conn.dialect.name != "postgresql":

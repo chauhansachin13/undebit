@@ -1,5 +1,7 @@
-"""Open, run and resume cases. One case runs at a time (per-case lock), so a double click on "Approve"
-or a retried webhook cannot resume a case twice."""
+"""Open, run and resume cases. One case runs at a time: in this process a lock per case sees to it, so a double click
+on "Approve" or a retried webhook cannot resume a case twice. Between processes the run marker does
+(Case.run_started_at): it is refreshed while a run is alive, others leave the case alone as long as it is fresh, and a
+run that finds its marker replaced stops."""
 
 from __future__ import annotations
 
@@ -15,16 +17,35 @@ from langgraph.types import Command
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from undebit.agent.messages import holding_reply
 from undebit.autonomy import strata
-from undebit.cases import add_event, create_case, set_status
-from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
+from undebit.autonomy.audits import apply_verdict
+from undebit.cases import add_event, create_case, set_status, tell_customer
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Proposal
 from undebit.deps import Deps
 from undebit.domain import CaseStatus
 from undebit.guardrails.reply_facts import describe_findings
+from undebit.observability.tracing import log
+
+HEARTBEAT_S = (
+    60.0  # how often a run refreshes its marker (the sweeper takes one of half an hour ago for dead)
+)
+UNSETTLED = (CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value, CaseStatus.AWAITING_APPROVAL.value)
 
 
 class CaseNotWaiting(Exception):
     """Resume was called for a case that is not waiting for a decision."""
+
+
+class RunTakenOver(Exception):
+    """Another process took this run for dead (its machine was suspended, say) and goes on with the case."""
+
+
+@dataclass
+class _Marker:
+    """The run marker as this run last wrote it."""
+
+    at: datetime
 
 
 @dataclass
@@ -68,8 +89,9 @@ class CaseRunner:
 
     @contextlib.asynccontextmanager
     async def lock(self, case_id: str) -> AsyncIterator[None]:
-        """Serialises runs of one case in this process (and across processes with Redis). Correctness does
-        not depend on it: decisions are claimed with a conditional UPDATE in the database."""
+        """Serialises runs of one case in this process, and with Redis short ones between processes. Between
+        processes correctness does not depend on it: decisions are claimed with a conditional UPDATE in the database,
+        and a run is taken over only when its marker is old."""
         entry = self._locks.get(case_id)
         if entry is None:
             entry = self._locks[case_id] = _CaseLock()
@@ -124,45 +146,82 @@ class CaseRunner:
         """Run the graph; on failure retry from the last checkpoint, then hand the case to a person.
         A model timeout or a database blip must never leave a case stuck where nobody looks at it.
 
-        The case carries a run marker while this runs. A run that ends (finished, waiting for a person, or
-        handed over after failing) clears it. A run that is cut off (process killed, task cancelled at
+        The case carries a run marker while this runs, refreshed every minute. A run that ends (finished, waiting for
+        a person, or handed over after failing) clears it. A run that is cut off (process killed, task cancelled at
         shutdown) leaves it, and the sweeper re-drives the case from its last checkpoint."""
-        await self._mark_run(case.id, running=True)
+        marker = await self._mark_run(case.id)
         for attempt in range(1, attempts + 1):
             try:
-                out = await self.graph.ainvoke(inp, self.config(case), durability="sync")
+                out = await self._invoke(case, inp, marker)
             except Exception as exc:
+                if isinstance(exc, RunTakenOver) or not await self._still_mine(case.id, marker):
+                    log.warning("run.taken_over", case_id=case.id)
+                    return {}
                 await self._note_failure(case, attempt, exc, final=attempt == attempts)
                 if attempt == attempts:
-                    await self._mark_run(case.id, running=False)
                     return {}
                 await asyncio.sleep(0.2 * attempt)
                 pending = await self.pending_interrupt(case.id)
                 inp = Command(resume={"approval_id": pending.get("approval_id")}) if pending else None
             else:
-                await self._mark_run(case.id, running=False)
+                await self._clear_marker(case.id, marker)
                 return out
         return {}
 
-    async def _mark_run(self, case_id: str, *, running: bool) -> None:
-        async def write() -> None:
+    async def _invoke(self, case: Case, inp: Any, marker: _Marker) -> dict[str, Any]:
+        """One go at the graph, with the marker kept fresh for as long as it takes."""
+        run = asyncio.create_task(self.graph.ainvoke(inp, self.config(case), durability="sync"))
+        try:
+            while not (await asyncio.wait({run}, timeout=HEARTBEAT_S))[0]:
+                if not await self._still_mine(case.id, marker):
+                    raise RunTakenOver(case.id)
+            return run.result()
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    async def _mark_run(self, case_id: str) -> _Marker:
+        marker = _Marker(self.deps.now())
+        async with self.deps.sessions() as s:
+            await s.execute(update(Case).where(Case.id == case_id).values(run_started_at=marker.at))
+            await s.commit()
+        return marker
+
+    async def _still_mine(self, case_id: str, marker: _Marker) -> bool:
+        """Refresh the marker. False if it is not the one this run wrote last: another process has the case now."""
+        now = self.deps.now()
+        try:
             async with self.deps.sessions() as s:
-                await s.execute(
+                done = await s.execute(
                     update(Case)
-                    .where(Case.id == case_id)
-                    .values(run_started_at=self.deps.now() if running else None)
+                    .where(Case.id == case_id, Case.run_started_at == marker.at)
+                    .values(run_started_at=now)
                 )
                 await s.commit()
+        except (
+            Exception
+        ):  # the database is out of reach, for the others too: go on, and ask again in a minute
+            return True
+        if done.rowcount != 1:
+            return False
+        marker.at = now
+        return True
 
-        if running:
-            await write()
-        else:
-            # A failed clear only costs the sweeper one look at the case, which then clears it.
-            with contextlib.suppress(Exception):
-                await write()
+    async def _clear_marker(self, case_id: str, marker: _Marker | None = None) -> None:
+        """The run is over. With `marker`, only if it is still this run's own."""
+        clear = update(Case).where(Case.id == case_id).values(run_started_at=None)
+        if marker is not None:
+            clear = clear.where(Case.run_started_at == marker.at)
+        # A failed clear only costs the sweeper one look at the case, which then clears it.
+        with contextlib.suppress(Exception):
+            async with self.deps.sessions() as s:
+                await s.execute(clear)
+                await s.commit()
 
     async def _note_failure(self, case: Case, attempt: int, exc: Exception, *, final: bool) -> None:
         now = self.deps.now()
+        needs_person = False
         async with self.deps.sessions() as s:
             row = await s.get(Case, case.id)
             await add_event(
@@ -176,13 +235,11 @@ class CaseRunner:
             )
             if final:
                 row.run_started_at = None  # with the hand-over, so that no restart takes the case up again
-                await self._close_open_request(s, case.id, now)
-            if final and row.status not in (CaseStatus.RESOLVED.value, CaseStatus.ESCALATED.value):
-                row.reply = (
-                    "We are looking into your case and a colleague will reply soon. "
-                    f"Your reference number is {row.reference}."
-                )
-                s.add(Notification(case_id=row.id, channel=row.channel, body=row.reply, sent_at=now))
+                await self._close_open_requests(s, case.id, now)
+                # A case that is settled needs nobody: what was done and what the customer was told are stored
+                # together, and only the bookkeeping after that failed.
+                needs_person = row.status in UNSETTLED
+            if needs_person:
                 await set_status(
                     s,
                     row,
@@ -190,8 +247,9 @@ class CaseRunner:
                     now,
                     note="automatic processing failed; a person must finish it",
                 )
+                await tell_customer(s, row, holding_reply(row.reference), now)
             await s.commit()
-        if final and self.deps.notify_approval:
+        if needs_person and self.deps.notify_approval:
             with contextlib.suppress(Exception):
                 await self.deps.notify_approval(
                     {
@@ -202,31 +260,27 @@ class CaseRunner:
                     }
                 )
 
-    async def _close_open_request(self, s: AsyncSession, case_id: str, now: datetime) -> None:
-        """The run is over and a person has the whole case, so nobody can answer a request that is still open (its
-        click would find no run waiting). It is closed as taken over. Left open, it would stop the counters of its
-        kind of decision for good, because they read answers in decision order."""
-        requests = (
-            await s.scalars(
-                select(Approval)
-                .where(Approval.case_id == case_id, Approval.audit.is_(False), Approval.status == "PENDING")
-                .with_for_update()
+    async def _close_open_requests(self, s: AsyncSession, case_id: str, now: datetime) -> None:
+        """The run is over and a person has the whole case. Nobody can answer a request that is still open (its click
+        would find no run waiting): it is closed as taken over. One that a person had decided keeps that decision, but
+        nothing carries it out any more: the case is with a person now, and must not be paid by a later sweep as well.
+        Left open, either would stop the counters of its kind of decision for good, because they read answers in
+        decision order."""
+        requests = await s.scalars(
+            select(Approval)
+            .where(
+                Approval.case_id == case_id, Approval.audit.is_(False), Approval.status.in_(strata.UNANSWERED)
             )
-        ).all()
-        for request in requests:
-            request.status, request.verdict = "TAKEN_OVER", "take_over"
-            request.decided_at, request.decided_by = now, "system"
-            request.decision_note = "The case failed before anyone could answer, so a person took it over."
-            await s.flush()
-            proposal = await s.get(Proposal, request.proposal_id)
-            if proposal.stratum:
-                change = await strata.advance(
-                    s,
-                    proposal.stratum,
-                    at=now,
-                    **strata.rules_of(self.deps.settings, self.deps.agent_version),
+            .with_for_update()
+        )
+        for request in requests.all():
+            decided = request.status == "CLAIMED"
+            if not decided:
+                request.verdict, request.decided_at, request.decided_by = "take_over", now, "system"
+                request.decision_note = (
+                    "The case failed before anyone could answer, so a person took it over."
                 )
-                await add_event(s, case_id, "label", "system", now, data=change)
+            await apply_verdict(s, self.deps, request, now, by_person=decided)
 
     async def give_up(self, case_id: str, reason: str) -> None:
         """Stop re-driving a case and hand it to a person (a case whose runs keep getting cut off)."""
@@ -235,7 +289,6 @@ class CaseRunner:
         if case is None:
             return
         await self._note_failure(case, 0, RuntimeError(reason), final=True)
-        await self._mark_run(case_id, running=False)
 
     async def recover(self, case_id: str) -> bool:
         """Re-drive a case whose run stopped half way (process restart, crash, a task cancelled at
@@ -254,7 +307,7 @@ class CaseRunner:
                         select(Approval.status).where(Approval.id == pending.get("approval_id"))
                     )
                 if status in (None, "PENDING"):
-                    await self._mark_run(case_id, running=False)
+                    await self._clear_marker(case_id)
                     return False  # still waiting for a person: nothing to recover
                 # Decided. The run was cut off before it applied the decision (CLAIMED), or just after it did and
                 # before that was in the checkpoint; applying it again changes nothing.
@@ -268,7 +321,7 @@ class CaseRunner:
             if not snap.values and case.status == CaseStatus.OPEN.value:
                 await self._drive(case, self._first_input(case))  # cut off before its first step
                 return True
-            await self._mark_run(case_id, running=False)
+            await self._clear_marker(case_id)
             return False  # finished
 
     async def pending_interrupt(self, case_id: str) -> dict[str, Any] | None:

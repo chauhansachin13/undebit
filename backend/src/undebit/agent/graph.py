@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -25,12 +24,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing_extensions import TypedDict
 
 from undebit import ledger
-from undebit.agent.messages import compose_reply, holding_reply
+from undebit.agent.messages import compose_reply, holding_reply, paid_reply
 from undebit.agent.prompts import SYSTEM_PROMPT, context_message
 from undebit.agent.tools import (
     SUBMIT_TOOLS,
@@ -43,9 +42,10 @@ from undebit.agent.tools import (
     txn_summary,
 )
 from undebit.autonomy import strata
-from undebit.autonomy.gate import GateInput, decide, stratum_key
-from undebit.cases import add_event, set_status
-from undebit.db.models import Approval, Case, Execution, Notification, Proposal, Transaction
+from undebit.autonomy.audits import VERDICT_STATUS, apply_verdict
+from undebit.autonomy.gate import GateInput, GateResult, decide, split_version, stratum_key
+from undebit.cases import add_event, set_status, tell_customer
+from undebit.db.models import Approval, Case, Execution, Proposal, Transaction
 from undebit.deps import Deps
 from undebit.domain import MONEY_ACTIONS, ActionType, CaseStatus, Decision, Route, ist_date, rupees
 from undebit.guardrails.actions import ProposalIn, ProposedAction, check_proposal
@@ -136,6 +136,48 @@ def build_graph(deps: Deps, checkpointer: Any = None):
     settings = deps.settings
     rule_ids = tuple(r.id for r in deps.policy.pack.rules)  # internal codes a reply must not show
 
+    def ask_gate(inp: GateInput, now: datetime, *, draw_audit: bool = True) -> GateResult:
+        return decide(
+            inp,
+            max_amount_paise=settings.autonomy_max_amount_paise,
+            risk_threshold=settings.risk_threshold,
+            eps=settings.autonomy_epsilon,
+            alpha=settings.autonomy_alpha,
+            audit_rate=settings.audit_rate if draw_audit else 0.0,
+            rng=deps.rng if draw_audit else None,
+            prior=settings.certificate_prior(),
+            now=now,
+            max_pending_audits=settings.autonomy_max_pending_audits,
+            max_answer_age_hours=settings.autonomy_max_answer_age_hours,
+        )
+
+    async def show_request(approval_id: str, kind: str) -> None:
+        """Show a request in Slack, once. If a restart cut a step off before the post was recorded, the recovered run
+        posts again (a duplicate message is harmless: the first answer wins)."""
+        if deps.notify_approval is None:
+            return
+        async with deps.sessions() as s:
+            request = await s.get(Approval, approval_id)
+        if request.status != "PENDING" or request.slack_ts:
+            return
+        try:
+            posted = await deps.notify_approval({"kind": kind, **await approval_payload(deps, approval_id)})
+        except Exception as exc:  # the console still shows the request
+            async with deps.sessions() as s:
+                await add_event(
+                    s, request.case_id, "notify_failed", "system", deps.now(), text=str(exc)[:300]
+                )
+                await s.commit()
+            return
+        if posted:
+            async with deps.sessions() as s:
+                await s.execute(
+                    update(Approval)
+                    .where(Approval.id == approval_id)
+                    .values(slack_channel=posted.get("channel"), slack_ts=posted.get("ts"))
+                )
+                await s.commit()
+
     # ------------------------------------------------------------------------------------ triage
     async def triage(state: CaseState) -> dict[str, Any]:
         now = deps.now()
@@ -222,7 +264,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         now = deps.now()
         fraud = state["route"] == Route.FRAUD.value
         async with deps.sessions() as s:
-            case = await s.get(Case, state["case_id"])
+            case = await s.get(Case, state["case_id"], with_for_update=True)
             if fraud:
                 text = (
                     "Thank you for telling us. Because this may be a payment you did not make, our fraud team will contact you "
@@ -230,23 +272,27 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 )
             else:
                 text = f"Thanks for your message. This is not about a failed payment, so we have passed it to our support team. Your reference number is {case.reference}."
-            await add_event(
-                s, case.id, "handoff", "system", now, text="fraud team" if fraud else "general support"
-            )
-            await set_status(
-                s,
-                case,
-                CaseStatus.ESCALATED,
-                now,
-                note="possible fraud" if fraud else "outside failed payments",
-            )
+            if (
+                case.status != CaseStatus.ESCALATED.value
+            ):  # else this step committed before its run was cut off
+                await add_event(
+                    s, case.id, "handoff", "system", now, text="fraud team" if fraud else "general support"
+                )
+                await set_status(
+                    s,
+                    case,
+                    CaseStatus.ESCALATED,
+                    now,
+                    note="possible fraud" if fraud else "outside failed payments",
+                )
+                await tell_customer(s, case, text, now)
             await s.commit()
         if fraud and deps.notify_approval:
             with contextlib.suppress(Exception):  # best effort: the case is already escalated
                 await deps.notify_approval(
                     {"kind": "fraud_alert", "case_id": state["case_id"], "reference": case.reference}
                 )
-        return {"customer_message": text, "outcome": "handed_off", "decision": Decision.HUMAN.value}
+        return {"outcome": "handed_off", "decision": Decision.HUMAN.value}
 
     # ------------------------------------------------------------------------------------ agent
     async def agent(state: CaseState, config: RunnableConfig) -> dict[str, Any]:
@@ -465,7 +511,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
 
         async with deps.sessions() as s:
             stratum_state = await strata.get_state(s, key) if key else None
-            gate = decide(
+            gate = ask_gate(
                 GateInput(
                     guardrail_ok=result.ok,
                     escalate_only=escalate_only,
@@ -477,16 +523,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     kill_switch=settings.kill_switch,
                     risk_required=settings.require_risk_model,
                 ),
-                max_amount_paise=settings.autonomy_max_amount_paise,
-                risk_threshold=settings.risk_threshold,
-                eps=settings.autonomy_epsilon,
-                alpha=settings.autonomy_alpha,
-                audit_rate=settings.audit_rate,
-                rng=deps.rng,
-                prior=settings.certificate_prior(),
-                now=now,
-                max_pending_audits=settings.autonomy_max_pending_audits,
-                max_answer_age_hours=settings.autonomy_max_answer_age_hours,
+                now,
             )
             decision, reasons = gate.decision, list(gate.reasons)
             reference = (await s.get(Case, state["case_id"])).reference
@@ -664,7 +701,6 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 {"action": a.action.value, "amount_paise": a.amount_paise, "reason": a.reason}
                 for a in executable
             ],
-            "customer_message": message,
             "route": route,
             "route_source": route_source,
             "txn_id": txn.id if txn is not None else None,
@@ -699,22 +735,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     note="; ".join(state.get("gate_reasons", []))[:500],
                 )
             await s.commit()  # also when it existed already: the numbering lock is held until here
-            # Posted once. If a restart cut this step off before the post was recorded, the recovered run
-            # posts again (a duplicate message is harmless: the first decision wins).
-            if approval.status == "PENDING" and not approval.slack_ts and deps.notify_approval:
-                payload = await approval_payload(deps, approval.id)
-                try:
-                    posted = await deps.notify_approval({"kind": "approval", **payload})
-                    if posted:
-                        approval.slack_channel, approval.slack_ts = (
-                            posted.get("channel"),
-                            posted.get("ts"),
-                        )
-                        s.add(approval)
-                        await s.commit()
-                except Exception as exc:  # the console still shows the request
-                    await add_event(s, state["case_id"], "notify_failed", "system", now, text=str(exc)[:300])
-                    await s.commit()
+        await show_request(approval.id, "approval")
         await deps.publish(state["case_id"], {"kind": "awaiting_approval"})
         return {}
 
@@ -734,58 +755,26 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         async with deps.sessions() as s:
             approval = await s.get(Approval, approval.id, with_for_update=True)
             verdict = approval.verdict
-            if verdict not in ("approve", "reject", "take_over"):
+            if verdict not in VERDICT_STATUS:
                 raise RuntimeError(f"approval {approval.id} resumed without a claimed decision")
-            by = approval.decided_by or "unknown"
-            if approval.status == "CLAIMED":  # first time this decision is applied
-                approval.status = {"approve": "APPROVED", "reject": "REJECTED", "take_over": "TAKEN_OVER"}[
-                    verdict
-                ]
-                await add_event(
-                    s,
-                    state["case_id"],
-                    "human_decision",
-                    f"human:{by}",
-                    now,
-                    text=approval.decision_note,
-                    data={"verdict": verdict, "approval_id": approval.id},
-                )
-                if state.get("stratum") and not state.get("escalate_only"):
-                    rules = {"at": now, **strata.rules_of(settings, deps.agent_version)}
-                    if verdict == "take_over":
-                        # A person who takes a real proposal over did not accept it: it counts as wrong for the
-                        # certificate. (Leaving it out would let a stratum certify on the answers it was given.)
-                        # It is not a label for the risk model, which learns from judged proposals only.
-                        change = await strata.advance(s, state["stratum"], **rules)
-                    else:
-                        proposal = await s.get(Proposal, state["proposal_id"])
-                        change = await strata.record_label(
-                            s,
-                            key=state["stratum"],
-                            correct=verdict == "approve",
-                            money_moved=False,
-                            source="human_review",
-                            case_id=state["case_id"],
-                            proposal_id=state["proposal_id"],
-                            note=approval.decision_note,
-                            features=proposal.features,
-                            **rules,
-                        )
-                    await add_event(s, state["case_id"], "label", f"human:{by}", now, data=change)
-                if verdict != "approve" or state.get("escalate_only") or not state.get("executable"):
+            carry_out = (
+                verdict == "approve" and not state.get("escalate_only") and bool(state.get("executable"))
+            )
+            if approval.status == "CLAIMED":  # else applied already, and the run was cut off right after
+                await apply_verdict(s, deps, approval, now)
+                if not carry_out:
                     case = await s.get(Case, state["case_id"])
                     await set_status(
                         s,
                         case,
                         CaseStatus.ESCALATED,
                         now,
-                        actor=f"human:{by}",
+                        actor=f"human:{approval.decided_by or 'unknown'}",
                         note="a person now owns this case",
                     )
+                    await tell_customer(s, case, holding_reply(case.reference), now)
                 await s.commit()
-        if verdict == "approve" and not state.get("escalate_only") and state.get("executable"):
-            return {"outcome": "approved"}
-        return {"outcome": "with_person"}
+        return {"outcome": "approved" if carry_out else "with_person"}
 
     def after_approval(state: CaseState) -> str:
         return "execute" if state.get("outcome") == "approved" else "finish"
@@ -797,38 +786,33 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             case = await s.get(Case, state["case_id"], with_for_update=True)
             proposal = await s.get(Proposal, state["proposal_id"])
             txn_id = state.get("txn_id") or case.txn_id
-            committed = (
-                await s.scalars(
-                    select(Execution).where(Execution.proposal_id == proposal.id).order_by(Execution.id)
-                )
-            ).all()
-            if committed:
-                step = _carried_out_before(state, proposal, committed)
+            if case.status in (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value):
+                step = await _carried_out_before(s, state, proposal)
             else:
                 step = await _carry_out(s, state, case, proposal, txn_id, now)
+            audit_id = await s.scalar(
+                select(Approval.id).where(Approval.proposal_id == proposal.id, Approval.audit.is_(True))
+            )
             await s.commit()
         if "ask" in step:
             return step["ask"]
 
         # After the commit: nothing here can undo or repeat a payment.
-        actions, outcome, audit_id = step["actions"], step["outcome"], step["audit_id"]
+        actions, outcome = step["actions"], step["outcome"]
         if txn_id and any(a["action"] == ActionType.RAISE_BENEFICIARY_DISPUTE.value for a in actions):
             await _raise_dispute(case.id, case.reference, txn_id, proposal.id, now)
-        if audit_id and deps.notify_approval:
-            with contextlib.suppress(Exception):  # the console still lists the audit
-                await deps.notify_approval({"kind": "audit", **await approval_payload(deps, audit_id)})
+        if audit_id is not None:
+            await show_request(audit_id, "audit")
         await deps.publish(state["case_id"], {"kind": "executed", "outcome": outcome})
-        update: dict[str, Any] = {"outcome": outcome, "executable": actions}
-        if step["reply"]:
-            update["customer_message"] = step["reply"]
-        return update
+        return {"outcome": outcome, "executable": actions}
 
-    def _carried_out_before(
-        state: CaseState, proposal: Proposal, committed: Sequence[Execution]
-    ) -> dict[str, Any]:
+    async def _carried_out_before(s: AsyncSession, state: CaseState, proposal: Proposal) -> dict[str, Any]:
         """This step committed, then its run was cut off (a restart, say). Judged again, the facts would now say that
         nothing is owed; so nothing is judged or paid again, and only the steps after the commit are left."""
-        amounts = {x.action: x.amount_paise for x in committed}
+        committed = await s.scalars(
+            select(Execution).where(Execution.proposal_id == proposal.id).order_by(Execution.id)
+        )
+        amounts = {x.action: x.amount_paise for x in committed.all()}
         for a in state.get("executable", []):
             amounts.setdefault(a["action"], a["amount_paise"])  # the dispute, when it was still to be raised
         actions = [{"action": k, "amount_paise": v, "reason": ""} for k, v in amounts.items()]
@@ -836,36 +820,50 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             outcome = "waiting_on_rail"
         else:
             outcome = "paid" if any(amounts.values()) else "closed"
-        return {"actions": actions, "outcome": outcome, "audit_id": None, "reply": proposal.outgoing_reply}
+        return {"actions": actions, "outcome": outcome}
+
+    async def _reasons_to_ask(
+        s: AsyncSession,
+        state: CaseState,
+        proposal: Proposal,
+        actions: list[dict[str, Any]],
+        fresh: Assessment | None,
+        now: datetime,
+    ) -> list[str]:
+        """The gate once more, just before an autonomous decision runs, on what would be paid now. A run can be cut off
+        between the gate and this step and go on days later: by then autonomy may have been taken away or paused, or
+        the compensation grown past a limit."""
+        key = state.get("stratum")
+        money = sum(a["amount_paise"] for a in actions if ActionType(a["action"]) in MONEY_ACTIONS)
+        kind = stratum_key(fresh.rule_id if fresh else None, [a["action"] for a in actions], money)
+        if not key or split_version(key)[0] != kind:
+            return [f"what is owed changed after the decision, which makes it another kind of case ({kind})"]
+        gate = ask_gate(
+            GateInput(
+                guardrail_ok=True,
+                escalate_only=False,
+                route=state["route"],
+                injection_flagged=state.get("injection_flagged", False),
+                money_total_paise=money,
+                stratum=await strata.get_state(s, key),
+                risk_score=proposal.risk_score,
+                kill_switch=settings.kill_switch,
+                risk_required=settings.require_risk_model,
+            ),
+            now,
+            draw_audit=False,  # drawn when the decision was made
+        )
+        if gate.decision == Decision.AUTO:
+            return []
+        return ["decided without a person, then stopped before it ran: " + gate.reasons[0], *gate.reasons[1:]]
 
     async def _carry_out(
         s: AsyncSession, state: CaseState, case: Case, proposal: Proposal, txn_id: str | None, now: datetime
     ) -> dict[str, Any]:
         """Pay and record a decision, in the caller's transaction. Returns what was done, or {"ask": state update}
         when a person has to decide after all."""
-        new_reply: str | None = None
         actions = list(state.get("executable", []))
         money_names = {m.value for m in MONEY_ACTIONS}
-        if state.get("decision") == Decision.AUTO.value:
-            # A run can be cut off between the gate and this step and continue much later. If autonomy was taken away
-            # in between, the decision goes to a person after all.
-            stopped = None
-            if settings.kill_switch:
-                stopped = "the global kill switch was turned on after the decision"
-            elif state.get("stratum") and not (await strata.get_state(s, state["stratum"])).certified:
-                stopped = "this kind of decision lost its autonomy after the decision"
-            if stopped:
-                proposal.decision = case.decision = Decision.HUMAN.value
-                proposal.gate_reasons = [stopped]
-                await add_event(s, case.id, "execution_stopped", "system", now, text=stopped)
-                return {
-                    "ask": {
-                        "outcome": "ask_a_person",
-                        "decision": Decision.HUMAN.value,
-                        "gate_reasons": [stopped],
-                        "audit": False,
-                    }
-                }
         txn = await s.get(Transaction, txn_id, with_for_update=True) if txn_id else None
         if txn is not None:
             await deps.rail.live_status(s, txn)  # the network may have reversed it since the decision
@@ -876,9 +874,10 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         now_owed = {r.action.value: r.amount_paise for r in fresh.recommended} if fresh else {}
         approved_money = {k: v for k, v in approved.items() if k in money_names}
         owed_money = {k: v for k, v in now_owed.items() if k in money_names}
-        if approved_money != owed_money or (set(approved) - {"RAISE_BENEFICIARY_DISPUTE"}) != (
+        changed = approved_money != owed_money or (set(approved) - {"RAISE_BENEFICIARY_DISPUTE"}) != (
             set(now_owed) - {"RAISE_BENEFICIARY_DISPUTE"}
-        ):
+        )
+        if changed:
             only_compensation_grew = (
                 fresh is not None
                 and approved_money.get("REVERSE_DEBIT") == owed_money.get("REVERSE_DEBIT")
@@ -888,24 +887,11 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             if only_compensation_grew:
                 # Another day of delay passed since the decision: pay today's figure, as the rules require,
                 # and tell the customer that figure.
-                new_reply = compose_reply(
-                    {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
-                    txn_summary(txn),
-                    case.reference,
-                )
                 actions = [
                     {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
                     for r in fresh.recommended
                     if r.action.value in approved or r.action == ActionType.PAY_COMPENSATION
                 ]
-                await add_event(
-                    s,
-                    case.id,
-                    "compensation_updated",
-                    "system",
-                    now,
-                    text=f"Compensation updated to {rupees(owed_money.get('PAY_COMPENSATION', 0))} for the days since the decision.",
-                )
             else:
                 # Anything else changed (the network returned money, the deadline passed, ...): ask again.
                 redo = [
@@ -972,19 +958,39 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         {"action": r.action.value, "amount_paise": r.amount_paise, "reason": r.reason}
                         for r in redo
                     ],
-                    "customer_message": message,
                 }
                 return {"ask": ask}
 
-        if new_reply is None and proposal.outgoing_reply is None and fresh is not None:
-            # Decided before replies were written by code: the paused run still holds the model's wording.
-            new_reply = compose_reply(
+        if state.get("decision") == Decision.AUTO.value:
+            reasons = await _reasons_to_ask(s, state, proposal, actions, fresh, now)
+            if reasons:
+                proposal.decision = case.decision = Decision.HUMAN.value
+                proposal.gate_reasons = reasons
+                await add_event(s, case.id, "execution_stopped", "system", now, text="; ".join(reasons)[:500])
+                ask = {
+                    "outcome": "ask_a_person",
+                    "decision": Decision.HUMAN.value,
+                    "gate_reasons": reasons,
+                    "audit": False,
+                }
+                return {"ask": ask}
+        if changed:
+            await add_event(
+                s,
+                case.id,
+                "compensation_updated",
+                "system",
+                now,
+                text=f"Compensation updated to {rupees(owed_money.get('PAY_COMPENSATION', 0))} for the days since the decision.",
+            )
+        if fresh is not None and (changed or proposal.outgoing_reply is None):
+            # None: decided by a release that still sent the model's wording.
+            reply = compose_reply(
                 {"transaction_date": fresh.t_date.isoformat(), **_assessment_view(fresh)},
                 txn_summary(txn),
                 case.reference,
             )
-        if new_reply is not None:
-            proposal.outgoing_reply = mask_text(new_reply)  # what audits and the case page show as sent
+            proposal.outgoing_reply = mask_text(reply)  # what is sent, and what audits and the case page show
 
         moved = False
         for a in actions:
@@ -1041,9 +1047,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             data={"decision": state.get("decision"), "audit": state.get("audit", False)},
         )
         await set_status(s, case, status, now)
-        audit_id = None
+        await tell_customer(s, case, proposal.outgoing_reply or holding_reply(case.reference), now)
         if state.get("decision") == Decision.AUTO.value and state.get("audit"):
-            request, created = await strata.open_request(
+            await strata.open_request(
                 s,
                 case_id=case.id,
                 proposal_id=state["proposal_id"],
@@ -1051,8 +1057,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 at=now,
                 audit=True,
             )
-            audit_id = request.id if created else None
-        return {"actions": actions, "outcome": outcome, "audit_id": audit_id, "reply": new_reply}
+        return {"actions": actions, "outcome": outcome}
 
     async def _raise_dispute(case_id: str, reference: str, txn_id: str, proposal_id: str, now) -> None:
         """Separate from the money transaction: a failing network call must not undo a refund."""
@@ -1093,58 +1098,21 @@ def build_graph(deps: Deps, checkpointer: Any = None):
 
     # ------------------------------------------------------------------------------------ finish
     async def finish(state: CaseState) -> dict[str, Any]:
-        now = deps.now()
         async with deps.sessions() as s:
-            case = await s.get(Case, state["case_id"])
-            text = state.get("customer_message")
-            if state.get("outcome") == "waiting_on_rail" and case.status != CaseStatus.WAITING_ON_RAIL.value:
-                return {}  # the run was cut off, and meanwhile the sweeper closed the case and told the customer
-            if state.get("outcome") == "with_person" or not text:
-                text = holding_reply(case.reference)
-            last = await s.scalar(
-                select(Notification.body)
-                .where(Notification.case_id == case.id)
-                .order_by(Notification.id.desc())
-                .limit(1)
-            )
-            if last == mask_text(text):
-                return {"customer_message": text}  # sent already: the run was cut off right after this step
-            case.reply = mask_text(text)
-            case.updated_at = now
-            s.add(Notification(case_id=case.id, channel=case.channel, body=case.reply, sent_at=now))
-            await add_event(s, case.id, "reply_sent", "system", now, text=case.reply)
-            # An earlier complaint about the same payment that was told to wait now gets the real outcome.
-            if case.txn_id and case.status in (CaseStatus.RESOLVED.value, CaseStatus.ESCALATED.value):
-                siblings = (
-                    await s.scalars(
-                        select(Case).where(
-                            Case.txn_id == case.txn_id,
-                            Case.id != case.id,
-                            Case.status == CaseStatus.WAITING_ON_RAIL.value,
-                        )
-                    )
-                ).all()
-                for old in siblings:
-                    resolved = case.status == CaseStatus.RESOLVED.value
-                    old.reply = mask_text(
-                        f"Update on your case {old.reference}: " + text
-                        if resolved
-                        else f"Update on your case {old.reference}: a colleague is now handling it (see {case.reference})."
-                    )
-                    s.add(Notification(case_id=old.id, channel=old.channel, body=old.reply, sent_at=now))
-                    await add_event(
-                        s, old.id, "follow_up_done", "system", now, text=f"Handled in case {case.reference}."
-                    )
-                    await set_status(
-                        s,
-                        old,
-                        CaseStatus.RESOLVED if resolved else CaseStatus.ESCALATED,
-                        now,
-                        note=f"handled in case {case.reference}",
-                    )
+            case = await s.get(Case, state["case_id"], with_for_update=True)
+            if case.reply is None:
+                # Settled by an earlier release, which told the customer in this step, and maybe in the model's words.
+                paid = await s.execute(
+                    select(Execution.action, Execution.amount_paise).where(Execution.case_id == case.id)
+                )
+                amounts = {action: paise for action, paise in paid.all()}
+                text = paid_reply(
+                    amounts.get("REVERSE_DEBIT", 0), amounts.get("PAY_COMPENSATION", 0), case.reference
+                )
+                await tell_customer(s, case, text, deps.now())
             await s.commit()
-        await deps.publish(state["case_id"], {"kind": "reply", "text": text})
-        return {"customer_message": text}
+        await deps.publish(state["case_id"], {"kind": "reply", "text": case.reply})
+        return {"customer_message": case.reply}
 
     g = StateGraph(CaseState)
     g.add_node("triage", triage)

@@ -20,7 +20,7 @@ from sqlalchemy import and_, or_, select, text
 
 from undebit import ledger
 from undebit.agent.runner import CaseRunner
-from undebit.cases import add_event, set_status
+from undebit.cases import add_event, create_case, set_status, tell_customer
 from undebit.db.models import Approval, Case, Notification, Transaction
 from undebit.deps import Deps
 from undebit.domain import CaseStatus, TxnStatus, rupees
@@ -67,9 +67,7 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
                 continue
             if a.status == "resolved_on_time":
                 text = f"Good news: {rupees(txn.amount_paise)} is back in your account, within the RBI time limit. Reference {case.reference}."
-                case.reply = text
-                s.add(Notification(case_id=case.id, channel=case.channel, body=text, sent_at=now))
-                await add_event(s, case.id, "reply_sent", "sweeper", now, text=text)
+                await tell_customer(s, case, text, now, actor="sweeper")
                 await set_status(
                     s,
                     case,
@@ -143,31 +141,31 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
         async with deps.sessions() as s:
             if await _handled(s, txn_id, customer_id, now):  # re-check: a complaint may have picked it up
                 continue
-            waiting = (
-                await s.scalars(
-                    select(Case).where(Case.txn_id == txn_id, Case.status == CaseStatus.WAITING_ON_RAIL.value)
+            case = await create_case(
+                s, customer_id=customer_id, channel="sweeper", message=None, at=now, txn_id=txn_id
+            )
+            # Whoever complained and was told to wait hears of the follow-up when it is opened, not after it ran: an
+            # autonomous one pays at once, and its outcome is the next thing they are told (cases.tell_customer).
+            told_to_wait = await s.scalars(
+                select(Case).where(Case.txn_id == txn_id, Case.status == CaseStatus.WAITING_ON_RAIL.value)
+            )
+            for old in told_to_wait.all():
+                old.reply = (
+                    f"Your money did not come back by the deadline. We have opened follow-up case {case.reference} "
+                    "to refund you with compensation; you will get an update here when it is done."
                 )
-            ).all()
-        case = await runner.open(customer_id=customer_id, channel="sweeper", message=None, sweeper_txn=txn_id)
+                s.add(Notification(case_id=old.id, channel=old.channel, body=old.reply, sent_at=now))
+                await add_event(
+                    s,
+                    old.id,
+                    "follow_up",
+                    "sweeper",
+                    now,
+                    text=f"Deadline passed; follow-up case {case.reference} opened.",
+                )
+            await s.commit()
+        await runner.run(case)
         stats["opened"] += 1
-        if waiting:
-            async with deps.sessions() as s:
-                for old in waiting:
-                    row = await s.get(Case, old.id)
-                    row.reply = (
-                        f"Your money did not come back by the deadline. We have opened follow-up case {case.reference} "
-                        "to refund you with compensation; you will get an update here when it is done."
-                    )
-                    s.add(Notification(case_id=row.id, channel=row.channel, body=row.reply, sent_at=now))
-                    await add_event(
-                        s,
-                        row.id,
-                        "follow_up",
-                        "sweeper",
-                        now,
-                        text=f"Deadline passed; follow-up case {case.reference} opened.",
-                    )
-                await s.commit()
     if any(stats.values()):
         log.info("sweeper.tick", **stats)
     return stats
@@ -176,20 +174,30 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
 async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> set[str]:
     """Cases whose run stopped half way, and cases with a decision that was claimed but never applied.
 
-    With `now`, only those that have looked stuck for a while: another process may still be running them.
-    Without it, all of them, which is right only where no other process runs cases and none has started
-    yet (the one-process sandbox, at startup)."""
+    With `now`, only those that have looked stuck for a while: another process may still be running them (it
+    refreshes the case's marker every minute). Without it, all of them, which is right only where no other
+    process runs cases and none has started yet (the one-process sandbox, at startup)."""
     unfinished: Any = Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value])
     marked: Any = Case.run_started_at.is_not(None)  # the run marker was never cleared
-    claimed = select(Approval.case_id).where(Approval.status == "CLAIMED")
+    claimed = (
+        select(Approval.case_id).join(Case, Case.id == Approval.case_id).where(Approval.status == "CLAIMED")
+    )
     if now is not None:
-        unfinished = and_(unfinished, Case.updated_at < now - STALE_AFTER)
+        unfinished = and_(
+            unfinished, Case.updated_at < now - STALE_AFTER, _no_sign_of_life(now - STALE_AFTER)
+        )
         marked = Case.run_started_at < now - STALE_AFTER
-        claimed = claimed.where(Approval.decided_at < now - CLAIM_STALE_AFTER)
+        since = now - CLAIM_STALE_AFTER
+        claimed = claimed.where(Approval.decided_at < since, _no_sign_of_life(since))
     async with deps.sessions() as s:
         stale = (await s.scalars(select(Case.id).where(or_(unfinished, marked)))).all()
         decided = (await s.scalars(claimed)).all()
     return {*stale, *decided}
+
+
+def _no_sign_of_life(since: datetime) -> Any:
+    """No run has marked the case since then (a run refreshes its marker for as long as it lasts)."""
+    return or_(Case.run_started_at.is_(None), Case.run_started_at < since)
 
 
 async def recover_cases(runner: CaseRunner, case_ids: Iterable[str]) -> int:
@@ -224,7 +232,8 @@ async def _handled(s: Any, txn_id: str, customer_id: str | None, now: Any) -> bo
                 Case.customer_id == customer_id,
                 Case.txn_id.is_(None),
                 Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value]),
-                Case.updated_at >= now - STALE_AFTER,  # a stuck one is recovered, not waited for
+                # A stuck one is recovered, not waited for.
+                or_(Case.updated_at >= now - STALE_AFTER, Case.run_started_at >= now - STALE_AFTER),
             )
             .limit(1)
         )

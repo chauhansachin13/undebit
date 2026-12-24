@@ -1,0 +1,306 @@
+"""Runs that fail for good, take very long or go on days later, and two processes that work at the same time."""
+
+import asyncio
+from datetime import timedelta
+
+import psycopg
+import pytest
+from sqlalchemy import select
+
+from undebit.agent import graph, runner
+from undebit.agent.graph import build_graph
+from undebit.agent.messages import holding_reply
+from undebit.agent.runner import CaseNotWaiting, CaseRunner
+from undebit.cases import create_case
+from undebit.db import session as schema
+from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Stratum, Transaction
+from undebit.db.session import create_schema, make_engine
+from undebit.evals import scenarios
+from undebit.worker.sweeper import cut_off_cases, sweep_once
+
+from .conftest import ADMIN_URL
+from .test_e2e import make
+from .test_upgrade_review import Saver, certify_on_sight, cut_off, hang, only, rows
+
+pytestmark = pytest.mark.db
+
+
+async def bank(db, saver=None, **settings):
+    """One process: its own connections, model and case locks, on the shared database and checkpoint store."""
+    deps, _ = make(db, None, **settings)
+    deps.agent_version = "v1"
+    return deps, CaseRunner(deps, build_graph(deps, saver or Saver()))
+
+
+async def told(db, case_id: str) -> list[str]:
+    return [n.body for n in await rows(db, Notification, Notification.case_id == case_id)]
+
+
+# ------------------------------------------------------------------------------------ what the customer is told
+
+
+@pytest.mark.parametrize("alone", [True, False], ids=["autonomous", "approved"])
+async def test_a_follow_up_is_announced_before_its_outcome(db, monkeypatch, alone):
+    """A customer is told to wait, the money never comes, and the sweeper opens a follow-up case. An autonomous one pays
+    at once: its outcome must be the last thing the customer hears, not "you will get an update when it is done"."""
+    deps, runner_ = await bank(db)
+    if alone:
+        certify_on_sight(monkeypatch, deps)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_within_tat")))[0]
+    first = await runner_.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    if not alone:
+        await runner_.resume(first.id, verdict="approve", by="ops")
+    async with db() as s:
+        txn = await s.get(Transaction, sc.expected.target_txn)
+        txn.meta = {
+            **txn.meta,
+            "sim": {**txn.meta["sim"], "reversal_after_h": None},
+        }  # the money never comes back
+        await s.commit()
+    deps.clock.advance(hours=72)
+    await sweep_once(deps, runner_)
+    follow_up = (await rows(db, Case, Case.channel == "sweeper"))[0]
+    if not alone:
+        assert len(await told(db, first.id)) == 2  # told to wait, then of the follow-up
+        await runner_.resume(follow_up.id, verdict="approve", by="ops")
+    wait, opened, outcome = await told(db, first.id)
+    assert "on its way back" in wait and f"follow-up case {follow_up.reference}" in opened
+    assert outcome.startswith(f"Update on your case {first.reference}: ") and "We have refunded" in outcome
+    case = (await rows(db, Case, Case.id == first.id))[0]
+    assert (case.status, case.reply) == ("RESOLVED", outcome)  # and this is what the tracking page shows
+
+
+async def test_a_run_that_breaks_for_good_after_paying_needs_nobody(db, monkeypatch):
+    saver, alerts = Saver(), []
+    deps, runner_ = await bank(db, saver, audit_rate=1.0)
+    certify_on_sight(monkeypatch, deps)
+
+    async def notify(payload):
+        alerts.append(payload["kind"])
+        saver.down = (
+            saver.down or payload["kind"] == "audit"
+        )  # paid and audited; from here on nothing is saved
+
+    deps.notify_approval = notify
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner_.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    saver.down = False
+    deps.clock.advance(hours=1)
+    await sweep_once(deps, runner_)
+    row = (await rows(db, Case))[0]
+    assert row.status == "RESOLVED" and row.run_started_at is None
+    assert len(await rows(db, CaseEvent, CaseEvent.kind == "run_failed")) == 3
+    assert [r for r in await told(db, case.id) if "We have refunded" in r] == await told(db, case.id) != []
+    assert len(await told(db, case.id)) == 1 and "case_alert" not in alerts
+
+
+async def test_a_case_an_earlier_release_paid_is_told_the_amounts_and_not_the_models_words(db, monkeypatch):
+    """That release told the customer in the last step, after the one that paid."""
+    deps, runner_ = await bank(db)
+    certify_on_sight(monkeypatch, deps)
+    tell, calls = graph.tell_customer, []
+
+    async def only_in_the_last_step(s, case, text, at):
+        calls.append(text)
+        if len(calls) > 1:
+            await tell(s, case, text, at)
+
+    monkeypatch.setattr(graph, "tell_customer", only_in_the_last_step)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner_.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    expected = (
+        f"We have refunded ₹3,830 and paid ₹400 compensation. Your reference number is {case.reference}."
+    )
+    assert await told(db, case.id) == [expected]
+
+
+# ---------------------------------------------------------------------------- a decision nobody can carry out
+
+
+@pytest.mark.parametrize("how", ["applying it fails", "paying fails", "given up after restarts"])
+async def test_a_case_handed_to_a_person_is_not_paid_by_a_later_sweep(db, monkeypatch, how):
+    """A person approves, but carrying it out fails for good: the customer is told that a colleague takes over. Nothing
+    may pay on its own after that. The answer itself still counts, or the counters of its kind would stop."""
+    saver, alerts = Saver(), []
+    deps, runner_ = await bank(db, saver)
+
+    async def notify(payload):
+        alerts.append(payload["kind"])
+
+    deps.notify_approval = notify
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner_.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+
+    async def broken(*_args, **_kwargs):
+        raise ConnectionError("out of reach")
+
+    if how == "given up after restarts":
+        async with db() as s:  # decided, and then each restart died before applying it
+            request = await s.scalar(select(Approval))
+            request.status, request.verdict = "CLAIMED", "approve"
+            request.decided_by, request.decided_at = "ops", deps.now()
+            await s.commit()
+        await runner_.give_up(case.id, "its run was cut off by 3 restarts")
+    else:
+        name = "apply_verdict" if how == "applying it fails" else "tell_customer"
+        with monkeypatch.context() as m:
+            m.setattr(graph, name, broken)
+            await runner_.resume(case.id, verdict="approve", by="ops")
+
+    for _ in range(3):
+        deps.clock.advance(hours=1)
+        await sweep_once(deps, runner_)
+    assert await cut_off_cases(deps) == set()  # nor does the next start take it up
+    row = (await rows(db, Case))[0]
+    assert (row.status, await told(db, case.id)) == ("ESCALATED", [holding_reply(case.reference)])
+    assert await rows(db, Execution) == [] and alerts.count("case_alert") == 1
+    assert len(await rows(db, CaseEvent, CaseEvent.kind == "run_failed")) == (
+        1 if how == "given up after restarts" else 3
+    )
+    request = (await rows(db, Approval))[0]
+    assert (request.status, request.decided_by) == ("APPROVED", "ops")
+    async with db() as s:
+        kind = await s.get(Stratum, row.stratum)
+    assert (kind.n, kind.k) == (1, 0)
+    with pytest.raises(CaseNotWaiting):
+        await runner_.resume(case.id, verdict="approve", by="ops")
+
+
+async def test_an_audit_whose_slack_post_was_cut_off_is_posted_after_the_restart(db, monkeypatch):
+    deps, runner_ = await bank(db, audit_rate=1.0)
+    certify_on_sight(monkeypatch, deps)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    reached, posts = asyncio.Event(), []
+    deps.notify_approval = hang(reached, "audit")
+    await cut_off(runner_, sc, reached)
+
+    async def post(payload):
+        posts.append((payload["kind"], payload["approval_id"]))
+        return {"channel": "C1", "ts": "1.2"}
+
+    deps.notify_approval = post
+    deps.clock.advance(hours=1)
+    await sweep_once(deps, runner_)
+    audit = (await rows(db, Approval))[0]
+    assert audit.audit and posts == [("audit", audit.id)] and audit.slack_ts == "1.2"
+
+
+# --------------------------------------------------------------------------------- two processes, one database
+
+
+class SlowModel:
+    """Answers only once `go` is set."""
+
+    def __init__(self, model) -> None:
+        self.model, self.asked, self.go = model, asyncio.Event(), asyncio.Event()
+
+    def bind_tools(self, tools):
+        bound, slow = self.model.bind_tools(tools), self
+
+        class Bound:
+            async def ainvoke(self, *args, **kwargs):
+                slow.asked.set()
+                await slow.go.wait()
+                return await bound.ainvoke(*args, **kwargs)
+
+        return Bound()
+
+
+async def two_processes(db):
+    saver = Saver()
+    slow, slow_runner = await bank(db, saver)
+    other, other_runner = await bank(db, saver)
+    other.clock = other.rail.clock = slow.clock
+    slow.llm = SlowModel(slow.llm)
+    sc = (await scenarios.build(slow, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    run = asyncio.create_task(
+        slow_runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    )
+    await asyncio.wait_for(slow.llm.asked.wait(), 10)
+    return slow, slow_runner, other, other_runner, run
+
+
+async def test_a_slow_run_keeps_its_case(db, monkeypatch):
+    """A model that thinks for two hours is slow, not dead."""
+    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
+    slow, _, other, other_runner, run = await two_processes(db)
+    for _ in range(8):
+        slow.clock.advance(hours=0.25)
+        await asyncio.sleep(0.1)  # a few heartbeats
+        assert (await sweep_once(other, other_runner))["recovered"] == 0
+    slow.llm.go.set()
+    await asyncio.wait_for(run, 10)
+    case = (await rows(db, Case))[0]
+    assert case.status == "AWAITING_APPROVAL" and case.run_started_at is None
+    assert len(await rows(db, Approval)) == 1
+
+
+async def test_a_run_that_was_taken_over_stops(db, monkeypatch):
+    """A suspended machine: its run looks dead, another process goes on with the case, and then it wakes up."""
+    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
+    awake = asyncio.Event()
+    still_mine = CaseRunner._still_mine
+    slow, slow_runner, other, other_runner, run = await two_processes(db)
+
+    async def asleep(case_id, marker):
+        await awake.wait()
+        return await still_mine(slow_runner, case_id, marker)
+
+    monkeypatch.setattr(slow_runner, "_still_mine", asleep)
+    await asyncio.sleep(0.05)
+    slow.clock.advance(hours=2)
+    assert (await sweep_once(other, other_runner))["recovered"] == 1
+    awake.set()
+    await asyncio.wait_for(run, 10)  # it stops by itself, although its model never answered
+    case, request = (await rows(db, Case))[0], (await rows(db, Approval))[0]
+    assert case.status == "AWAITING_APPROVAL" and len(await rows(db, Approval)) == 1
+    assert await rows(db, CaseEvent, CaseEvent.kind == "run_failed") == []
+    await other_runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
+    assert len(await told(db, case.id)) == 1
+    assert [x.action for x in await rows(db, Execution)].count("REVERSE_DEBIT") == 1
+
+
+async def test_a_sweep_waits_for_a_complaint_that_is_still_being_worked_on(db, monkeypatch):
+    """A slow complaint has not said yet which payment it is about: the sweeper must not open a second case for it."""
+    monkeypatch.setattr(runner, "HEARTBEAT_S", 0.01)
+    slow, _, other, other_runner, run = await two_processes(db)
+    slow.clock.advance(hours=1)
+    await asyncio.sleep(0.1)
+    assert (await sweep_once(other, other_runner))["opened"] == 0
+    slow.llm.go.set()
+    await asyncio.wait_for(run, 10)
+    assert len(await rows(db, Case)) == 1
+
+
+async def test_a_case_that_died_before_its_first_step_is_still_recovered(db):
+    deps, runner_ = await bank(db)
+    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    async with db() as s:
+        await create_case(s, customer_id=sc.customer_id, channel="chat", message=sc.message, at=deps.now())
+        await s.commit()
+    assert await cut_off_cases(deps, now=deps.now() + timedelta(minutes=29)) == set()
+    deps.clock.advance(hours=1)
+    assert (await sweep_once(deps, runner_))["recovered"] == 1
+
+
+async def test_two_processes_can_start_together_on_the_database_of_an_earlier_release(pg_url):
+    name = pg_url.rsplit("/", 1)[1] + "_old"
+    url = f"{pg_url.rsplit('/', 1)[0]}/{name}".replace("postgresql://", "postgresql+psycopg://", 1)
+    with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{name}"')
+    engines = [make_engine(url) for _ in range(3)]
+    try:
+        await asyncio.gather(*(create_schema(e) for e in engines))  # an empty database first
+        for _ in range(5):
+            async with engines[0].begin() as conn:
+                for table, added, statement in schema._ADDED:
+                    if "ADD COLUMN" in statement:
+                        await conn.exec_driver_sql(
+                            f"ALTER TABLE {table} DROP COLUMN IF EXISTS {added} CASCADE"
+                        )
+            await asyncio.gather(*(create_schema(e) for e in engines))
+    finally:
+        for e in engines:
+            await e.dispose()
+        with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

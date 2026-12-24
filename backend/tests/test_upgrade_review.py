@@ -118,12 +118,25 @@ async def test_a_run_cut_off_after_it_paid_is_finished_without_a_second_audit_or
 
 
 @pytest.mark.db
-@pytest.mark.parametrize("how", ["kill switch", "certificate lost"])
-async def test_autonomy_taken_away_while_a_run_was_cut_off_stops_its_payment(db, monkeypatch, how):
+@pytest.mark.parametrize(
+    "how, days, reason",
+    [
+        ("kill switch", 0, "the global kill switch is on"),
+        ("certificate lost", 0, "is not certified yet"),
+        ("answers overdue", 0, "are overdue (1 audits open, the oldest request 81 h old)"),
+        ("above the limit", 3, "is above the autonomy limit of ₹4,230"),
+        ("another amount band", 3, "makes it another kind of case (upi.p2p_not_credited|"),
+    ],
+    ids=lambda v: v if isinstance(v, str) and len(v) < 20 else "",
+)
+async def test_a_decision_that_may_no_longer_run_alone_goes_to_a_person(db, monkeypatch, how, days, reason):
+    """A run is cut off between the gate and the payment and goes on hours or days later. The gate looks again."""
     deps, runner = make(db, None)
     deps.agent_version = "v1"
     certify_on_sight(monkeypatch, deps)
-    sc = (await scenarios.build(deps, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    # ₹3,830 and ₹400 compensation; or ₹1,482 and ₹400, which another two days take out of the band up to ₹2,000.
+    pick = {"seed": 38, "start_index": 380} if how == "another amount band" else {"seed": 31}
+    sc = (await scenarios.build(deps, 1, **pick, weights=only("upi_p2p_breached")))[0]
     reached = asyncio.Event()
     live_status = deps.rail.live_status
 
@@ -141,22 +154,32 @@ async def test_autonomy_taken_away_while_a_run_was_cut_off_stops_its_payment(db,
 
     if how == "kill switch":
         deps.settings.kill_switch = True
-    else:
-        async with db() as s:
+    if how == "above the limit":
+        deps.settings.autonomy_max_amount_paise = sum(
+            sc.expected.actions.values()
+        )  # exactly what was decided
+    async with db() as s:
+        if how == "certificate lost":
             (await s.get(Stratum, case.stratum)).certified = False
-            await s.commit()
-    deps.clock.advance(hours=1)
+        if how == "answers overdue":
+            await ask(s, 900, case.stratum, deps.now() - timedelta(hours=80), audit=True)
+            (await s.get(Case, "case_900")).status = CaseStatus.RESOLVED.value
+        await s.commit()
+    deps.clock.advance(hours=1 + 24 * days)
     await sweep_once(deps, runner)
-    case = (await rows(db, Case))[0]
+    case = (await rows(db, Case, Case.id == case.id))[0]
     assert case.status == CaseStatus.AWAITING_APPROVAL.value and case.decision == "HUMAN"
     assert await rows(db, Execution) == []
     pending = await runner.pending_interrupt(case.id)
-    request = (await rows(db, Approval))[0]
-    assert request.id == pending["approval_id"] and "after the decision" in request.reasons[0]
+    request = (await rows(db, Approval, Approval.case_id == case.id))[0]
+    assert request.id == pending["approval_id"] and reason in request.reasons[0]
+    assert (await rows(db, Notification)) == []  # and nobody has been told it was paid
 
     await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
-    assert (await rows(db, Case))[0].status == CaseStatus.RESOLVED.value
-    assert [x.action for x in await rows(db, Execution)].count("REVERSE_DEBIT") == 1
+    assert (await rows(db, Case, Case.id == case.id))[0].status == CaseStatus.RESOLVED.value
+    paid = {x.action: x.amount_paise for x in await rows(db, Execution)}
+    assert paid["REVERSE_DEBIT"] == sc.expected.actions["REVERSE_DEBIT"]
+    assert paid["PAY_COMPENSATION"] == sc.expected.actions["PAY_COMPENSATION"] + days * 100_00
 
 
 class Saver(InMemorySaver):

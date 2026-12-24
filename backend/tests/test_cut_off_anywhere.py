@@ -30,6 +30,7 @@ from .test_upgrade_review import certify_on_sight, only
 
 pytestmark = pytest.mark.db
 WRITE = re.compile(r"\s*(INSERT INTO|UPDATE|DELETE FROM)\s", re.I)
+SETTLED = ("RESOLVED", "WAITING_ON_RAIL", "ESCALATED")
 
 
 class Killed(ConnectionError):
@@ -175,6 +176,11 @@ async def one_case(
         pass
     before, count = kill.before, kill.count
     kill.arm(None)
+    async with (
+        db() as s
+    ):  # whatever happens later: a case is settled if and only if its customer has been told
+        for status, reply in (await s.execute(select(Case.status, Case.reply))).all():
+            assert (status in SETTLED) == (reply is not None), (at, before, status, reply)
     if before is not None:
         runner = CaseRunner(deps, build_graph(deps, store))  # the server starts again
         await recover_cases(runner, await cut_off_cases(deps))

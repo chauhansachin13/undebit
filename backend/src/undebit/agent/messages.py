@@ -17,6 +17,15 @@ def holding_reply(reference: str) -> str:
     return f"A colleague is reviewing your case and will reply soon. Your reference number is {reference}."
 
 
+def paid_reply(refund_paise: int, compensation_paise: int, reference: str) -> str:
+    """What was paid, and nothing else: for a case an earlier release settled without a reply written by code."""
+    paid = [f"refunded {rupees(refund_paise)}"] if refund_paise else []
+    paid += [f"paid {rupees(compensation_paise)} compensation"] if compensation_paise else []
+    if not paid:
+        return holding_reply(reference)
+    return f"We have {' and '.join(paid)}. Your reference number is {reference}."
+
+
 def compose_reply(a: dict[str, Any], txn: dict[str, Any] | None, reference: str) -> str:
     # Without the payment's details the sentences still read well ("Your payment on 2026-12-20 ..."), never
     # "Your payment of your payment ...".
