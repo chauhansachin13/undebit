@@ -175,6 +175,7 @@ class CaseRunner:
                 data={"attempt": attempt, "final": final},
             )
             if final:
+                row.run_started_at = None  # with the hand-over, so that no restart takes the case up again
                 await self._close_open_request(s, case.id, now)
             if final and row.status not in (CaseStatus.RESOLVED.value, CaseStatus.ESCALATED.value):
                 row.reply = (
@@ -249,18 +250,20 @@ class CaseRunner:
             pending = await self.pending_interrupt(case_id)
             if pending:
                 async with self.deps.sessions() as s:
-                    claimed = await s.scalar(
-                        select(Approval).where(
-                            Approval.id == pending.get("approval_id"), Approval.status == "CLAIMED"
-                        )
+                    status = await s.scalar(
+                        select(Approval.status).where(Approval.id == pending.get("approval_id"))
                     )
-                if claimed is None:
+                if status in (None, "PENDING"):
                     await self._mark_run(case_id, running=False)
                     return False  # still waiting for a person: nothing to recover
-                await self._drive(case, Command(resume={"approval_id": claimed.id}))
+                # Decided. The run was cut off before it applied the decision (CLAIMED), or just after it did and
+                # before that was in the checkpoint; applying it again changes nothing.
+                await self._drive(case, Command(resume={"approval_id": pending.get("approval_id")}))
                 return True
-            if snap.next:
-                await self._drive(case, None)  # continue from the last checkpoint
+            if snap.tasks:
+                # Continue from the last checkpoint. Not `snap.next`: a step whose output is stored is no longer
+                # listed there, although a run cut off before the checkpoint after it still has to go on.
+                await self._drive(case, None)
                 return True
             if not snap.values and case.status == CaseStatus.OPEN.value:
                 await self._drive(case, self._first_input(case))  # cut off before its first step

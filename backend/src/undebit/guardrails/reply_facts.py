@@ -208,18 +208,21 @@ _URL_TOKEN_CHARS = 60  # how much of the token around a link a finding quotes
 _ASK_VERB = re.compile(r"\b(?:share|send|tell|give|enter|provide|confirm|type)\b", re.I)
 _SECRET = re.compile(r"\b(?:otp|m?pin|cvv|password|passcode|card\s+number|account\s+number)\b", re.I)
 _NEGATION = re.compile(r"\b(?:not|never|don['’]?t)\b", re.I)
-_NUMBER_WORD = re.compile(
+_SCALE = r"hundred|thousand|lakhs?|lacs?|crores?|hazaa?r|hajar|sau"
+_NUMBER = (
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
-    r"|seventeen|eighteen|nineteen|twenty|thirty|fou?rty|fifty|sixty|seventy|eighty|ninety|hundred|thousand"
-    r"|lakhs?|lacs?|crores?|hazaa?r|hajar|sau)\b",
-    re.I,
+    rf"|seventeen|eighteen|nineteen|twenty|thirty|fou?rty|fifty|sixty|seventy|eighty|ninety|{_SCALE})\b"
 )
+# Right beside a currency word: "fifty thousand rupees" before it, "INR fifty thousand" or "Rs 5 lakh" after it.
+_WORDS_BEFORE = re.compile(rf"{_NUMBER}[\s(-]{{1,4}}(?:indian\s)?$", re.I)
+_WORDS_AFTER = re.compile(rf"[\s-]{{0,4}}(?:{_NUMBER}|[\d,.]{{1,20}}\s{{0,3}}(?:{_SCALE})\b)", re.I)
+_DIGITS_BEFORE = re.compile(r"\d\s{0,3}$")
 _CURRENCY = re.compile(r"₹|\b(?:rupees?|rupaiye|rupaye|rupay|rs|inr)\b|रुपये|रुपए", re.I)
 # A number written with letters that look like digits: 5O,OOO or 1,0l0. The pattern finds whole runs of digits,
 # commas and look-alike letters; a run counts if it has at least one digit and one look-alike (_obfuscated).
 _LOOKALIKE_RUN = re.compile(r"(?<![A-Za-z0-9])[0-9OoIl,]{3,}(?![A-Za-z0-9])")
 _ANNEX_ROW = re.compile(r"\bannex\s+row\b", re.I)
-_WINDOW = 30  # characters between a verb and a secret, or between a number word and a currency word
+_WINDOW = 30  # characters between a verb and a secret, or looked at on either side of a currency word
 _NEGATION_WINDOW = 20  # characters before the verb in which "not", "never" or "don't" cancels a request
 
 
@@ -336,10 +339,15 @@ def _obfuscated(text: str) -> tuple[str, ...]:
 
 
 def _amount_in_words(text: str) -> bool:
-    # On either side of the currency word: "fifty thousand rupees" and "INR fifty thousand".
+    """A number word right beside a currency word. One that only stands near it counts something else: "one failed
+    payment of ₹730", "730 rupees, one day late"."""
     for m in _CURRENCY.finditer(text):
-        near = text[max(0, m.start() - _WINDOW) : m.start()] + " " + text[m.end() : m.end() + _WINDOW]
-        if _NUMBER_WORD.search(near):
+        before, after = text[max(0, m.start() - _WINDOW) : m.start()], text[m.end() : m.end() + _WINDOW]
+        if _WORDS_BEFORE.search(before):
+            return True
+        if m.group().lower() == "rs":
+            after = after.removeprefix(".")
+        if _WORDS_AFTER.match(after) and not _DIGITS_BEFORE.search(before):
             return True
     return False
 

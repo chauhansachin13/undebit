@@ -13,6 +13,7 @@ Accounts:
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -46,6 +47,12 @@ class IdempotencyConflict(LedgerError):
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(8)}"
+
+
+def step_id(prefix: str, *parts: object) -> str:
+    """The same id for the same parts. A step that is cut off and run again then writes its row again, not a second
+    one."""
+    return f"{prefix}_{hashlib.sha256('|'.join(map(str, parts)).encode()).hexdigest()[:16]}"
 
 
 def customer_account(customer_id: str) -> str:

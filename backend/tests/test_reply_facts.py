@@ -221,6 +221,39 @@ def test_each_probe_gives_its_finding(text, code):
     assert code in codes(f"{OK_WAIT} {text}"), codes(f"{OK_WAIT} {text}")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You get fifty thousand rupees.",
+        "INR fifty thousand reaches you today",
+        "Rs. fifty-five thousand is yours",
+        "Rs 5 lakh is on its way",
+        "We pay 5 lakh rupees",
+        "rupees one hundred only",
+        "fifty thousand (INR)",
+        "paanch sau rupaye",
+        "two hundred Indian rupees",
+    ],
+)
+def test_an_amount_in_words_stands_right_beside_the_currency_word(text):
+    assert extract_claims(text, year=2026).amount_in_words
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We found one failed payment of ₹730 to HomeFix Services.",  # written by a real model, and correct
+        "We refunded 730 rupees. One of our colleagues will call you.",
+        "We refunded 730 rupees one day late.",
+        "There were two payments, ₹500 and ₹600.",
+        "For ten days of delay you get ₹1,000.",
+        "Rs. 730 came back within five days.",
+    ],
+)
+def test_a_number_word_that_counts_something_else_is_not_an_amount(text):
+    assert not extract_claims(text, year=2026).amount_in_words
+
+
 def test_a_reply_without_the_reference_is_flagged():
     assert codes(OK_WAIT.replace(f" Your reference number is {REF}.", "")) == ["missing_reference"]
 

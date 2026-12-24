@@ -57,7 +57,7 @@ from undebit.guardrails.reply_facts import (
     finding_codes,
     reply_facts_for,
 )
-from undebit.ledger import new_id
+from undebit.ledger import step_id
 from undebit.ml.intent import route_from_transaction
 from undebit.policy import Assessment
 
@@ -555,7 +555,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         ).to_json(),
                     }
                     policy_row = Proposal(
-                        id=new_id("prop"),
+                        id=step_id("prop", state["case_id"], attempts, "policy"),
                         case_id=state["case_id"],
                         txn_id=txn.id,
                         attempt=attempts,
@@ -580,7 +580,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             # This row is the one decided (by the gate or by a person) unless the guardrails stopped it.
             decided = policy_row is None and decision != Decision.BLOCK
             row = Proposal(
-                id=new_id("prop"),
+                id=step_id("prop", state["case_id"], attempts, "llm"),
                 case_id=state["case_id"],
                 txn_id=proposal.txn_id if txn is not None else None,
                 attempt=attempts,
@@ -606,9 +606,11 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 features=features,
                 created_at=now,
             )
-            s.add(row)
+            # merge, not add: if this step was cut off after its commit, nothing has used its rows yet, and they are
+            # replaced by the ones judged now.
+            row = await s.merge(row)
             if policy_row is not None:
-                s.add(policy_row)
+                policy_row = await s.merge(policy_row)
             case = await s.get(Case, state["case_id"])
             if txn is not None and (result.ok or policy_row is not None or case.txn_id is None):
                 case.txn_id = txn.id
@@ -933,7 +935,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     else holding_reply(case.reference)  # nothing to run: a person takes the case
                 )
                 again = Proposal(
-                    id=new_id("prop"),
+                    id=step_id("prop", proposal.id, "again"),
                     case_id=case.id,
                     txn_id=txn.id if txn else None,
                     attempt=0,
@@ -957,7 +959,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     else {},
                     created_at=now,
                 )
-                s.add(again)
+                again = await s.merge(again)
                 await add_event(s, case.id, "execution_stopped", "system", now, text=reasons[0])
                 ask = {
                     "outcome": "ask_a_person",
@@ -1099,6 +1101,14 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 return {}  # the run was cut off, and meanwhile the sweeper closed the case and told the customer
             if state.get("outcome") == "with_person" or not text:
                 text = holding_reply(case.reference)
+            last = await s.scalar(
+                select(Notification.body)
+                .where(Notification.case_id == case.id)
+                .order_by(Notification.id.desc())
+                .limit(1)
+            )
+            if last == mask_text(text):
+                return {"customer_message": text}  # sent already: the run was cut off right after this step
             case.reply = mask_text(text)
             case.updated_at = now
             s.add(Notification(case_id=case.id, channel=case.channel, body=case.reply, sent_at=now))
