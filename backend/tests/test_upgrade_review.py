@@ -4,6 +4,7 @@ Each test names the failure it pins down."""
 
 import asyncio
 import contextlib
+import inspect
 from datetime import timedelta
 
 import httpx
@@ -12,7 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
-from undebit.agent import prompts, version
+from undebit.agent import prompts, tools, version
 from undebit.agent.graph import approval_payload, build_graph
 from undebit.agent.runner import CaseNotWaiting, CaseRunner
 from undebit.agent.version import agent_version
@@ -25,6 +26,7 @@ from undebit.db.models import Approval, Case, CaseEvent, Execution, Label, Notif
 from undebit.db.session import create_schema
 from undebit.domain import CaseStatus
 from undebit.evals import harness, scenarios
+from undebit.llm.providers import make_chat_model
 from undebit.llm.scripted import ScriptedChatModel, investigator
 from undebit.worker.sweeper import sweep_once
 
@@ -297,6 +299,53 @@ def test_the_version_sees_the_rare_wording_and_the_model_server(monkeypatch):
         for host in ("a", "b")
     )
     assert agent_version(a, "openai_compatible:qwen3:8b") != agent_version(b, "openai_compatible:qwen3:8b")
+
+
+def test_the_version_is_the_same_on_every_python_version(monkeypatch):
+    """Python 3.13 strips the indentation of a docstring when it compiles it and 3.12 does not. The evaluations ran on
+    3.12 and the sandbox on 3.13, so the certificates earned in one would not have counted in the other."""
+    base = Settings(llm_provider="scripted")
+    v, specs = agent_version(base, "x"), tools.tool_specs()
+    indented = 0
+    for schema in tools.TOOL_NAMES:
+        text = inspect.cleandoc(schema.__doc__).replace("\n", "\n    ")
+        indented += "\n    " in text
+        monkeypatch.setattr(schema, "__doc__", text)
+    assert indented and tools.tool_specs() == specs and agent_version(base, "x") == v
+
+
+@pytest.mark.parametrize(
+    "provider, variable, client_address",
+    [
+        ("openai", "OPENAI_API_BASE", lambda m: str(m.root_client.base_url)),
+        ("openai", "OPENAI_BASE_URL", lambda m: str(m.root_client.base_url)),
+        ("anthropic", "ANTHROPIC_API_URL", lambda m: str(m._client.base_url)),
+        ("anthropic", "ANTHROPIC_BASE_URL", lambda m: str(m._client.base_url)),
+    ],
+)
+def test_the_version_names_the_server_that_is_really_called(monkeypatch, provider, variable, client_address):
+    """The client libraries also take their address from the environment, which the version did not see."""
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL", "ANTHROPIC_API_URL", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    settings = Settings(llm_provider=provider)
+    default = agent_version(settings, "m")
+    monkeypatch.setenv(variable, "http://proxy:9000/v1")
+    model, _ = make_chat_model(settings)
+    assert client_address(model).rstrip("/") == "http://proxy:9000/v1"
+    assert agent_version(settings, "m") != default
+
+
+def test_the_openai_key_never_goes_to_the_address_of_another_server(monkeypatch):
+    """UNDEBIT_LLM_BASE_URL is for openai_compatible. With the plain OpenAI provider it changes nothing."""
+    for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    other = Settings(llm_provider="openai", llm_base_url="http://elsewhere/v1")
+    model, _ = make_chat_model(other)
+    assert "elsewhere" not in str(model.root_client.base_url)
+    assert agent_version(other, "m") == agent_version(Settings(llm_provider="openai"), "m")
 
 
 @pytest.mark.parametrize("eps", [0.01, 0.02, 0.001])

@@ -22,6 +22,7 @@ from undebit.agent.tools import tool_specs
 from undebit.autonomy.certify import DRIFT_MULTIPLIERS
 from undebit.config import Settings
 from undebit.domain import IST
+from undebit.llm.providers import server_address
 from undebit.policy.engine import pack_digest
 
 SCRIPTED = "scripted-investigator"
@@ -67,7 +68,7 @@ def agent_version(settings: Settings, llm_label: str, *, pack: str = "rbi_tat_20
         # The scripted stand-in's planted-mistake rate is a simulated quality, not another agent.
         "model": SCRIPTED if provider == "scripted" else llm_label,
         # The same model name on another server can be another model (or the same one, compressed).
-        "server": None if provider == "scripted" else (settings.llm_base_url or "").rstrip("/"),
+        "server": (server_address(settings) or "").rstrip("/") or None,
         "effort": settings.llm_effort if provider == "anthropic" else None,
         "reasoning_effort": settings.llm_reasoning_effort,
         "system_prompt": " ".join(SYSTEM_PROMPT.split()),

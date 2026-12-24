@@ -35,9 +35,32 @@ PRESETS: dict[str, Preset] = {
 }
 
 
+def server_address(settings: Settings) -> str | None:
+    """Where the model is called, or None for the provider's own default. The client libraries also read their own
+    environment variables; those are read here instead, in the same order, so that the agent's version
+    (agent/version.py) names the server that is really used."""
+    provider = settings.resolved_llm_provider()
+    if provider == "anthropic":
+        return (
+            settings.llm_base_url
+            or os.environ.get("ANTHROPIC_API_URL")
+            or os.environ.get("ANTHROPIC_BASE_URL")
+        ) or None
+    if (
+        provider == "openai"
+    ):  # UNDEBIT_LLM_BASE_URL belongs to openai_compatible: the OpenAI key must not go there
+        return os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL") or None
+    if provider == "openai_compatible":
+        preset = PRESETS.get(settings.llm_preset or "")
+        return settings.llm_base_url or (preset.base_url if preset else None)
+    return None
+
+
 def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
     """Returns (model, label). The label names the provider and model for traces and reports."""
     provider = settings.resolved_llm_provider()
+    base_url = server_address(settings)
+    at_server = {"base_url": base_url} if base_url else {}
 
     if provider == "scripted":
         model = make_scripted_model(
@@ -55,13 +78,12 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
             "timeout": settings.llm_timeout_s,
             "max_retries": 2,
             "effort": settings.llm_effort,
+            **at_server,
         }
         if name.startswith(("claude-opus-5", "claude-fable-5", "claude-sonnet-5-5")):
             # On a safety-classifier refusal the API re-runs the request on a fallback model it picks.
             kwargs["betas"] = ["server-side-fallback-2026-07-01"]
             kwargs["model_kwargs"] = {"fallbacks": "default"}
-        if settings.llm_base_url:
-            kwargs["base_url"] = settings.llm_base_url
         return ChatAnthropic(**kwargs), f"anthropic:{name}"
 
     from langchain_openai import ChatOpenAI
@@ -69,11 +91,10 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
     if provider == "openai":
         name = settings.llm_model or "gpt-5.2"
         return ChatOpenAI(
-            model=name, timeout=settings.llm_timeout_s, max_retries=2, use_responses_api=False
+            model=name, timeout=settings.llm_timeout_s, max_retries=2, use_responses_api=False, **at_server
         ), f"openai:{name}"
 
-    preset = PRESETS.get(settings.llm_preset or "") if settings.llm_preset else None
-    base_url = settings.llm_base_url or (preset.base_url if preset else None)
+    preset = PRESETS.get(settings.llm_preset or "")
     if not base_url:
         raise ValueError("openai_compatible needs UNDEBIT_LLM_BASE_URL or UNDEBIT_LLM_PRESET")
     name = settings.llm_model or (preset.default_model if preset else None)
@@ -83,11 +104,11 @@ def make_chat_model(settings: Settings) -> tuple[BaseChatModel, str]:
     extra = {"reasoning_effort": settings.llm_reasoning_effort} if settings.llm_reasoning_effort else {}
     model = ChatOpenAI(
         model=name,
-        base_url=base_url,
         api_key=api_key,
         timeout=settings.llm_timeout_s,
         max_retries=2,
         use_responses_api=False,  # OpenAI-compatible servers speak Chat Completions
+        **at_server,
         **extra,
     )
     return model, f"{settings.llm_preset or 'openai_compatible'}:{name}"

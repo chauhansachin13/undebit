@@ -7,6 +7,7 @@ graph sends them to the review step (guardrails and autonomy gate). No tool move
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -130,7 +131,9 @@ SCHEMA_BY_NAME = {v: k for k, v in TOOL_NAMES.items()}
 
 
 def tool_specs() -> list[dict[str, Any]]:
-    """Tool definitions in the neutral format LangChain's bind_tools accepts."""
+    """Tool definitions in the neutral format LangChain's bind_tools accepts. Docstrings lose their indentation here:
+    Python 3.13 strips it when it compiles them and 3.12 does not, and the model and the agent's version
+    (agent/version.py) must get the same text on both."""
     specs = []
     for schema, name in TOOL_NAMES.items():
         params = schema.model_json_schema()
@@ -140,7 +143,7 @@ def tool_specs() -> list[dict[str, Any]]:
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": (schema.__doc__ or "").strip(),
+                    "description": inspect.cleandoc(schema.__doc__ or ""),
                     "parameters": params,
                 },
             }
