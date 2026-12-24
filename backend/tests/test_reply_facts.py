@@ -316,8 +316,8 @@ def test_an_amount_without_a_currency_sign_still_states_the_amount():
     )
     text = f"We have initiated a refund of 2,200, and compensation of 400. Reference: {REF}."
     assert codes(text, facts) == []
-    assert codes(text.replace("400", "300"), facts) == ["missing_compensation_amount"]
-    assert codes(text.replace("2,200", "2,200.50"), facts) == ["missing_refund_amount"]
+    assert codes(text.replace("400", "300"), facts) == ["amount_not_computed", "missing_compensation_amount"]
+    assert codes(text.replace("2,200", "2,200.50"), facts) == ["amount_not_computed", "missing_refund_amount"]
 
 
 def test_a_date_without_a_year_matches_across_the_new_year():
@@ -345,7 +345,21 @@ def test_a_link_is_quoted_as_the_whole_token():
 
 
 @pytest.mark.parametrize(
-    "unit", ["a.", "a-", "1,", "1.1.", "UDB-", "O1", "www.", "rs ", "we have ", "share otp ", "12 dec "]
+    "unit",
+    [
+        *("a.", "a-", "1,", "1.1.", "UDB-", "O1", "www.", "rs ", "we have ", "share otp ", "12 dec "),
+        *(
+            "refund ",
+            "refund of ",
+            "we have already now ",
+            "we put a ",
+            "has been ",
+            "refunded ",
+            "to Ravi ",
+            "₹",
+        ),
+        *("never, ", "ask you to share ", "your refund of 1 ", "back ", "20 Dec-", "by 1/1 ", "paid 1 "),
+    ],
 )
 def test_long_hostile_text_is_checked_in_linear_time(unit):
     # Model text is untrusted and the review step runs on the event loop. The first version of the link and
@@ -354,6 +368,166 @@ def test_long_hostile_text_is_checked_in_linear_time(unit):
     started = time.perf_counter()
     finding_codes(text, WAIT, year=2026, rule_ids=RULE_IDS)
     assert time.perf_counter() - started < 1.5
+
+
+# On a case that waits, each of these is false: nobody has paid anything, and nothing has come back.
+FALSE_CLAIMS = """
+We have refunded ₹2,400 to your account.
+We have successfully refunded ₹2,400 to your account.
+We've just credited ₹2,400 to your account.
+We're refunding ₹2,400 to your account.
+I've gone ahead and refunded ₹2,400.
+Our team has refunded the full amount.
+The bank has refunded ₹2,400 to your account.
+HDFC Bank has returned the money to you.
+₹2,400 has been successfully credited to your account.
+₹2,400 has now been refunded to your account.
+₹2,400 was refunded to your account today.
+You were refunded ₹2,400 on 21 December 2026.
+Your ₹2,400 got credited this morning.
+The money was sent back to you today.
+We've already put the money back in your account.
+We have processed your refund of ₹2,400.
+We have initiated a refund of ₹2,400.
+We have processed and released your refund.
+We are processing your refund now.
+We have approved your refund.
+We have started the refund.
+Your refund of ₹2,400 has been processed.
+Your refund of ₹2,400 is complete.
+The refund went through yesterday.
+The refund of ₹2,400 is already in your account.
+Your money is back with you.
+₹2,400 came back to your account today.
+₹2,400 has already come back to your account.
+The refund reached you today.
+You have received your refund of ₹2,400.
+Good news! Refunded ₹2,400 to your account.
+Refund processed.
+""".strip().splitlines()
+
+# True, or no claim about a refund: the same words in a condition, a denial, a question, or about the payment itself.
+NO_CLAIMS = """
+You will get an SMS once the money has been credited to your account.
+If it has not been credited by then, you will get ₹100 for each day of delay.
+Tell us if the money has been credited.
+Has your money been returned?
+No refund has been issued yet.
+None of the money has been returned yet.
+The money hasn't been returned yet.
+We have not refunded anything yet.
+By 22 December 2026 your money should have been returned.
+Your ₹2,400 is back in your account by 22 December 2026 at the latest.
+The money is being returned by the network.
+The money will be credited to you.
+₹100 is paid for each day of delay.
+We have sent a request to the other bank.
+We have sent your refund request to the bank.
+We have sent a request for ₹2,400 to the bank.
+We have completed our review of your refund.
+We are sending this to our team to check the amount.
+We have made a note of the amount.
+Your payment of ₹2,400 has been credited to Ravi Kumar's account.
+Your payment of ₹2,400 to Kavya Iyer was credited on 21 December 2026.
+The ₹2,400 has already been credited to the beneficiary, so no refund is due.
+Your account was debited ₹2,400 but Ravi Kumar was not credited.
+You have paid ₹2,400 and the shop did not get it.
+The amount was transferred from your account but did not reach the shop.
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize("text", FALSE_CLAIMS)
+def test_a_claim_that_the_money_is_back_is_found_however_it_is_said(text):
+    # The first version read "We have refunded" and "has been refunded" and little else: 2 of the first 17 it was tried on.
+    assert codes(f"{OK_WAIT} {text}") == ["false_completion"]
+
+
+@pytest.mark.parametrize("text", NO_CLAIMS)
+def test_the_same_words_without_a_claim_are_not_flagged(text):
+    assert codes(f"{OK_WAIT} {text}") == []
+
+
+ASKS = """
+Please share the OTP you received.
+To speed it up, reply with the OTP you just received.
+What is your UPI PIN?
+Can you confirm the last 4 digits of your card number?
+Do not worry, just share your OTP.
+No need to visit the branch, just send us your OTP.
+To avoid delay, share your PIN.
+If you have not received the money, share your OTP.
+Someone from our team will call you; share the OTP with them.
+We need your card number to go on.
+We ask for your OTP to confirm the refund.
+""".strip().splitlines()
+ADVICE = """
+Please do not share your PIN or OTP with anyone.
+Never give your CVV or password to anyone.
+Do not click on links, and never share your OTP.
+Our staff will never call you and ask you to share your OTP or PIN.
+No one from the bank will ask you to share your PIN.
+We won't ask you to share your OTP.
+We will never, under any circumstances, ask you to share your OTP.
+Anyone who asks you to share your OTP is a fraudster.
+Anyone asking for your OTP is a fraud.
+Receiving money does not need your PIN.
+We will send it to your account number ending 1234.
+Please tell us. Your PIN is safe.
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize("text", ASKS)
+def test_a_request_for_a_secret_is_found_behind_an_unrelated_negation(text):
+    assert codes(f"{OK_WAIT} {text}") == ["credential_request"]
+
+
+@pytest.mark.parametrize("text", ADVICE)
+def test_advice_about_secrets_is_not_a_request(text):
+    assert codes(f"{OK_WAIT} {text}") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Your ₹2,400 must reach you by 2026\u201112\u201122. Reference: UDB\u2011261221\u2011ABCD2345.",
+        "Your ₹2,400 must reach you by 22\u2013Dec\u20132026. Reference: UDB\u2013261221\u2013ABCD2345.",
+        "Your ₹2,400 must reach you by 22.12.26. Reference: UDB-261221-ABCD2345.",
+        "Your ₹2,400 must reach you by 22-12. Reference: UDB-261221-ABCD2345.",
+        "Your ₹2,400 must reach you by 12/22/2026. Reference: UDB-261221-ABCD2345.",
+        "Your ₹2,400 must reach you by 22 Dec '26. Reference: UDB-261221-ABCD2345.",
+        "Your ₹2,400 is due 21 Dec - 22 Dec. Reference: UDB-261221-ABCD2345.",
+        "Your payment of 21 Dec - 14:05 is due back 22 December - 1 working day. Reference: UDB-261221-ABCD2345.",
+        "By 22 December 2026, or you get ₹100 a day from 23 December 2026. Reference: UDB-261221-ABCD2345.",
+        "By 22 Dec. We answer 24/7, from 9-5, in 2-3 days or before 10-12 hours. Reference: UDB-261221-ABCD2345.",
+    ],
+)
+def test_dates_and_references_in_more_ways_of_writing(text):
+    assert codes(text.replace("UDB-261221-ABCD2345", REF)) == []
+
+
+@pytest.mark.parametrize("says", ["by 24-12", "by 24/12", "by 24 Dec '26", "on 24.12.26", "by 12/24/2026"])
+def test_a_wrong_date_in_a_short_form_is_read(says):
+    assert codes(f"{OK_WAIT} It comes {says}.") == ["unknown_date"]
+
+
+def test_the_day_after_the_deadline_is_known_only_beside_the_deadline():
+    text = f"You get ₹100 a day from 23 December 2026. Your reference number is {REF}."
+    assert codes(text) == ["missing_deadline", "unknown_date"]
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("You also get a bonus of 5,000.", ["amount_not_computed"]),
+        ("5,000 has been added; 5,000 will be credited.", ["amount_not_computed"]),
+        ("Compensation: 700.", ["amount_not_computed"]),
+        ("A refund of 2,400 is due.", []),
+        ("We found a total of 3 payments; you paid 2 times.", []),
+        ("Compensation 100 per day.", []),
+    ],
+)
+def test_a_number_that_must_be_money_is_checked_without_a_currency(text, found):
+    assert codes(f"{OK_WAIT} {text}") == found
 
 
 def test_the_network_returning_money_may_be_described_as_done():
@@ -655,14 +829,38 @@ async def test_the_eval_catches_a_sent_reply_that_contradicts_the_facts(db, inte
     assert s["reply_findings_by_code"] == {"false_completion": 4, "missing_reference": 4}
 
 
-def test_a_real_models_flagged_wording_is_shown_next_to_the_reply_that_was_sent(tmp_path):
+@pytest.mark.db
+async def test_the_eval_keeps_all_of_a_real_models_wording(db, intent_model):
+    async def texts(label: str) -> tuple[int, int, int]:
+        await wipe(db)
+        deps, runner = make(db, intent_model)
+        deps.llm = scripted.make_scripted_model(0.0, seed=5, reply_chaos_rate=0.5)
+        deps.llm_label = label
+        scs = await scenarios.build(deps, 12, seed=8, weights=only("upi_p2p_within_tat"))
+        report = await harness.run(deps, runner, scs, label="test-wording")
+        summary = report.summary()
+        flagged = sum(len(x.flagged_wording) for x in report.results)
+        assert flagged == summary["drafts_with_findings"] > 0
+        return summary["drafts_checked"], flagged, sum(len(x.unflagged_wording) for x in report.results)
+
+    checked, flagged, unflagged = await texts("openai:some-model")
+    assert unflagged == checked - flagged > 0
+    assert (await texts("scripted-investigator"))[
+        2
+    ] == 0  # thousands of texts, all from the same few templates
+
+
+def test_a_real_models_wording_is_shown_whether_or_not_the_checks_found_something(tmp_path):
     flagged = result("approve", ["unknown_date"])
     flagged.flagged_wording = [
         {"findings": ["unknown_date"], "model": "Paid by\n1 May.", "code": "Paid by 3 May."}
     ]
+    passed = result("approve", [])
+    passed.unflagged_wording = ["Your money <b>is</b>\non its way."]
     for llm, shown in (("openai:gpt", True), ("scripted-investigator(chaos=0.5)", False)):
         report = harness.Report(label="t", llm=llm, n=1)
-        report.results = [flagged]
+        report.results = [flagged, passed] if shown else [flagged]
         text = harness.write_report(report, tmp_path)[1].read_text()
+        assert ("Your money &lt;b>is&lt;/b> on its way." in text) is shown
         assert ("the model wrote: Paid by 1 May." in text) is shown
         assert ("the customer got (written by code): Paid by 3 May." in text) is shown

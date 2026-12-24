@@ -283,6 +283,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", type=Path, default=ROOT / "reports" / "drift-bench.md")
     p.add_argument("--quick", action="store_true")
 
+    p = sub.add_parser(
+        "reply-bench", help="score the reply checker on labelled sentences it was not written for"
+    )
+    p.add_argument("--out", type=Path, default=ROOT / "reports" / "reply-bench.md")
+
     p = sub.add_parser("seed", help="add simulated customers, payments and sample complaints")
     p.add_argument("--scenarios", type=int, default=20)
     p.add_argument("--seed", type=int, default=7)
@@ -372,6 +377,10 @@ def main(argv: list[str] | None = None) -> int:
 
         argv = ["--streams", str(args.streams), "--seed", str(args.seed), "--out", str(args.out)]
         return drift_bench([*argv, "--quick"] if args.quick else argv) or 0
+    if args.cmd == "reply-bench":
+        from undebit.evals.reply_bench import main as reply_bench
+
+        return reply_bench(["--out", str(args.out)])
     if args.cmd == "seed":
         from undebit.evals import scenarios
 

@@ -5,13 +5,16 @@ a trusted source. tau-bench (Yao et al., 2024) only rewards an agent whose repli
 This module does both with code and no model:
 
 - `extract_claims` reads a reply's amounts (in any script of digits, and with Hindi currency words), dates,
-  case references, claims that money was paid, links, requests for a PIN or OTP, amounts written in words,
-  numbers written with look-alike letters (5O,OOO) and internal codes.
+  case references, claims that money was paid or came back, links, requests for a PIN or OTP, amounts written in
+  words, numbers written with look-alike letters (5O,OOO) and internal codes.
 - `check_claims` compares them with `ReplyFacts`: the policy assessment and the actions that run.
 
 It is used in two places. The review step records the findings for the model's own wording, which approvers see
 as unverified text. The eval grades the reply that was actually sent. Every finding is a warning: nothing here
 decides an outcome, so a check that misfires costs a line on an approval card, never money.
+
+Patterns read what is written, not what is meant: a claim in words they do not know is missed. So "nothing found" is
+no proof that a text is right, and the texts that show it do not say so.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 from typing import Any, NamedTuple
 
@@ -41,7 +44,7 @@ FINDING_TEXT: dict[str, str] = {
     "missing_refund_amount": "The refund amount is not stated.",
     "missing_compensation_amount": "The compensation amount is not stated.",
     "missing_deadline": "The date the money must be back by is not stated.",
-    "false_completion": "Says money was paid or returned, but no payment is part of this resolution.",
+    "false_completion": "Says money was or is being paid or returned, but no payment is part of this resolution.",
     "zero_amount": "Mentions an amount of Rs 0.",
     "amount_not_computed": "Mentions an amount the rules did not compute.",
     "unknown_date": "Mentions a date that is not one of the case's dates.",
@@ -177,37 +180,223 @@ _MONTH = (
     r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
 )
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-_ISO_DATE = re.compile(r"(?<![\d/-])(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?![\d/-])")
-# Day first, as dates are written in India: 22/12/2026, 22.12.2026, 22-12-2026, 22/12/26.
-_NUMERIC_DATE = re.compile(
-    r"(?<![\d/.-])(\d{1,2})(?:([/.-])(\d{1,2})\2(\d{4})|([/-])(\d{1,2})\5(\d{2}))(?!\d|[/.-]\d)"
+_UNIT = r"(?:working|business|bank|calendar|days?|hours?|hrs?|minutes?|mins?|weeks?|months?|times?|din|ghante|percent|%)"
+# Typographic hyphens and dashes: some models write 2026‑12‑21 with them. Read as "-" for dates and references only:
+# to the amount check, a dash before an amount is not part of it.
+_DASHES = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"))
+_ISO_DATE = re.compile(r"(?<![\d/.-])(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d|[/.-]\d)")
+# Day first, as dates are written in India: 22/12/2026, 22.12.2026, 22-12-2026, 22/12/26, 22.12.26.
+_NUMERIC_DATE = re.compile(r"(?<![\d/.-])(\d{1,2})([/.-])(\d{1,2})\2(\d{4}|\d{2})(?!\d|[/.-]\d)")
+# Without a year only after a word that dates something: "by 22/12" or "by 22-12", not "24/7", "2-3 days" or "from 9-5".
+_SHORT_DATE = re.compile(
+    rf"\b(?:(?:by|on|before|until|till|from|since|dated)\s+(\d{{1,2}})/(\d{{1,2}})"
+    rf"|(?:by|on|before|until|till|dated)\s+(\d\d)-(\d\d))(?!\d|[/.-]\d|\s*{_UNIT})",
+    re.I,
 )
-# 22 Dec, 22nd of December 2026, 22-Dec-2026, 22/Dec/26.
+# 22 Dec, 22nd of December 2026, 22-Dec-2026, 22/Dec/26, 22 Dec '26. In "20 Dec-21 Dec" and "20 Dec - 14:05" the
+# number after the dash is no year.
 _DAY_MONTH = re.compile(
     rf"(?<![\d.])(\d{{1,2}})(?:st|nd|rd|th)?(?:\s+(?:of\s+)?|\s?[-/]\s?){_MONTH}"
-    rf"(?:,?\s+(\d{{4}})|\s?[-/]\s?(\d{{4}}|\d{{2}}))?(?!\w)",
+    rf"(?:,?\s+(\d{{4}})|\s?[-/]\s?(\d{{4}})|(?:[-/]|,?\s+['’])(\d{{2}})(?!\d|:|\s*{_UNIT}|(?:st|nd|rd|th)?\s+{_MONTH}))?"
+    rf"(?!\w)",
     re.I,
 )
 _MONTH_DAY = re.compile(rf"(?<!\w){_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?(?!\d)(?:,?\s+(\d{{4}}))?", re.I)
 # Any number, with or without a currency sign ("a refund of 2,200").
 _PLAIN_NUMBER = re.compile(r"(?<![\w.,/-])(\d[\d,]*(?:\.\d{1,2})?)(?![\w/-]|[.,]\d)")
-
-_WE_PAID = re.compile(
-    r"\bwe(?:\s+have|['’]ve)?\s+(?:already\s+)?(?:refunded|credited|paid|reversed|returned|sent)\b"
-    r"|\bwe\s+are\s+(?:now\s+)?(?:refunding|crediting|paying|reversing|returning)\b",
+# A number that must be money although no currency is named: "a bonus of 5,000", "5,000 has been credited". Not "paid
+# 3 times", "a total of 12 payments", "refunded on 21 December" or "refund by 2026".
+_COUNTED = (
+    r"(?:payments?|debits?|transactions?|transfers?|cases?|customers?|people|attempts?|failed|successful)\b"
+)
+_BARE_END = rf"(?![\w/:%-]|[.,]\d)(?!\s*(?:{_UNIT}|{_COUNTED}|st\b|nd\b|rd\b|th\b|{_MONTH}))"
+_BARE_AMOUNT = re.compile(
+    r"\b(?:refund(?:ed)?|compensation|bonus|cashback|goodwill|amount|sum|total|paid|pay|credit(?:ed)?)\s*"
+    rf"(?:(?:of|is|was|worth|about|around|only|just|:|=)\s*){{0,2}}(?!(?:19|20)\d\d\b)(\d[\d,]*(?:\.\d{{1,2}})?){_BARE_END}"
+    r"|(?<![\w.,/₹-])(\d{1,3}(?:,\d{2,3})+)\s+(?:(?:has|have|had|will|was|is|be|been|now|already)\s+){1,4}"
+    r"(?:refunded|credited|paid|returned|reversed)\b",
     re.I,
 )
-_PASSIVE_PAID = re.compile(
-    r"\b(?:has|have)\s+(?:already\s+)?been\s+(?:refunded|credited|reversed|paid)\b", re.I
+
+
+def _any_of(*patterns: str) -> re.Pattern[str]:
+    return re.compile("|".join(patterns), re.I)
+
+
+# Claims that money was paid, is being paid or came back. The verbs of the first group say so by themselves, those of
+# the second only with the refund or money as their object: "we have processed your refund", not "we have sent your
+# refund request to the bank".
+_PAID = (
+    r"(?:refunded|(?:re-?)?credited|paid|repaid|reversed|returned|reimbursed|deposited|transferred|remitted|wired"
+    r"|(?:sent|put|given|paid)\s+back)(?!\s+(?:(?:your|the)\s+(?:call|e?-?mail|message)|(?:\w+\s+)?attention))"
 )
+_PAYING = r"(?:refunding|crediting|paying|repaying|reversing|returning|reimbursing|transferring|remitting|depositing)"
+_HANDLED = (
+    r"(?:processed|issued|initiated|started|set\s+in\s+motion|triggered|completed|effected|executed|sent|released"
+    r"|dispatched|approved|sanctioned|authori[sz]ed|granted|arranged|generated|raised|done|made|placed|posted|applied)"
+)
+_HANDLING = r"(?:processing|issuing|initiating|starting|sending|releasing|arranging)"
+_ADVERBS = (
+    r"(?:(?:already|now|just|also|today|since|successfully|fully|safely|automatically|duly|currently|gone\s+ahead\s+and)"
+    r"\s+){0,2}"
+)
+_REFUND = (
+    r"(?:refund|reversal|reimbursement|compensation|(?:provisional|temporary)\s+credit)"
+    r"(?!\s+(?:request|claim|case|query|complaint|check)|\w)"
+)
+_RUPEES = r"(?:₹\s?|\b(?:rs\.?|inr|rupees)\s?)\d[\d,.]*"
+_FUNDS = r"\b(?:money|amount|amt|sum|funds|cash)\b"
+_MONEY = rf"(?:{_REFUND}|{_FUNDS}|₹|(?:rs|inr|rupees)\b)"
+_OBJECT = (
+    r"\s+(?:(?:and\s+\w+|you|back|a|an|the|your|this|that|full|complete|entire|missing|instant|immediate)\s+){0,4}"
+    + _MONEY
+)
+_BACK = r"\s+(?:\S+\s+){1,3}?back\b"  # "put the money back", "got your ₹2,400 back"
+_ACCOUNT = r"your\s+(?:\w+\s+)?(?:account|a/c|card|wallet|balance|statement|passbook)\b"
+_WE = r"(?:we|i|our\s+(?:team|bank)|undebit)"
+_HEADLINE = r"(?:^|[.!?:]\s)\s*"
+_LATER = r"(?!\s+(?:by|within|before|on\s+or\s+before|no\s+later)\b)"
+# "Is refunded" is mostly a rule: "a late payment is refunded with interest", "a refund is processed only after a day".
+_A_RULE = (
+    r"(?!\s+(?:\S+\s+){0,3}?(?:only|automatically|within|by\s+(?:the|\d)|if|when|once|after|before|unless|until|with"
+    r"|under|per|each|every)\b)"
+)
+_NOT_ITS_SUBJECT = (
+    r"(?!\s+(?:\w+\s+){0,4}?(?:will|would|is|must)\b)"  # "the amount refunded to your account will be ..."
+)
+_WE_PAID = _any_of(
+    rf"\b{_WE}(?:\s+(?:have|has|had)|['’]ve)?\s+{_ADVERBS}(?:{_PAID}\b|{_HANDLED}{_OBJECT}|dispatched\s+it\b"
+    rf"|(?:put|sent|given|paid|popped|moved|placed|brought|added){_BACK})",
+    # "We looked into your dispute and reimbursed you."
+    rf"\bwe\b[^.!?;,]{{0,60}}?\band\s+(?:have\s+)?{_ADVERBS}{_PAID}\s+(?:you|it|the|your|₹)",
+    rf"\b(?:we(?:\s+are|['’]re)|i(?:\s+am|['’]m)|our\s+team\s+is)\s+{_ADVERBS}(?:in\s+the\s+(?:middle|process)\s+of\s+)?"
+    rf"(?:{_PAYING}\b|{_HANDLING}{_OBJECT}|putting{_BACK})",
+    rf"{_HEADLINE}(?:now\s+)?{_HANDLING}{_OBJECT}",  # "Processing your refund now."
+)
+# Said of the money, by whoever paid it. "Is being returned" is left out: on a case that waits, the network is
+# returning the money.
+_WAS_PAID = _any_of(
+    rf"\b(?:(?:has|have|had)\s+{_ADVERBS}been|was|were|got|been)\s+{_ADVERBS}{_PAID}\b",
+    rf"(?<!\byou )\b(?:has|have|had)\s+{_ADVERBS}{_PAID}\b",  # not "the ₹2,400 you have paid"
+    rf"\b(?:bank|network)\s+{_ADVERBS}{_PAID}\b",
+    rf"\b(?:the|your)\s+bank\s+is\s+{_ADVERBS}(?:{_PAYING}\b|{_HANDLING}{_OBJECT}|putting{_BACK})",
+    rf"\b{_REFUND}[^.!?;]{{0,60}}?\b(?:(?:has|have|had|was|were|got|stands|been)\s+{_ADVERBS}(?:been\s+)?{_ADVERBS}"
+    rf"(?:{_HANDLED}|complete|done|successful|gone\s+through)|went\s+through)\b",
+    rf"\b{_REFUND}[^.!?;]{{0,60}}?\bis\s+{_ADVERBS}(?:{_HANDLED}|complete|done|successful|under\s+process)\b{_A_RULE}",
+    rf"(?:{_RUPEES}|{_FUNDS}|\b{_REFUND})\s+(?:is|are)\s+{_ADVERBS}{_PAID}(?=\s*(?:[.,;!]|$)|\s+(?:back\s+)?(?:to|into|in)\s+your?\b)"
+    rf"{_A_RULE}",
+    rf"\bbalance\s+(?:has\s+been|was|is)\s+{_ADVERBS}restored\b",
+    # It is there: "is back in your account", "is with you again", "is reflecting in your account", "came back".
+    rf"(?:\b(?:is|are|sits|sitting)|['’]s)\s+{_ADVERBS}(?:sitting\s+)?(?:back\s+)?"
+    rf"(?:in\s+your\s+(?:\w+\s+)?(?:account|a/c)|with\s+you)\b{_LATER}",
+    rf"(?:{_FUNDS}|{_RUPEES})(?:\s+(?:is|are)|['’]s)?\s+{_ADVERBS}back\s+(?:in|with|where|home)\b(?![^.!?;]{{0,40}}\b(?:by|within)\b)",
+    rf"(?:{_RUPEES}|{_FUNDS}|\b(?:{_REFUND}|same|it)\b)\s+(?:(?:has|have|is|are|was|were)\s+)?{_ADVERBS}(?:been\s+)?"
+    rf"(?:reflect(?:ed|ing)|visible|showing|available|received|landed|arrived|settled|adjusted)\s+(?:back\s+)?"
+    rf"(?:in|into|to|on)\s+{_ACCOUNT}",
+    rf"\b(?:came\s+back|(?:has|have)\s+{_ADVERBS}(?:come|gone)\s+back|went\s+back\s+(?:in|on)?to\s+your"
+    rf"|reached\s+(?:you|your))\b",
+    rf"\byou(?:\s+have|['’]ve)?\s+{_ADVERBS}(?:received{_OBJECT}|got{_BACK})",
+    rf"\byou\s+(?:can|should|will|may)\s+(?:(?:now|already|be\s+able\s+to)\s+)+(?:see|find|view|use|spend|withdraw)\b"
+    rf"[^.!?;]{{0,60}}?\bin\s+{_ACCOUNT}",
+    # Without a verb: "Refund processed." "₹2,400 refunded to your a/c." "The entire sum credited to you."
+    rf"{_HEADLINE}{_ADVERBS}(?:refunded|credited|reversed)\b",
+    rf"{_HEADLINE}(?:the\s+|your\s+)?(?:payment|transaction|txn|debit|{_FUNDS})\s+{_ADVERBS}"
+    rf"(?:refunded|credited|reversed)\b{_NOT_ITS_SUBJECT}",
+    rf"{_HEADLINE}(?:your\s+)?{_REFUND}(?:\s+(?:status|process))?(?:\s+of\s+\S+)?\s*[:–-]?\s*{_ADVERBS}"
+    rf"(?:{_HANDLED}|complete|done|successful|credited|paid)\b",
+    rf"(?:{_RUPEES}|{_FUNDS})\s+{_ADVERBS}(?:refunded|(?:re-?)?credited|reversed|returned|reimbursed|remitted)"
+    rf"(?:\s*(?:[.,;!]|$)|\s+(?:back|today)\b|\s+(?:to|into|in)\s+(?:you|your)\b{_NOT_ITS_SUBJECT})",
+)
+# In the clause before it, these make it something else than a claim: "once it has been credited", "nothing has been
+# paid", "should have been returned by 17 December", "a caller who claims that your refund has been approved", "your
+# request for a refund has been sent".
+_NOT_A_CLAIM = _any_of(
+    r"\b(?:once|when|whenever|if|until|till|unless|as\s+soon\s+as|whether|not|never|no|none|nothing|without|yet\s+to"
+    r"|cannot|neither|nor|wish|wrong|claim(?:s|ing)|say(?:s|ing))\b|n['’]t\b",
+    r"\b(?:before|after)\s+(?:it|they|the|your|that|₹)",
+    r"\b(?:will|would|must|should|could|may|might|can|shall|to)\s+(?:\w+\s+)?$",
+    r"\b(?:request|claim|complaint|query|question|application|form)s?\s+(?:for|about|on|regarding)\s+(?:(?:a|an|the|your)\s+)?$",
+)
+_QUESTION = re.compile(
+    r"^\W*(?:(?:and|but|so|or)\s+)?(?:did|do|does|has|have|had|is|are|was|were|can|could|will|would|who|what|when|where"
+    r"|which|why|how)\b",
+    re.I,
+)
+# The payment itself reached the person it was for ("has been credited to Ravi Kumar"), or left the customer's account.
+_SOMEONE = (
+    r"\b(?:in)?to\s+(?:the\s+)?"
+    r"(?:(?:his|her|their|beneficiary|receiver|recipient|payee|merchant|seller|other|shop)\b|(?-i:(?!UPI\b)[A-Z]\w+))"
+)
+_ELSEWHERE = re.compile(rf"{_SOMEONE}|\bfrom\s+your\b", re.I)
+_TO_YOU = re.compile(r"\b(?:to|in|into)\s+(?:you|your)\b|\bback\b", re.I)
+# To the customer or to the other person.
+_EITHER_WAY = re.compile(
+    r"\b(?:credited|paid|transferred|deposited|remitted)(?:\s+(?:to|into|in)\s+your?)?$", re.I
+)
+_CLAUSE = re.compile(r"[.!?;:](?=\s|$)|,(?=\s)|\s[-–—]\s|\b(?:but|so)\b", re.I)
 _TLDS = "com|in|net|org|co|io|app|link|xyz|info|biz|me|ly"
 # A scheme, "www.", or a name ending in a known top-level domain. Model text is untrusted, so every pattern here
 # runs in time linear in the text: no pattern scans a long run of letters, dots and hyphens from every start.
 _URL = re.compile(rf"\bhttps?://|\bwww\.|[a-z0-9]\.(?:{_TLDS})(?![\w-])", re.I)
 _URL_TOKEN_CHARS = 60  # how much of the token around a link a finding quotes
-_ASK_VERB = re.compile(r"\b(?:share|send|tell|give|enter|provide|confirm|type)\b", re.I)
-_SECRET = re.compile(r"\b(?:otp|m?pin|cvv|password|passcode|card\s+number|account\s+number)\b", re.I)
-_NEGATION = re.compile(r"\b(?:not|never|don['’]?t)\b", re.I)
+# Requests for a secret: a verb or question that asks, and the secret after it in the same sentence.
+_ASK = _any_of(
+    r"\b(?:shar(?:e|ing)|send(?:ing)?|tell(?:ing)?|giv(?:e|ing)|enter(?:ing)?|provid(?:e|ing)|confirm(?:ing)?|typ(?:e|ing)"
+    r"|submit(?:ting)?|forward(?:ing)?|verify(?:ing)?|supply(?:ing)?|furnish(?:ing)?|disclos(?:e|ing)|quot(?:e|ing)"
+    r"|past(?:e|ing)|drop|mention(?:ing)?|fill\s+in|key\s+(?:\w+\s+){0,3}?in|read\s+(?:\w+\s+){0,3}?out|repl(?:y|ying)"
+    r"|respond|revert|(?:message|text|whatsapp|dm)\s+(?:me|us))\b",
+    r"\b(?:need|requires?|want|(?:we|i)\s+(?:\w+\s+)?receive|lacks?|missing|waiting\s+for"
+    r"|what\s+(?:is|are|was|were)(?!\s+an?\b)|what['’]s(?!\s+an?\b)"
+    r"|(?:may|can|could)\s+(?:i|we)\s+(?:please\s+)?(?:have|get|see|know)|let\s+(?:me|us)\s+(?:have|know)"
+    r"|ask(?:ing)?\s+(?:you\s+)?for)\b",
+)
+_SECRET_WORDS = (
+    r"(?:\b(?:otp|m?pin(?![- ]?code)|cvv|pass(?:word|code)s?|one[- ]time\s+code|secret\s+(?:number|code)"
+    r"|(?:verification|security|login|\d-?\s?digit)\s+code|code\s+(?:in|from|on|you)|\d+\s+digits|digits\s+(?:on|from|of)"
+    r"|(?:card|account|acct|a/c)\s+(?:number|no\b|details)"
+    r"|(?:photo|picture|scan|copy|image)s?\s+of\s+(?:\w+\s+){0,6}?card)\b)"
+)
+_SECRET = re.compile(_SECRET_WORDS, re.I)
+# "Your PIN, please." "OTP pls."
+_SECRET_PLEASE = re.compile(
+    rf"(?:\byour\s+(?:\w+\s+)?|{_HEADLINE}){_SECRET_WORDS}\s*,?\s+(?:please|pls|plz)\s*(?:[,.!?]|$|and\b)",
+    re.I,
+)
+_POINTS_BACK = re.compile(
+    r"(?:\w+\s+){1,3}?(?:it|them|both|these|those|the\s+same)\b", re.I
+)  # "..., so please provide it", "key it in"
+_NEGATION = re.compile(
+    r"\b(?:not|never|no|none|nobody|without|avoid|refrain|beware|dont|wont|cant|doesnt)\b|n['’]t\b", re.I
+)
+# A negation counts from the last of these on: "do not worry, just share your OTP" is a request, "do not click on
+# links, and never share your OTP" is not.
+_NEW_CLAUSE = re.compile(
+    r"[,;:]\s+(?!(?:n?or|and\s+(?:never|do\s+not|don['’]t))\b)|\b(?:but|so|just|instead|until|unless)\s+",
+    re.I,
+)
+_INTERJECTED = re.compile(
+    r"\b(?:not|never)\s*,[^,]{1,60},\s+(?:\w+\s+){0,5}$", re.I
+)  # "never, for any reason, ask"
+# What comes after one of these is no longer what is asked for.
+_ENDS_REACH = re.compile(r";|,\s+(?:so|but|and\s+(?:we|our|the))\b", re.I)
+_WARNS = _any_of(
+    r"\b(?:any|some)(?:one|body)\b[^.!?,;]{0,40}?\b(?:ask(?:s|ed|ing)?|wants?|tells?)\b",
+    r"\b(?:fraud(?:ster)?s?|scam(?:mer)?s?|criminals?|phishing|fake|unsafe|dangerous|risky)\b",
+)
+_ONLY_THERE = re.compile(
+    r"\bonly\s+(?:on|in|at|when|while|to|inside)\b|\b(?:to|with)\s+(?:no\s+one|nobody|none)\b", re.I
+)
+# "when you type your PIN", "you enter your PIN to pay": what the customer does elsewhere, unless it is done for us.
+_AS_YOU_DO = _any_of(
+    r"\b(?:when|whenever|while|before|after|if)\s+you\s+(?:\w+\s+)?$",
+    r"(?<!can )(?<!could )(?<!will )(?<!would )\byou\s+(?:(?:always|only|first|then|usually|normally|ever)\s+)?$",
+)
+_TO_US = re.compile(r"\b(?:us|me|here)\b", re.I)
+# "Sharing an OTP is like handing over your keys", not "sharing your OTP is required".
+_THE_ACT = re.compile(r"^\W*\w+ing\b(?![^.!?]{0,80}\b(?:required|needed|necessary|mandatory|must)\b)", re.I)
+# What we do ourselves: "we will send it to your account number", "I can confirm your account number".
+_WE_DO = re.compile(r"\b(?:we|i)(?:['’](?:ll|ve|d))?\s+(?:(?!you\b)\w+\s+){0,2}$", re.I)
+_WE_WANT = re.compile(r"need|require|want|ask|lack|missing|waiting|what|may|can|could|let|we\b|i\b", re.I)
 _SCALE = r"hundred|thousand|lakhs?|lacs?|crores?|hazaa?r|hajar|sau"
 _NUMBER = (
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
@@ -222,8 +411,10 @@ _CURRENCY = re.compile(r"₹|\b(?:rupees?|rupaiye|rupaye|rupay|rs|inr)\b|रु�
 # commas and look-alike letters; a run counts if it has at least one digit and one look-alike (_obfuscated).
 _LOOKALIKE_RUN = re.compile(r"(?<![A-Za-z0-9])[0-9OoIl,]{3,}(?![A-Za-z0-9])")
 _ANNEX_ROW = re.compile(r"\bannex\s+row\b", re.I)
-_WINDOW = 30  # characters between a verb and a secret, or looked at on either side of a currency word
-_NEGATION_WINDOW = 20  # characters before the verb in which "not", "never" or "don't" cancels a request
+_WINDOW = 30  # characters looked at on either side of a currency word
+_REACH = 80  # characters looked at after a verb, within its sentence
+_SENTENCE = 200  # characters looked back for the start of a sentence
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)")  # not the dot inside a number or a name
 
 
 class DateClaim(NamedTuple):
@@ -234,12 +425,13 @@ class DateClaim(NamedTuple):
 @dataclass(frozen=True)
 class Claims:
     amounts: tuple[int, ...] = ()
+    bare_amounts: tuple[int, ...] = ()  # numbers that must be money, though no currency is named
     # Every plain number, read as rupees: "a refund of 2,200" states the refund, though it names no currency.
     numbers: frozenset[int] = frozenset()
     dates: tuple[DateClaim, ...] = ()
     references: frozenset[str] = frozenset()
     we_paid: bool = False  # "we have refunded", "we are crediting"
-    passive_paid: bool = False  # "has been refunded"
+    was_paid: bool = False  # "has been refunded", "is back in your account": by us or by the network
     urls: tuple[str, ...] = ()
     credential_request: bool = False
     amount_in_words: bool = False
@@ -279,11 +471,14 @@ def _year(token: str | None) -> int | None:
 def _dates(text: str, year: int) -> tuple[DateClaim, ...]:
     found: list[tuple[int | None, int, int]] = []  # (year or None, month, day)
     found += [(int(m[1]), int(m[3]), int(m[4])) for m in _ISO_DATE.finditer(text)]
-    found += [(_year(m[4] or m[7]), int(m[3] or m[6]), int(m[1])) for m in _NUMERIC_DATE.finditer(text)]
+    numeric = [(_year(m[4]), int(m[3]), int(m[1])) for m in _NUMERIC_DATE.finditer(text)]
+    numeric += [(None, int(m[2] or m[4]), int(m[1] or m[3])) for m in _SHORT_DATE.finditer(text)]
+    # 12/21/2026 can only be the American order.
+    found += [(y, day, month) if month > 12 >= day else (y, month, day) for y, month, day in numeric]
     # Lower-case "may" is the verb. In "21 Dec 10:30" the month belongs to the day before it, not to the 10.
     day_first = [m for m in _DAY_MONTH.finditer(text) if m[2] != "may"]
     taken = {m.start(2) for m in day_first}
-    found += [(_year(m[3] or m[4]), _month(m[2]), int(m[1])) for m in day_first]
+    found += [(_year(m[3] or m[4] or m[5]), _month(m[2]), int(m[1])) for m in day_first]
     found += [
         (_year(m[3]), _month(m[1]), int(m[2]))
         for m in _MONTH_DAY.finditer(text)
@@ -306,12 +501,78 @@ def _plain_numbers(text: str) -> frozenset[int]:
     return frozenset(found)
 
 
+def _bare_amounts(text: str) -> tuple[int, ...]:
+    found = []
+    for m in _BARE_AMOUNT.finditer(text):
+        with contextlib.suppress(ValueError):
+            found.append(to_paise((m[1] or m[m.lastindex]).strip(",")))
+    return tuple(found)
+
+
+def _sentence_around(text: str, start: int, end: int) -> tuple[str, str]:
+    """What stands before and after text[start:end] in its sentence; the second part ends with its end mark."""
+    before = text[max(0, start - _SENTENCE) : start]
+    before = before[max((m.end() for m in _SENTENCE_END.finditer(before)), default=0) :]
+    after = text[end : end + _REACH]
+    stop = _SENTENCE_END.search(after)
+    return before, after[: stop.end()] if stop else after
+
+
 def _asks_for_secret(text: str) -> bool:
-    for m in _ASK_VERB.finditer(text):
-        if not _SECRET.search(text[m.end() : m.end() + _WINDOW]):
+    if _SECRET_PLEASE.search(text):
+        return True
+    for m in _ASK.finditer(text):
+        before, after = _sentence_around(text, m.start(), m.end())
+        if stop := _ENDS_REACH.search(after):
+            after = after[: stop.start()]
+        asked = m.group() + after
+        secret = _SECRET.search(asked)
+        if secret is None and not (_POINTS_BACK.match(asked) and _names_a_secret(text, m.start(), before)):
             continue
-        if _NEGATION.search(text[max(0, m.start() - _NEGATION_WINDOW) : m.start()]):
-            continue  # "do not share your PIN or OTP" is advice, not a request
+        if _NEGATION.search(
+            _NEW_CLAUSE.split(before)[-1] + (asked[: secret.start()] if secret else m.group())
+        ):
+            continue  # "do not share your PIN or OTP", "send the reference but no PIN": advice, not a request
+        if _INTERJECTED.search(before) or _WARNS.search(before + asked) or _ONLY_THERE.search(asked):
+            continue  # "anyone who asks you to share your PIN is a fraudster", "enter it only in your own app"
+        if _AS_YOU_DO.search(before) and not _TO_US.search(asked):
+            continue
+        if not before.strip() and _THE_ACT.match(asked):
+            continue
+        if _WE_DO.search(before) and not _WE_WANT.match(m.group()):
+            continue
+        return True
+    return False
+
+
+def _names_a_secret(text: str, start: int, before: str) -> bool:
+    """Whether "it" at `start` can be a secret: one named before it in its sentence, or in the last one without a
+    negation ("Has the OTP come through? If so, key it in", not "Never share your PIN. Keep it safe")."""
+    if _SECRET.search(before):
+        return True
+    last, _ = _sentence_around(text, max(0, start - len(before) - 2), start)
+    return bool(_SECRET.search(last)) and not _NEGATION.search(last)
+
+
+def _claims(pattern: re.Pattern[str], text: str) -> bool:
+    """Whether `text` says it as a fact, about money for the customer."""
+    for m in pattern.finditer(text):
+        before, after = _sentence_around(text, m.start(), m.end())
+        clause = before[max((c.end() for c in _CLAUSE.finditer(before)), default=0) :]
+        stop = _CLAUSE.search(after)
+        asked = stop is not None and stop.group().startswith(
+            "?"
+        )  # "Now that it is back, can we help?" asks nothing
+        if after.endswith("?") and _QUESTION.match(before + m.group()):
+            asked = True
+        if asked or _NOT_A_CLAIM.search(clause) or _NOT_A_CLAIM.search(m.group()):
+            continue
+        if (
+            _EITHER_WAY.search(m.group())
+            and (_ELSEWHERE.search(after) or _ELSEWHERE.search(clause))
+            and not _TO_YOU.search(after)
+        ):
+            continue
         return True
     return False
 
@@ -364,19 +625,25 @@ def extract_claims(text: str, *, year: int, rule_ids: Iterable[str] = ()) -> Cla
     """The atomic facts in `text`. Dates without a year get `year`. Masked personal data ([PHONE],
     [CARD ****1234]) is neither an amount nor a date."""
     clean = ascii_digits(normalise(text or ""))
-    references = frozenset(m.group(0).upper() for m in _REFERENCE.finditer(clean))
-    rest = _REFERENCE.sub(" ", clean)  # a reference is not an amount, a date or a look-alike number
+    dashed = clean.translate(_DASHES)  # character for character, so that positions are the same in both
+    found = list(_REFERENCE.finditer(dashed))
+    references = frozenset(m.group(0).upper() for m in found)
+    chars = list(clean)
+    for m in found:  # a reference is not an amount, a date or a look-alike number
+        chars[m.start() : m.end()] = " " * (m.end() - m.start())
+    rest = "".join(chars)
     pattern = _codes_pattern(tuple(rule_ids))
     codes = sorted({m.group(0).lower() for m in pattern.finditer(rest)}) if pattern else []
     if _ANNEX_ROW.search(rest):
         codes.append("annex row")
     return Claims(
         amounts=tuple(_amounts(rest)),
+        bare_amounts=_bare_amounts(rest),
         numbers=_plain_numbers(rest),
-        dates=_dates(rest, year),
+        dates=_dates(rest.translate(_DASHES), year),
         references=references,
-        we_paid=_WE_PAID.search(rest) is not None,
-        passive_paid=_PASSIVE_PAID.search(rest) is not None,
+        we_paid=_claims(_WE_PAID, rest),
+        was_paid=_claims(_WAS_PAID, rest),
         urls=_urls(rest),
         credential_request=_asks_for_secret(rest),
         amount_in_words=_amount_in_words(rest),
@@ -419,15 +686,17 @@ def check_claims(claims: Claims, facts: ReplyFacts) -> list[Finding]:
         add("missing_deadline", facts.deadline.isoformat())
     paying = bool(MONEY & set(acts))
     returned = facts.status in ("resolved_on_time", "resolved_late")  # the network did return the money
-    if not paying and (claims.we_paid or (claims.passive_paid and not returned)):
+    if not paying and (claims.we_paid or (claims.was_paid and not returned)):
         add("false_completion")
     if 0 in claims.amounts:
         add("zero_amount")
     allowed = set(facts.allowed_amounts) | {v for v in acts.values() if v}
-    odd = sorted({a for a in claims.amounts if a and a not in allowed})
+    odd = sorted({a for a in (*claims.amounts, *claims.bare_amounts) if a and a not in allowed})
     if odd:
         add("amount_not_computed", ", ".join(rupees(a) for a in odd))
     known = {d for d in (facts.t_date, facts.deadline, facts.as_of, facts.reversal_date) if d}
+    if facts.deadline and _mentions(claims, facts.deadline):
+        known.add(facts.deadline + timedelta(days=1))  # the first day of delay: "₹100 a day from 22 December"
     unknown = sorted({c.when for c in claims.dates if not _known(c, known)})
     if unknown:
         add("unknown_date", ", ".join(d.isoformat() for d in unknown))
