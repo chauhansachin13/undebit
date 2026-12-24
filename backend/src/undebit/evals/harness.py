@@ -68,6 +68,8 @@ class CaseResult:
     stratum: str | None = None
     # The agent's own run failed (e.g. the model could not be called) and a person got the case unhelped.
     agent_failed: bool = False
+    # Wording with a finding, next to the reply code wrote instead: so that a reader can judge both.
+    flagged_wording: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -260,6 +262,15 @@ async def _grade(deps: Deps, case_id: str, sc: Scenario, verdict: str | None, se
         draft_findings=draft_findings(proposals),
         stratum=case.stratum,
         agent_failed=failed is not None,
+        flagged_wording=[
+            {
+                "findings": p.features["draft_findings"],
+                "model": (p.customer_message or "")[:1000],
+                "code": (p.outgoing_reply or "")[:1000],
+            }
+            for p in proposals
+            if p.source == "llm" and p.guardrail_ok and (p.features or {}).get("draft_findings")
+        ],
     )
 
 
@@ -495,6 +506,16 @@ def write_report(report: Report, out_dir: Path) -> tuple[Path, Path]:
         lines.append(
             f"| `{st['stratum']}` | {st['n']} | {st['k']} | {st['certified']} | {st['revoked']} | {st['upper_bound_95']} |"
         )
+    examples = [x for x in report.results if x.verdict == "approve" and x.flagged_wording][:10]
+    if examples and not report.llm.startswith("scripted"):  # the stand-in's mistakes are planted
+        lines += ["", "## Wording a person approved that had a finding", ""]
+        for x in examples:
+            w = x.flagged_wording[-1]
+            lines += [
+                f"- `{x.kind}`: {', '.join(w['findings'])}",
+                f"  - the model wrote: {' '.join(w['model'].split())}",
+                f"  - the customer got (written by code): {' '.join(w['code'].split())}",
+            ]
     lines += ["", "## By scenario kind", "", "| Kind | n | correct |", "|---|---|---|"]
     for k, v in summary["by_kind"].items():
         lines.append(f"| {k} | {v['n']} | {v['correct']} |")

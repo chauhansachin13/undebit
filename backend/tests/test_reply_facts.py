@@ -588,3 +588,16 @@ async def test_the_eval_catches_a_sent_reply_that_contradicts_the_facts(db, inte
     s = (await harness.run(deps, runner, scs, label="test-careless")).summary()
     assert s["replies_with_findings"] == 4
     assert s["reply_findings_by_code"] == {"false_completion": 4, "missing_reference": 4}
+
+
+def test_a_real_models_flagged_wording_is_shown_next_to_the_reply_that_was_sent(tmp_path):
+    flagged = result("approve", ["unknown_date"])
+    flagged.flagged_wording = [
+        {"findings": ["unknown_date"], "model": "Paid by\n1 May.", "code": "Paid by 3 May."}
+    ]
+    for llm, shown in (("openai:gpt", True), ("scripted-investigator(chaos=0.5)", False)):
+        report = harness.Report(label="t", llm=llm, n=1)
+        report.results = [flagged]
+        text = harness.write_report(report, tmp_path)[1].read_text()
+        assert ("the model wrote: Paid by 1 May." in text) is shown
+        assert ("the customer got (written by code): Paid by 3 May." in text) is shown

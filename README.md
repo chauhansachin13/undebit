@@ -64,33 +64,48 @@ flowchart LR
 ```
 
 1. **Triage.** A text model trained on Banking77 (77 banking intents) plus a small set of Indian-phrasing examples
-   routes the message. Fraud claims ("I did not make this payment") and anything that is not a failed payment go to a
-   person at once. A prompt-injection screen flags messages that try to instruct the agent.
+   routes the message. Fraud claims ("I did not make this payment"), debits the customer does not recognise and
+   anything that is not a failed payment go to a person at once. The cut-off for fraud is certified on held-out messages:
+   with 95% confidence it misses at most 5% of fraud messages like Banking77's. A prompt-injection screen flags messages
+   that try to instruct the agent.
 2. **Investigate.** A LangGraph agent calls `find_transactions`, `check_rail_status`, `get_transaction` and
    `assess_policy`. Every tool is read-only and scoped to the customer on the case.
-3. **Propose.** The agent calls `propose_resolution` (or `escalate`) with actions, amounts and a reply.
+3. **Propose.** The agent calls `propose_resolution` (or `escalate`) with actions, amounts and its own wording for the
+   customer. That wording is never sent. The approver sees it marked as unverified, with the mistakes code found in it.
 4. **Guardrails.** Code recomputes the facts: every amount must equal the policy figure to the paisa, everything owed
    must be included (forgetting the compensation is blocked), the payment must belong to the customer, the action must
-   be allowed in this state, and the reply may not promise any other amount. A blocked proposal goes back to the agent
+   be allowed in this state, and the wording may not promise any other amount. A blocked proposal goes back to the agent
    with the reasons, once; then to a person, who is offered the policy's own fix.
 5. **Autonomy gate.** No person is needed only if the guardrails passed, triage found no fraud or injection, the amount
    is under the limit, the risk model is not worried, and the proposal's **stratum** (rule x actions x amount band)
-   holds a valid certificate. Otherwise the graph pauses (`interrupt`) until someone decides in Slack or the console.
+   holds a valid certificate, earned by this version of the agent. Otherwise the graph pauses (`interrupt`) until
+   someone decides in Slack or the console.
 6. **Execute.** Balanced journals with idempotency keys; amounts come from the rule pack at execution time (re-checked
-   in case the network reversed the money in the meantime), never from the model's text.
-7. **Learn.** Human verdicts and random audits of autonomous decisions update the certificates; labelled decisions train
-   the risk model; the postmortem agent turns failures into regression scenarios.
+   in case the network reversed the money in the meantime), never from the model's text. Code writes the customer's reply
+   from what was executed.
+7. **Learn.** Human verdicts and random audits of autonomous decisions update the certificates, and the audits feed an
+   alarm that takes autonomy away when mistakes start to rise. Labelled decisions train the risk model; the postmortem
+   agent turns failures into regression scenarios.
 
 ### Certified autonomy
 
 At payment scale a 1% error rate means thousands of wrong decisions, so autonomy is earned per stratum with evidence.
-Each stratum counts labelled decisions *n* and errors *k*, and is certified when a one-sided beta-binomial mixture
-e-process rejects "error rate >= 1%" at 5%. Unlike a Clopper-Pearson bound, this test stays valid when it is re-checked
-after every new label (Ville's inequality). `tests/test_certify.py` simulates streams whose true error rate is exactly at
-the budget: re-checking Clopper-Pearson after each label certifies a large share of them (more than 10% in the test; 22.8%
-in a 20,000-stream run while designing this), while the e-process stays under the promised 5% (3.4%). A mirror test
-revokes autonomy as soon as the evidence says a stratum is above budget, and one audited wrong payout freezes a stratum at
-once. With no errors, a stratum needs 449 labelled decisions.
+Each stratum counts labelled decisions *n* and errors *k*, in the order the decisions were made, and is certified when a
+one-sided beta-binomial mixture e-process rejects "error rate >= 1%" at 5%. Unlike a Clopper-Pearson bound, this test
+stays valid when it is re-checked after every new label (Ville's inequality). In simulated streams whose true error rate
+is exactly at the budget, re-checking Clopper-Pearson after each label certifies far more than the promised 5% of them
+(22.8% in a 20,000-stream run while designing this; `tests/test_certify.py` repeats a smaller one), while the e-process
+certifies 4.8% (`reports/drift-bench.md`). With no errors, a stratum needs 374 labelled decisions.
+
+Autonomy is also taken away:
+
+- **at once**, when an audit finds that the agent moved money wrongly;
+- **when mistakes start to rise**: an e-detector reads the audits of the agent's own decisions and restarts its evidence
+  at every step, so thousands of old correct answers cannot hide a new problem;
+- **when all the evidence since the certificate's first answer** says the stratum is above budget, or no longer below it;
+- **while audits wait too long** for an answer: the agent does not act alone on evidence nobody has looked at;
+- **when the agent changes**: a certificate belongs to one version of the model, prompt, tools and rules. A new version
+  starts in shadow mode, where every proposal goes to a person, and earns its own.
 
 ## Results
 
@@ -200,8 +215,8 @@ The agent is model-agnostic; the guardrails and the gate do not depend on it.
 Create the app from `infra/slack/manifest.yaml` (Socket Mode, so no public URL), then set `UNDEBIT_SLACK_BOT_TOKEN`,
 `UNDEBIT_SLACK_APP_TOKEN`, `UNDEBIT_SLACK_CHANNEL` and `UNDEBIT_SLACK_APPROVERS` (the Slack user IDs allowed to decide;
 the buttons stay off until it is set). Each approval request shows the customer's words, the proposed
-actions and amounts, the drafted reply, the guardrail findings and every reason a person is needed, with Approve,
-Reject (asks for a reason) and Take over. The first click wins; later clicks are told who decided. Autonomous decisions
+actions and amounts, the reply the customer will get (written by code), the agent's own wording marked as unverified,
+the guardrail findings and every reason a person is needed, with Approve, Reject (asks for a reason) and Take over. The first click wins; later clicks are told who decided. Autonomous decisions
 picked for audit arrive with Correct and Wrong buttons.
 
 ### Tracing
@@ -261,9 +276,9 @@ backend/src/undebit/
   policy/        rule pack (YAML, every RBI annex row) and the policy engine
   ledger.py      double-entry ledger with idempotency keys
   rails/         rail adapter interface and the simulated payment network
-  guardrails/    proposal checks, prompt-injection screen, personal-data masking
+  guardrails/    proposal checks, reply fact check, prompt-injection screen, personal-data masking
   ml/            intent model (Banking77) and risk model
-  autonomy/      certificates (e-process), the gate, strata bookkeeping, audits
+  autonomy/      certificates (e-process), the drift alarm, the gate, strata bookkeeping, audits
   agent/         LangGraph graph, tools, prompts, runner
   channels/      Slack approvals
   api/           FastAPI app
@@ -273,7 +288,8 @@ backend/src/undebit/
 web/             operations console (React, TypeScript)
 mcp/             MCP server (TypeScript)
 infra/           Dockerfiles, Slack manifest, LangFuse notes, AWS Terraform, Azure sandbox
-docs/DESIGN.md   the design, written before the code
+docs/DESIGN.md   the design, written before the code and kept up to date
+docs/RESEARCH.md the research papers behind five changes, with what each one measured before and after
 data/            Banking77 (PolyAI, CC BY 4.0) and the Indian-phrasing rows
 ```
 
