@@ -1,9 +1,62 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, keepTransaction, post, type CaseDetail as Detail } from "../api";
+import { api, keepTransaction, post, type CaseDetail as Detail, type ProposalView } from "../api";
 import { actionName, rupees, statusName, statusTone, when } from "../format";
 import { EVENT_KINDS, reloadOn } from "../live";
 import StratumLabel from "../Stratum";
+
+/**
+ * The reply a proposal sends, and for the agent's proposals the model's own wording beside it. The reply is written
+ * by code from the facts that run; the model's wording and reasoning are shown as unverified text and are never sent.
+ * Rows made before replies were written by code have no outgoing_reply: their text is labelled as the agent's.
+ */
+export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolean }) {
+  const byAgent = (p.source ?? "llm") === "llm";
+  const byCode = p.outgoing_reply != null || !byAgent;
+  const reply = p.outgoing_reply ?? p.customer_message;
+  const findings = p.draft_findings ?? [];
+  return (
+    <>
+      {reply && (
+        <>
+          <p className="muted" style={{ marginBottom: 4 }}>
+            {!byCode
+              ? "Reply to the customer (the agent's wording: model text, unverified)"
+              : pending
+                ? "Reply the customer will get (written by code)"
+                : "Reply (written by code)"}
+          </p>
+          <div className="reply">{reply}</div>
+        </>
+      )}
+      {byAgent && byCode && p.customer_message && (
+        <details className="model-text">
+          <summary>
+            Agent's own wording (not sent; model text, unverified)
+            {findings.length > 0 && <span className="finding"> · {findings.length === 1 ? "1 finding" : `${findings.length} findings`}</span>}
+          </summary>
+          <div className="draft">{p.customer_message}</div>
+          {findings.length > 0 ? (
+            <ul className="list">
+              {findings.map((f) => (
+                <li key={f.code} className="finding">
+                  {f.message}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            p.draft_findings && <p className="muted">Code found nothing in it that contradicts the facts.</p>
+          )}
+        </details>
+      )}
+      {p.rationale && (
+        <p className="muted">
+          {byAgent ? "Agent's reasoning (model text, unverified):" : "Reason:"} {p.rationale}
+        </p>
+      )}
+    </>
+  );
+}
 
 export default function CaseDetail() {
   const { id } = useParams();
@@ -128,13 +181,7 @@ export default function CaseDetail() {
                   ))}
                 </tbody>
               </table>
-              {last.customer_message && (
-                <>
-                  <p className="muted" style={{ marginBottom: 4 }}>Reply to the customer</p>
-                  <div className="reply">{last.customer_message}</div>
-                </>
-              )}
-              {last.rationale && <p className="muted">Reason: {last.rationale}</p>}
+              <ProposalReply p={last} pending={pending?.proposal_id === last.id} />
               {c.proposals.some((p) => p.findings.some((f) => f.severity === "block")) && (
                 <>
                   <p style={{ marginBottom: 4 }}>Guardrails stopped earlier attempts:</p>

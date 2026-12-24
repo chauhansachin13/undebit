@@ -56,6 +56,13 @@ def describe(code: str) -> str:
     return FINDING_TEXT.get(code, code.replace("_", " "))
 
 
+def describe_findings(codes: Iterable[str] | None) -> list[dict[str, str]] | None:
+    """Finding codes as {code, message} for approvers (Slack and the console); None when nothing was checked."""
+    if codes is None:
+        return None
+    return [{"code": str(c), "message": describe(str(c))} for c in codes]
+
+
 # ------------------------------------------------------------------------------------------------ facts
 
 

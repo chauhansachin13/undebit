@@ -1,7 +1,8 @@
 """Customer-facing wording, composed by code from the policy assessment.
 
-Used by the scripted model, and by the graph for every reply sent after executed actions on a payment the
-rules cover (autonomous or approved by a person), so the customer reads the amounts that were executed.
+Every reply a customer gets is written here or in the graph's other fixed texts, never by the model: the reply sent
+after executed actions on a payment the rules cover (autonomous or approved by a person) says the amounts that were
+executed, and a case that waits for a person gets the holding reply. The scripted model uses compose_reply too.
 """
 
 from __future__ import annotations
@@ -9,6 +10,11 @@ from __future__ import annotations
 from typing import Any
 
 from undebit.domain import rupees, to_paise
+
+
+def holding_reply(reference: str) -> str:
+    """What the customer is told while a person owns the case: no facts, no promise, only the reference."""
+    return f"A colleague is reviewing your case and will reply soon. Your reference number is {reference}."
 
 
 def compose_reply(a: dict[str, Any], txn: dict[str, Any] | None, reference: str) -> str:

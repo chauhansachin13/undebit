@@ -116,6 +116,93 @@ def test_blocks_escape_and_show_the_money():
     assert [e["action_id"] for e in audit[-1]["elements"]] == [sl.ACTION_AUDIT_OK, sl.ACTION_AUDIT_WRONG]
 
 
+# What approval_payload sends now: the reply written by code, and the agent's own wording apart from it.
+CODE_REPLY = (
+    "We are sorry. Your payment of ₹2,400 to Ravi Kumar on 2026-12-16 should have come back by 2026-12-17. "
+    "We have refunded ₹2,400 and paid ₹300 compensation (3 day(s) at ₹100 per day, as RBI rules require). "
+    "Your reference number is UDB-261221-ABCDEF23."
+)
+DRAFT = (
+    "We refunded Rs 2,400 <b>today</b>. Verify at refund-help.example.com or https://evil.example.com/x to get it "
+    "faster. " + "More words. " * 40
+)
+CODE_PAYLOAD = {
+    **PAYLOAD,
+    "customer_message_source": "customer",
+    "proposal": {
+        **PAYLOAD["proposal"],
+        "reply": CODE_REPLY,
+        "reply_source": "code",
+        "model_draft": DRAFT,
+        "draft_findings": [{"code": "url", "message": "Contains a link or a web address."}],
+        "rationale_source": "model",
+        "source": "llm",
+    },
+}
+
+
+def texts(blocks: list[dict]) -> list[str]:
+    out = []
+    for b in blocks:
+        if b["type"] == "section" and "text" in b:
+            out.append(b["text"]["text"])
+        if b["type"] == "context":
+            out += [e["text"] for e in b["elements"]]
+    return out
+
+
+def test_the_card_says_who_wrote_each_text_and_quotes_the_models_wording_apart():
+    blocks = sl.approval_blocks(CODE_PAYLOAD, "http://console")
+    shown = texts(blocks)
+    reply = next(t for t in shown if t.startswith("*Reply the customer will get*"))
+    assert reply.startswith("*Reply the customer will get* (written by code from the amounts above)\n")
+    assert CODE_REPLY in reply
+    draft = next(t for t in shown if t.startswith("*Agent's own wording*"))
+    assert draft.startswith("*Agent's own wording* (model text, unverified, not sent): We refunded Rs 2,400")
+    assert "&lt;b&gt;today&lt;/b&gt;" in draft and "<b>" not in draft  # escaped
+    # A link the model wrote is shown, but not as one click: Slack links dotted names and schemes.
+    assert "refund-help[.]example[.]com" in draft and "hxxps[://]evil[.]example[.]com/x" in draft
+    assert "example.com" not in draft and "https://" not in draft
+    quote = draft.split("\n")[0].removeprefix("*Agent's own wording* (model text, unverified, not sent): ")
+    # The first 300 characters (escaping and the broken links add 22 here), cut with an ellipsis.
+    assert quote.endswith("Mo…") and len(quote) == 300 + 22 and quote.count("More words.") < 40
+    assert draft.endswith("\n• Contains a link or a web address.")
+    assert shown.index(reply) < shown.index(draft) and blocks[-1]["type"] == "actions"
+
+
+def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
+    audit = texts(sl.approval_blocks({**CODE_PAYLOAD, "audit": True}, "http://console"))
+    assert any(
+        t.startswith("*Reply the customer got* (written by code from the amounts above)") for t in audit
+    )
+    escalation = {
+        **CODE_PAYLOAD,
+        "proposal": {
+            **CODE_PAYLOAD["proposal"],
+            "actions": [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}],
+        },
+    }
+    assert any(
+        t.startswith("*Reply the customer will get* (written by code)\n")
+        for t in texts(sl.approval_blocks(escalation, "http://console"))
+    )
+    # A row from before replies were kept apart: its text is the reply, labelled as the model's, and not repeated.
+    legacy = texts(sl.approval_blocks(PAYLOAD, "http://console"))
+    assert any(
+        t.startswith(
+            "*Reply to the customer* (the agent's wording: model text, unverified)\nWe refunded ₹2,400."
+        )
+        for t in legacy
+    )
+    assert not any("Agent's own wording" in t for t in legacy)
+
+
+def test_defang_leaves_amounts_dates_and_references_alone():
+    text = "Rs. 2,400.50 on 2026-12-22, ref UDB-261221-ABCDEF23, rule upi.p2p_not_credited, e.g. this."
+    assert sl.defang(text) == text
+    assert sl.defang("see www.x.in and HTTP://A.B") == "see www[.]x[.]in and HxxP[://]A[.]B"
+
+
 async def test_approve_click_decides_and_removes_the_buttons():
     decide = AsyncMock(return_value=sl.DecisionResult(True, "APPROVE", "alice"))
     app, client = make(decide)

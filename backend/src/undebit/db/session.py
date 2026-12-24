@@ -23,6 +23,7 @@ def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 _ADDED_COLUMNS = (
     "ALTER TABLE cases ADD COLUMN IF NOT EXISTS run_started_at TIMESTAMP WITH TIME ZONE",
     "CREATE INDEX IF NOT EXISTS ix_cases_run_started_at ON cases (run_started_at)",
+    "ALTER TABLE proposals ADD COLUMN IF NOT EXISTS outgoing_reply TEXT",
 )
 
 

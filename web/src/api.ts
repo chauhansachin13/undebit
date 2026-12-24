@@ -39,11 +39,24 @@ export interface Finding {
   message: string;
 }
 
+/** Something code found in the model's own wording (it contradicts the facts, or adds a link or the like). */
+export interface DraftFinding {
+  code: string;
+  message: string;
+}
+
 export interface ProposalView {
   id: string;
   attempt: number;
+  /** "llm": the agent's proposal; "policy": the rule pack's own fix, written by code. */
+  source?: string;
   actions: Action[];
+  /** The agent's own wording for "llm" proposals (model text, never sent); the code's text for "policy" ones. */
   customer_message: string | null;
+  /** The reply the customer gets if this proposal runs, written by code (absent on rows made before it existed). */
+  outgoing_reply?: string | null;
+  /** What code found in the agent's own wording; null when it was not checked. */
+  draft_findings?: DraftFinding[] | null;
   rationale: string | null;
   guardrail_ok: boolean | null;
   findings: Finding[];
@@ -104,9 +117,26 @@ export interface ApprovalPayload {
   case_id: string;
   reference: string;
   route: string | null;
+  /** What the customer wrote (customer_message_source "customer"). */
   customer_message: string;
+  customer_message_source?: "customer";
   transaction: TxnSummary | null;
-  proposal: { actions: Action[]; reply: string | null; rationale: string | null; findings: Finding[]; risk_score: number | null; stratum: string | null };
+  proposal: {
+    actions: Action[];
+    /** The reply the customer gets if this is approved (for an audit: the reply that was sent). */
+    reply: string | null;
+    /** "code": written by code from the executed facts; "model": a row made before replies were (unverified). */
+    reply_source?: "code" | "model";
+    /** The agent's own wording: model text, unverified, not sent. */
+    model_draft?: string | null;
+    draft_findings?: DraftFinding[] | null;
+    rationale: string | null;
+    rationale_source?: "model" | "code";
+    findings: Finding[];
+    risk_score: number | null;
+    stratum: string | null;
+    source?: string;
+  };
   reasons: string[];
   audit: boolean;
   status: string;

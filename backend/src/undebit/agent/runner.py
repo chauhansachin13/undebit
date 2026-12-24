@@ -17,6 +17,7 @@ from undebit.cases import add_event, create_case, set_status
 from undebit.db.models import Approval, Case, CaseEvent, Execution, Notification, Proposal
 from undebit.deps import Deps
 from undebit.domain import CaseStatus
+from undebit.guardrails.reply_facts import describe_findings
 
 
 class CaseNotWaiting(Exception):
@@ -324,8 +325,12 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
             {
                 "id": p.id,
                 "attempt": p.attempt,
+                "source": p.source,
                 "actions": p.actions,
+                # source llm: the model's own wording, never sent; the reply is outgoing_reply, written by code.
                 "customer_message": p.customer_message,
+                "outgoing_reply": p.outgoing_reply,
+                "draft_findings": describe_findings((p.features or {}).get("draft_findings")),
                 "rationale": p.rationale,
                 "guardrail_ok": p.guardrail_ok,
                 "findings": p.findings,

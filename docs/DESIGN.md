@@ -155,7 +155,7 @@ A scenario generator creates cases with known right answers: within TAT, past TA
 successful payment, duplicate debit, ATM cash, international, fraud claim, off-topic, prompt injection,
 wrong claimed amount. The runner drives the real API and graph and reports correct-resolution rate,
 wrong money moved (must be zero), autonomy rate, escalation rate and cost. CI fails if wrong money moved
-is above zero.
+is above zero. Every reply sent is graded by code against the executed facts, apart from correctness.
 
 ## 9. Postmortem agent
 
@@ -182,10 +182,14 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   re-drives the case from its last checkpoint. Every step is safe to run twice: approvals are reused, a Slack post that
   was cut off is sent again, and every money movement has an idempotency key. On shutdown the API first waits up to
   20 seconds for runs in flight.
-- **What a customer is told about money comes from code.** The reply sent after executed actions (an autonomous
-  decision, or a proposal a person approved) is composed from the facts and amounts that are executed, not from the
-  model's text, so a promise in words ("fifty thousand") cannot slip past the amount check. The approval card shows
-  that same text, so the person approves exactly what the customer will read.
+- **Every reply a customer gets is written by code.** After executed actions (an autonomous decision, or a proposal a
+  person approved) the reply is composed from the facts and amounts that run. While a person owns the case the
+  customer gets a holding reply with the reference. No text the model wrote is sent on any path, so a promise in words
+  ("fifty thousand"), a link or a wrong date cannot reach a customer. The model's own wording is kept with the proposal
+  (`customer_message`; the reply is `outgoing_reply`), checked by code against the facts (amounts, dates, reference,
+  claims that money was paid, links, requests for an OTP or PIN) and shown to approvers as unverified model text with
+  what the check found. Slack quotes it with links made unclickable. The approval card's reply is exactly what the
+  customer will read. The eval grades every reply sent the same way (`docs/EVALS.md`, `docs/RESEARCH.md` section 1).
 - **Code refreshes the facts.** Before any money decision, code asks the network for the live status; the model's
   choice of tools cannot make the system act on a stale status. At execution time the rule pack is applied again: if
   only the daily compensation grew, today's figure is paid; if anything else changed, a person is asked again.

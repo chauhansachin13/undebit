@@ -160,9 +160,14 @@ class Proposal(Base):
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
     txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))
     attempt: Mapped[int] = mapped_column(Integer, default=1)
-    source: Mapped[str] = mapped_column(String(20))  # llm | human
+    source: Mapped[str] = mapped_column(String(20))  # llm | policy
     actions: Mapped[list[Any]] = mapped_column(JSON)
+    # source llm: the model's own wording (masked), shown to approvers as unverified text and never sent.
+    # source policy: the code's text, the same as outgoing_reply.
     customer_message: Mapped[str | None] = mapped_column(Text)
+    # The reply the customer gets for this proposal, written by code from the facts that run (for an escalation, the
+    # holding reply). None when the guardrails stopped the proposal, and on rows made before this column existed.
+    outgoing_reply: Mapped[str | None] = mapped_column(Text)
     rationale: Mapped[str | None] = mapped_column(Text)
     guardrail_ok: Mapped[bool | None] = mapped_column(Boolean)
     findings: Mapped[list[Any]] = mapped_column(JSON, default=list)

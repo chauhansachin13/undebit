@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -70,6 +71,54 @@ def fallback_text(p: dict[str, Any]) -> str:
     return f"{kind}: case {p['reference']}: {_actions_text(p['proposal']['actions'])}"
 
 
+DRAFT_CHARS = 300  # how much of the agent's own wording a card quotes
+# Anything Slack could turn into a link: a scheme, "www." or a dotted name (only run on the short quoted draft).
+_LINKISH = re.compile(r"\S*(?:://|www\.|[a-z0-9-]\.[a-z]{2,})\S*", re.I)
+_SCHEME = re.compile(r"\b(h)tt(ps?)\b", re.I)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def defang(text: str) -> str:
+    """Model text shown to a person, with every link made unclickable (example[.]com, hxxps[://]): Slack turns
+    a dotted name into a link, and an approver should see that the model wrote a link, not be one click from it."""
+    return _LINKISH.sub(
+        lambda m: _SCHEME.sub(r"\1xx\2", m.group(0).replace("://", "[://]").replace(".", "[.]")), text
+    )
+
+
+def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
+    """The reply the customer gets, labelled by who wrote it, and the agent's own wording apart from it, labelled
+    as unverified model text with what code found in it. Payloads without reply_source come from rows made before
+    replies were written by code: their reply is labelled as the agent's."""
+    prop = p["proposal"]
+    money = any(a.get("amount_paise") for a in prop.get("actions", []))
+    if prop.get("reply_source") == "code":
+        heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer will get*"
+        heading += " (written by code from the amounts above)" if money else " (written by code)"
+    else:
+        heading = "*Reply to the customer* (the agent's wording: model text, unverified)"
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"{heading}\n{esc(prop.get('reply') or '')[:600]}"},
+        }
+    ]
+    draft = prop.get("model_draft")
+    if prop.get("reply_source") == "code" and draft:
+        text = f"*Agent's own wording* (model text, unverified, not sent): {esc(defang(_clip(draft, DRAFT_CHARS)))}"
+        notes = "\n".join(f"• {esc(f['message'])}" for f in prop.get("draft_findings") or [])
+        blocks.append(
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": f"{text}\n{notes}" if notes else text}],
+            }
+        )
+    return blocks
+
+
 def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]:
     prop = p["proposal"]
     txn = p.get("transaction") or {}
@@ -104,13 +153,7 @@ def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"*Customer wrote*\n>{esc(p['customer_message'])[:600]}"},
         },
-        {
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"*Reply the agent drafted*\n{esc(prop.get('reply') or '')[:600]}",
-            },
-        },
+        *reply_blocks(p),
         {"type": "section", "text": {"type": "mrkdwn", "text": f"*Why a person is needed*\n{why}"}},
     ]
     if findings:

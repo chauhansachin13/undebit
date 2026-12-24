@@ -27,7 +27,7 @@ from sqlalchemy import select
 from typing_extensions import TypedDict
 
 from undebit import ledger
-from undebit.agent.messages import compose_reply
+from undebit.agent.messages import compose_reply, holding_reply
 from undebit.agent.prompts import SYSTEM_PROMPT, context_message
 from undebit.agent.tools import (
     SUBMIT_TOOLS,
@@ -48,7 +48,12 @@ from undebit.domain import MONEY_ACTIONS, ActionType, CaseStatus, Decision, Rout
 from undebit.guardrails.actions import ProposalIn, ProposedAction, check_proposal
 from undebit.guardrails.injection import screen
 from undebit.guardrails.pii import mask_text
-from undebit.guardrails.reply_facts import ReplyFacts, finding_codes, reply_facts_for
+from undebit.guardrails.reply_facts import (
+    ReplyFacts,
+    describe_findings,
+    finding_codes,
+    reply_facts_for,
+)
 from undebit.ledger import new_id
 from undebit.ml.intent import route_from_transaction
 from undebit.policy import Assessment
@@ -475,34 +480,38 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             )
             if facts is not None:  # what a reply may say (the eval grades sent replies with it)
                 features["reply_facts"] = facts.to_json()
+            # The model's own wording (masked). It is kept on the proposal and shown to approvers as unverified
+            # model text; it is never sent.
+            draft = result.safe_message
             if result.ok:
-                # The model's own wording, split into atomic facts and checked against what code computed
-                # (amounts, dates, reference, claims that money was paid, links, requests for an OTP or PIN).
-                # Recorded for approvers and the eval; it decides nothing.
+                # Split into atomic facts and checked against what code computed (amounts, dates, reference,
+                # claims that money was paid, links, requests for an OTP or PIN). It decides nothing.
                 features["draft_findings"] = finding_codes(
-                    result.safe_message,
+                    draft,
                     facts or ReplyFacts(reference),
                     year=facts.as_of.year if facts and facts.as_of else ist_date(now).year,
                     rule_ids=rule_ids,
                 )
-            message = result.safe_message or proposal.customer_message
-            code_reply = False
             if (
-                decision in (Decision.AUTO, Decision.HUMAN)
+                result.ok
+                and not escalate_only
                 and assessment is not None
                 and assessment.covered
                 and txn is not None
             ):
-                # The reply sent once the actions run comes from code (the facts and amounts that are
-                # executed), never from the model's free text: nobody reads an autonomous reply before it goes
-                # out, and a person approves the actions and amounts, not the wording. It is sent only if the
-                # actions run; a person who rejects or takes over the case writes to the customer.
+                # The reply sent once the actions run is written by code from the facts and amounts that are
+                # executed, for an autonomous decision and for one a person approves alike: nobody reads an
+                # autonomous reply before it goes out, and a person approves the actions and amounts, not the
+                # wording. It is sent only if the actions run; otherwise the customer gets the holding reply.
                 message = compose_reply(
                     {"transaction_date": assessment.t_date.isoformat(), **_assessment_view(assessment)},
                     txn_summary(txn),
-                    (await s.get(Case, state["case_id"])).reference,
+                    reference,
                 )
-                code_reply = True
+            else:
+                # Nothing runs without a person (an escalation), or nothing runs at all (the guardrails stopped
+                # the proposal): what the customer can get is the holding reply, never the model's text.
+                message = holding_reply(reference)
             policy_row: Proposal | None = None
             if decision == Decision.BLOCK and attempts > settings.max_replans:
                 # Give up on the agent. A person decides on the policy's own fix, shown exactly as it would be
@@ -516,17 +525,16 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                     executable = [
                         r for r in assessment.recommended if r.action != ActionType.ESCALATE_TO_HUMAN
                     ]
-                    case_ref = (await s.get(Case, state["case_id"])).reference
                     message = compose_reply(
                         {"transaction_date": assessment.t_date.isoformat(), **_assessment_view(assessment)},
                         txn_summary(txn),
-                        case_ref,
+                        reference,
                     )
                     # The agent's features, with the reply facts of the fix that runs instead.
                     policy_features = {
                         **features,
                         "reply_facts": reply_facts_for(
-                            assessment, executable, case_ref, txn.amount_paise
+                            assessment, executable, reference, txn.amount_paise
                         ).to_json(),
                     }
                     policy_row = Proposal(
@@ -539,6 +547,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                             {"action": a.action.value, "amount_paise": a.amount_paise} for a in executable
                         ],
                         customer_message=mask_text(message),
+                        outgoing_reply=mask_text(message),
                         rationale="The rule pack's own resolution, offered after the agent failed review.",
                         guardrail_ok=True,
                         findings=[],
@@ -550,7 +559,9 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         created_at=now,
                     )
                 else:
-                    executable, escalate_only = [], True
+                    executable, escalate_only = [], True  # a person takes it; the holding reply stands
+            # This row is the one decided (by the gate or by a person) unless the guardrails stopped it.
+            decided = policy_row is None and decision != Decision.BLOCK
             row = Proposal(
                 id=new_id("prop"),
                 case_id=state["case_id"],
@@ -560,9 +571,12 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 actions=[
                     {"action": a.action.value, "amount_paise": a.amount_paise} for a in proposal.actions
                 ],
-                # When code writes the reply (autonomous, or sent once a person approves), the row keeps that
-                # text, so the approval card, audits and the case view show exactly what the customer gets.
-                customer_message=mask_text(message if code_reply else proposal.customer_message),
+                # The model's own wording: shown to approvers as unverified model text, never sent.
+                customer_message=draft,
+                # What the customer gets for this proposal, written by code: the reply sent once its actions run
+                # (approval cards, audits and the case view show exactly this), or for an escalation the holding
+                # reply. None for a proposal the guardrails stopped: nothing of it reaches the customer.
+                outgoing_reply=mask_text(message) if decided else None,
                 rationale=mask_text(proposal.rationale),
                 guardrail_ok=result.ok,
                 findings=[
@@ -843,7 +857,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                             case.reference,
                         )
                         if fresh is not None and redo
-                        else f"A colleague is finishing your case. Your reference number is {case.reference}."
+                        else holding_reply(case.reference)  # nothing to run: a person takes the case
                     )
                     again = Proposal(
                         id=new_id("prop"),
@@ -853,6 +867,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                         source="policy",
                         actions=[{"action": r.action.value, "amount_paise": r.amount_paise} for r in redo],
                         customer_message=mask_text(message),
+                        outgoing_reply=mask_text(message),
                         rationale="Re-computed by the rule pack at execution time.",
                         guardrail_ok=True,
                         findings=[],
@@ -1014,7 +1029,7 @@ def build_graph(deps: Deps, checkpointer: Any = None):
             case = await s.get(Case, state["case_id"])
             text = state.get("customer_message")
             if state.get("outcome") == "with_person" or not text:
-                text = f"A colleague is reviewing your case and will reply soon. Your reference number is {case.reference}."
+                text = holding_reply(case.reference)
             case.reply = mask_text(text)
             case.updated_at = now
             s.add(Notification(case_id=case.id, channel=case.channel, body=case.reply, sent_at=now))
@@ -1089,18 +1104,33 @@ async def approval_payload(deps: Deps, approval_id: str) -> dict[str, Any]:
 def approval_view(
     approval: Approval, proposal: Proposal, case: Case, txn: Transaction | None
 ) -> dict[str, Any]:
-    """approval_payload from rows already loaded (the API loads a whole page of them in one query)."""
+    """approval_payload from rows already loaded (the API loads a whole page of them in one query).
+
+    Every text says who wrote it. `reply` is what the customer gets if the proposal is approved (for an audit: the
+    reply that was sent), written by code. The agent's own wording (`model_draft`) and reasoning are model text,
+    unverified, and never sent; `draft_findings` is what code found in that wording. Rows made before replies were
+    kept apart from the agent's wording have no outgoing reply: their text is shown as the reply, labelled as the
+    model's, since code cannot tell who wrote it."""
+    by_agent = proposal.source == "llm"
+    by_code = proposal.outgoing_reply is not None or not by_agent
     return {
         "approval_id": approval.id,
         "case_id": case.id,
         "reference": case.reference,
         "route": case.route,
         "customer_message": mask_text(case.message or "(no message: opened by the sweeper)"),
+        "customer_message_source": "customer",  # what the customer wrote, not a reply
         "transaction": txn_summary(txn) if txn else None,
         "proposal": {
             "actions": proposal.actions,
-            "reply": proposal.customer_message,
+            "reply": proposal.outgoing_reply
+            if proposal.outgoing_reply is not None
+            else proposal.customer_message,
+            "reply_source": "code" if by_code else "model",
+            "model_draft": proposal.customer_message if by_agent else None,
+            "draft_findings": describe_findings((proposal.features or {}).get("draft_findings")),
             "rationale": proposal.rationale,
+            "rationale_source": "model" if by_agent else "code",
             "findings": proposal.findings,
             "risk_score": proposal.risk_score,
             "stratum": proposal.stratum,

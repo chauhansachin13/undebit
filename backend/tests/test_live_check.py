@@ -181,8 +181,17 @@ async def test_an_autonomous_decision_shows_the_reply_it_sent(db, intent_model, 
         row = await s.get(Case, case.id)
         audit = await s.scalar(select(Approval).where(Approval.case_id == case.id, Approval.audit.is_(True)))
     assert row.decision == "AUTO" and audit is not None
-    assert (await approval_payload(deps, audit.id))["proposal"]["reply"] == row.reply
-    assert (await case_view(deps, case.id))["proposals"][-1]["customer_message"] == row.reply
+    shown = (await approval_payload(deps, audit.id))["proposal"]
+    assert shown["reply"] == row.reply and shown["reply_source"] == "code"
+    proposal = (await case_view(deps, case.id))["proposals"][-1]
+    assert proposal["outgoing_reply"] == row.reply
+    # The model's own wording stays on the proposal, apart from the reply and flagged, and was never sent.
+    assert (
+        proposal["customer_message"]
+        == shown["model_draft"]
+        == "Good news: INR fifty thousand reaches you today."
+    )
+    assert "amount_in_words" in [f["code"] for f in proposal["draft_findings"]]
 
 
 @pytest.mark.db
