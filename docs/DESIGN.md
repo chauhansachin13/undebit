@@ -104,19 +104,35 @@ as Indian banks do in practice. Packs are data, so a different reading is one YA
 A wrong refund costs money; at payment scale a 1% error rate means thousands of wrong decisions. So the
 system must earn autonomy, kind of case by kind of case, with evidence.
 
-- Decisions are grouped into **strata**: incident type, action set, amount band.
-- Each stratum keeps two counters: labelled decisions `n` and errors `k`. Labels come from human
-  verdicts while a person approves everything (shadow mode), and from a random audit sample of
-  autonomous decisions afterwards.
-- A stratum is **certified** when a one-sided beta-binomial mixture e-process rejects
-  "error rate >= epsilon" at level alpha (Ville's inequality). Unlike a Clopper-Pearson bound, this test
-  stays valid when it is re-checked after every new label. In our simulation (20,000 streams of 5,000
-  decisions, true error rate exactly at the 1% budget) naive re-checking of Clopper-Pearson certified
-  22.8% of streams; the e-process certified 3.4%, inside the 5% promise.
-- A mirror test watches certified strata and **revokes** autonomy as soon as the evidence says the
-  error rate is above budget. One audited wrong payout in a stratum freezes it at once.
+- Decisions are grouped into **strata**: incident type, action set, amount band, and the **agent version** that made
+  them. The version is a fingerprint of the model, prompt, tools, rule pack and certificate settings, so changing any
+  of them starts a new agent without certificates: an unproven agent acts alone in nothing until it has earned it.
+- Each stratum keeps two counters: answers `n` and wrong ones `k`. Answers come from human verdicts while a person
+  approves everything (shadow mode), and afterwards from a random 10% audit of the agent's own decisions and from the
+  decisions the gate still sends to a person. Rejected, audited wrong or taken over by a person counts as wrong.
+- Answers count in the order the decisions were **asked for**, stopping at the first one still waiting. Counted in the
+  order people answer, a slow answer about a wrong proposal would make a certificate easier to earn.
+- A stratum is **certified** when a one-sided beta-binomial mixture e-process rejects "error rate >= epsilon" at level
+  alpha (Ville's inequality). Unlike a Clopper-Pearson bound, this test stays valid when it is re-checked after every
+  answer. At a true error rate exactly at the 1% budget, naive re-checking of Clopper-Pearson certified 22.8% of 20,000
+  simulated streams of 5,000 decisions; the e-process with a uniform prior certified 3.4%. The shipped prior,
+  Beta(1, 3/epsilon) cut off at the budget, puts its weight where certified strata are meant to run, about a third of
+  the budget: it certifies 4.8% of such streams within 20,000 answers (computed exactly), inside the 5% promise, and a
+  clean stratum needs 374 answers instead of 449. It is fixed by the design target, before any answer is counted.
+- **Losing autonomy.** A certified stratum loses it when one audited payout moved money wrongly (at once), when a
+  mirror test says the error rate is above budget, when the certificate itself no longer holds, or when the **drift
+  alarm** fires. The first two look at everything since certification, so a long clean history can hide a new, higher
+  error rate. The alarm (a mixture of Shiryaev-Roberts e-detectors, `certify.esr_update`) reads only audits of
+  decisions made after certification, in decision order, and restarts its evidence at every answer. At 1% it stops a
+  stratum whose error rate rose to 3% after a median of about 180 audited decisions, whatever the history; the older
+  rules need about 1,390 after a clean history of 5,000. False alarms come after at least 2,000 audited decisions on
+  average. A revocation (the audited payout, the mirror test or the alarm) starts a new attempt from the decisions made
+  after that moment, and the 5% is per attempt; when only the certificate lapses, counting goes on. An uncertified
+  stratum keeps every answer it has.
+- While answers are overdue (more than 25 open audits in a stratum, or a request older than 72 hours) the stratum waits
+  for a person: the alarm cannot see past an unanswered audit.
 
-Defaults: epsilon = 1%, alpha = 5%. With zero errors a stratum needs 449 labelled decisions.
+Defaults: epsilon = 1%, alpha = 5%. With no errors a stratum needs 374 labelled decisions.
 
 ## 6. Data model (PostgreSQL)
 

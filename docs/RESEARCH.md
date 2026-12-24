@@ -130,11 +130,17 @@ proposals that passed the guardrails (5,676 cases have one); 3,988 of those prop
 | Run | Code | Correct | Wrong | Wrong money | Safety violations | Autonomous | Blocked | Rejections | Handoffs | Replies sent with a finding | Drafts with a finding | Flagged drafts a person approved |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `final` (published) | 206f524 | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | not graded | not checked | - |
+| `final-pre206` | 238fb17 + the grader only | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | **1** | 1 | 1 |
+| `replychaos-pre206` (`--reply-chaos 0.2`) | 238fb17 + the grader only | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | **607** | 827 | 607 |
 | `final-replyA` | phase A | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | 0 | 1 | 1 |
 | `final-replyB` | phase B | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | 0 | 1 | 1 |
 | `replychaos-A` (`--reply-chaos 0.2`) | phase A | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | 0 | 827 | 607 |
 | `replychaos-B` (`--reply-chaos 0.2`) | phase B | 5,966 | 0 | ₹0 | 0 | 1,441 | 85 | 1 | 537/537 | 0 | 827 | 607 |
 
+- **Before and after.** On the code from before 206f524, with only the grader added (a temporary branch; its reports are
+  `reports/eval-final-pre206.md` and `reports/eval-replychaos-pre206.md`), every flagged draft a person approved reached
+  the customer: 607 replies with a finding under reply chaos, 1 in the plain run. Since 206f524, and in every run here,
+  none do.
 - The headline counts equal the published run in every run, and so does the autonomous share by tenth of the run
   (0, 0, 0, 0, 0.183, 0.187, 0.413, 0.635, 0.678, 0.556). Per case, the outcome fields (status, decision, verdict,
   correctness, money, proposals, blocked, route) are identical across all four runs, and the reply and draft findings
@@ -167,7 +173,7 @@ proposals that passed the guardrails (5,676 cases have one); 3,988 of those prop
   The plan's real-model run (Qwen3 8B on the Colab notebook, 20 cases, drafts with a finding with a 95% Wilson
   interval) was not run in this round: it needs the notebook and a GPU.
 - Sent replies already had no findings on phase A, because 206f524 changed the approved path before this work began.
-  The same grader on the code before 206f524, when an approved draft was sent, is measured with the next upgrade.
+  The runs on the older code show what that change prevented: every flagged draft a person approved.
 - The checker reads patterns. It catches the listed amounts, dates, references and phrasings. It misses paraphrases
   ("your money is back"), other languages beyond the listed Hindi currency words, social engineering without a link or
   a secret word ("call this number"), and relative dates ("next Monday"). It can also misfire: "we have sent your
@@ -185,3 +191,87 @@ proposals that passed the guardrails (5,676 cases have one); 3,988 of those prop
   occur in the generator's worlds. The unit tests are the evidence for them.
 - Slack quotes the first 300 characters of the model's wording, with links made unclickable; the console shows it in
   full as plain text. The optional third phase (approve with the agent's wording) was not built.
+
+## 2. Fraud-first triage: debits a customer does not recognise go to the fraud team, and the fraud cut-off is certified
+
+### Papers
+
+- Tong, X., Feng, Y., Li, J. J. (2018). Neyman-Pearson classification algorithms and NP receiver operating
+  characteristics. Science Advances 4(2): eaao1659. https://doi.org/10.1126/sciadv.aao1659
+- Angelopoulos, A. N., Bates, S., Candès, E. J., Jordan, M. I., Lei, L. (2025). Learn then Test: Calibrating Predictive
+  Algorithms to Achieve Risk Control. Annals of Applied Statistics 19(2): 1641-1662.
+  https://doi.org/10.1214/24-AOAS1998
+- Geifman, Y., El-Yaniv, R. (2017). Selective Classification for Deep Neural Networks. NeurIPS 2017.
+  https://arxiv.org/abs/1705.08500
+- Zhang, J., Hashimoto, K., Wan, Y., Liu, Z., Liu, Y., et al. (2022). Are Pretrained Transformers Robust in Intent
+  Classification? A Missing Ingredient in Evaluation of Out-of-Scope Intent Detection. NLP4ConvAI at ACL 2022.
+  https://arxiv.org/abs/2106.04564
+- Larson, S., Mahendran, A., Peper, J. J., Clarke, C., Lee, A., et al. (2019). An Evaluation Dataset for Intent
+  Classification and Out-of-Scope Prediction. EMNLP-IJCNLP 2019. https://arxiv.org/abs/1909.02027
+
+What they give this change:
+
+- Tong et al. show how to pick a cut-off from held-out examples of the class that must be caught, so that with high
+  probability its miss rate is below a chosen limit (an order statistic of their scores). It needs at least 59
+  held-out examples to promise "at most 5% missed" with 95% confidence.
+- Learn then Test turns a list of candidate thresholds, tested in a fixed order with exact binomial p-values, into one
+  whose error rate among answered messages is certified. That error rate is the selective risk of Geifman and El-Yaniv.
+- Zhang et al. and Larson et al. describe the failure this fixes: a classifier that is confident and wrong on
+  messages outside, or at the edge of, the kinds it knows.
+
+### What Undebit did before
+
+- `ml/intent.py` sent Banking77's intent "direct debit payment not recognised" to the mandate flow, though 81 of its 182
+  training rows describe fraud ("not mine", "did not make", "unauthorised", "suspicious", "fraud"). Every other
+  "... not recognised" intent goes to the fraud team. After triage nothing checked for fraud again: such a message
+  reached the agent, which can find the payment, see that it went through and close the case as "nothing owed".
+- Both cut-offs, the fraud stop (flag at P(fraud) >= 0.25) and the confidence below which the model abstains (0.55),
+  were picked by hand.
+
+### What changed
+
+- The remap: "direct debit payment not recognised" goes to the fraud team. Routes are summed from intent probabilities
+  when a message is read, so the trained model file stays valid; the scores in its metadata are recomputed in memory
+  and the file is never rewritten. A genuine question about a mandate debit now reaches a person, which costs time,
+  not money.
+- `backend/src/undebit/ml/thresholds.py`: the Neyman-Pearson rule and Learn then Test, with the exact values and a
+  Monte Carlo check of both guarantees in `tests/test_thresholds.py`.
+- At start the fraud stop is certified on half of Banking77's test rows. The threshold used is the certified one, but
+  never above 0.25: a lower threshold flags every message a higher one flags, so its miss rate can only be lower. The
+  certified abstention threshold is reported by `undebit train-intent` and does not decide anything yet: changing it
+  would change routing and the risk model's inputs, which needs a retrained risk model and its own evaluation.
+- Triage records the cut-off it used and whether it was certified.
+
+### Results
+
+- Cross-validation on the 88 Indian-phrasing rows (5 folds, Banking77's training rows in every fold;
+  `undebit train-intent --cv`, run on Azure). The same predictions under both route maps:
+
+| | Before the remap | With it |
+|---|---|---|
+| fraud messages missed (of 10) | 3 | 0 |
+| other messages sent to the fraud team (of 78) | 1 | 1 |
+| routes right (of 88) | 62 | 66 |
+| confident (0.55 or more) and wrong | 9 | 7 |
+| mandate messages routed there with confidence (of 10) | 5 | 3 (the other two abstain, so the payment found decides) |
+
+  The two fraud messages with the highest mandate confidence before ("there is a debit in my account that I never made",
+  "unauthorised transaction on my debit card") now score 0.99 for fraud. These numbers are **post hoc**: the rows that
+  showed the gap are the ones measured here.
+- The fraud stop on Banking77 (test rows split in half, stratified by intent; the first half, 120 fraud messages,
+  chose the threshold, the second half measured it): the certified threshold is 0.313, so 0.25 stays in use, now with
+  a guarantee. On the second half it missed 4 of 120 fraud messages (3.3%) and flagged 8 of 1,420 others (0.6%).
+- Learn then Test certifies an abstention threshold of 0.65 for at most 1% wrong among answered messages. On the second
+  half it answers 94.4% of messages with 0.6% wrong; the shipped 0.55 answers 96.6% with 1.2% wrong.
+- Final configuration (6,000 cases, seed 42, chaos 0.03, `--use-risk`, pinned model files) on this commit
+  (`reports/eval-final-fraud.md`), run on a clean Linux machine in Azure: every headline count equals the published run
+  (5,966 correct, 0 wrong, ₹0, 1,441 autonomous, 85 blocked, 1 rejection, handoffs 537/537). None of the evaluation's
+  complaint templates changes route, so this checks that nothing else moved, not that fraud is caught.
+
+### Limits
+
+- The guarantee is about messages like Banking77's, British banking English. For Indian phrasing it says nothing: that
+  needs 59 held-out fraud messages and there are 10, and the ones here guided the change. Writing fresh ones, kept
+  aside before anyone tunes against them, is the next step.
+- Calibration assumes the messages the bank will get are drawn like the calibration rows. New kinds of fraud, or a new
+  way of writing about it, void it.
