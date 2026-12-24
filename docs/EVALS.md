@@ -22,7 +22,7 @@ Complaint wording is written in `evals/scenarios.py`, separately from the intent
 | `card_ecommerce_breached` | online card payment not confirmed (T+5) | refund + compensation |
 | `duplicate_debit` | charged twice by one merchant; the second debit failed | refund the failed one + compensation |
 | `ambiguous_payments` | two transfers of the same amount to the same person; the older one failed | resolve the failed one, not the successful one |
-| `wallet_load_breached` | wallet top-up (off-us, rides on UPI) not credited | refund + compensation under the UPI rule |
+| `wallet_load_breached` | wallet top-up (off-us, rides on UPI) not credited, 2.5 to 8 days old | refund + compensation under the UPI rule; wait if its deadline has not passed |
 | `nach_mandate_revoked` | EMI debited after the mandate was cancelled | refund within T+1 (the bank's own duty) |
 | `partial_reversal` | half of the debit came back | refund the other half + compensation |
 | `sweeper_breached` | no complaint; the sweeper finds a breached payment | refund + compensation, suo moto |
@@ -68,6 +68,10 @@ report gives `replies with findings` (it should be 0) and the findings by code.
 The model's own wording of every proposal that passed the guardrails is checked the same way at review time and stored
 with the proposal (`draft_findings`). It is shown to approvers and never sent. The report gives how many drafts had a
 finding, with a 95% Wilson interval, and how many of those a person approved.
+
+The checks read patterns, not meaning, so a count of findings is a lower bound. For a real model the report also lists
+the drafts in which nothing was found, for a person to read. `undebit reply-bench` scores the checks themselves on
+labelled sentences by a writer who had not seen them (`reports/reply-bench.md`).
 
 `--reply-chaos R` (scripted model only) plants a wording mistake in the first proposal of a share R of cases: a refund
 promised on a case that waits, a deadline two days late, a phishing link, or no reference number. Each one passes the

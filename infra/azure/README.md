@@ -84,11 +84,12 @@ the code still running may need it until the next update). It also copies a loca
 `https://` address instead makes the VM download the dump itself (for example from Azure Storage, with a
 read-only token that ends within the hour), so a run made in the cloud never passes through this computer; the
 models on the VM stay as they are. A certificate belongs to one agent version, so the seed must come from a run
-of the version that is deployed; otherwise the console's Autonomy page says that this agent has not earned any.
-A reset puts the simulated clock just after the seed's last event. Each night the sandbox goes back to that
-database and gets 12 fresh simulated customers: those with a complaint file it, and the others only have a failed payment for the sweeper
-to find, so a visitor finds work in progress. A reset waits for PostgreSQL (the nightly timer catches up at
-boot after a night with the VM off), runs one at a time, and always starts the API again, even when it fails.
+of the version that is deployed; otherwise the console's Autonomy page says that this version holds no
+certificate. A reset puts the simulated clock just after the seed's last event. Each night the sandbox goes back
+to that database and gets 12 fresh simulated customers: those with a complaint file it, and the others only have
+a failed payment for the sweeper to find, so a visitor finds work in progress. A reset waits for PostgreSQL (the
+nightly timer catches up at boot after a night with the VM off), runs one at a time, and always starts the API
+again, even when it fails.
 
 **Update:** `update` checks every step and ends with `UPDATE OK` or `UPDATE FAILED` (and then exits with an
 error). On a failure it puts the previous commit and images back, and the previous containers too if they had
