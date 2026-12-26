@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type StratumRow } from "../api";
+import Empty from "../Empty";
 import StratumLabel from "../Stratum";
 
 interface StrataResponse {
@@ -77,7 +78,9 @@ export default function Autonomy() {
       {alone && <div className="banner warn">{alone}</div>}
       <div className="card" style={{ padding: 0 }}>
         {!data || data.strata.length === 0 ? (
-          <div className="empty">No labelled decisions yet. Approve or reject a few proposals to start collecting evidence.</div>
+          <Empty loaded={data != null} failed={error != null}>
+            No labelled decisions yet. Approve or reject a few proposals to start collecting evidence.
+          </Empty>
         ) : (
           <table>
             <thead>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, handsOver, type ApprovalPayload } from "../api";
+import Empty from "../Empty";
 import { actionName, rupees, when } from "../format";
 import { reloadOn, type EventKind } from "../live";
 
@@ -8,12 +9,15 @@ import { reloadOn, type EventKind } from "../live";
 const CHANGES: EventKind[] = ["awaiting_approval", "executed", "reply"];
 
 export default function Approvals() {
-  const [items, setItems] = useState<ApprovalPayload[]>([]);
+  const [items, setItems] = useState<ApprovalPayload[] | null>(null); // null: not known yet
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
     api<{ approvals: ApprovalPayload[] }>("/v1/approvals?status=PENDING")
-      .then((r) => setItems(r.approvals))
+      .then((r) => {
+        setItems(r.approvals);
+        setError(null);
+      })
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -22,8 +26,8 @@ export default function Approvals() {
     return reloadOn(CHANGES, load);
   }, [load]);
 
-  const decisions = items.filter((a) => !a.audit);
-  const audits = items.filter((a) => a.audit);
+  const decisions = items && items.filter((a) => !a.audit);
+  const audits = items && items.filter((a) => a.audit);
 
   return (
     <div className="page">
@@ -34,9 +38,9 @@ export default function Approvals() {
         </div>
       </div>
       {error && <div className="banner bad">{error}</div>}
-      <Section title={`Waiting for a decision (${decisions.length})`} items={decisions} />
+      <Section title="Waiting for a decision" items={decisions} failed={error != null} />
       <div style={{ height: 16 }} />
-      <Section title={`Audits (${audits.length})`} items={audits} />
+      <Section title="Audits" items={audits} failed={error != null} />
     </div>
   );
 }
@@ -55,12 +59,14 @@ export function Proposed({ a }: { a: ApprovalPayload }) {
   );
 }
 
-function Section({ title, items }: { title: string; items: ApprovalPayload[] }) {
+function Section({ title, items, failed }: { title: string; items: ApprovalPayload[] | null; failed: boolean }) {
   return (
     <div className="card" style={{ padding: 0 }}>
-      <h2 style={{ padding: "14px 16px 0" }}>{title}</h2>
-      {items.length === 0 ? (
-        <div className="empty">Nothing here.</div>
+      <h2 style={{ padding: "14px 16px 0" }}>{items ? `${title} (${items.length})` : title}</h2>
+      {!items || items.length === 0 ? (
+        <Empty loaded={items != null} failed={failed}>
+          Nothing here.
+        </Empty>
       ) : (
         <table>
           <thead>

@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, type CaseRow } from "../api";
+import Empty from "../Empty";
 import { statusName, statusTone, when } from "../format";
 import { EVENT_KINDS, reloadOn } from "../live";
 
 const FILTERS = ["", "AWAITING_APPROVAL", "WAITING_ON_RAIL", "RESOLVED", "ESCALATED"];
 
 export default function Cases() {
-  const [rows, setRows] = useState<CaseRow[]>([]);
+  const [rows, setRows] = useState<CaseRow[] | null>(null); // null: not known yet
   const [total, setTotal] = useState(0);
   const [status, setStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -46,8 +47,10 @@ export default function Cases() {
       </div>
       {error && <div className="banner bad">{error}</div>}
       <div className="card" style={{ padding: 0 }}>
-        {rows.length === 0 ? (
-          <div className="empty">No cases yet. Open the Simulator to create payments and send a complaint.</div>
+        {!rows || rows.length === 0 ? (
+          <Empty loaded={rows != null} failed={error != null}>
+            {status ? "No case has this status." : "No cases yet. Open the Simulator to create payments and send a complaint."}
+          </Empty>
         ) : (
           <table>
             <thead>
@@ -80,7 +83,7 @@ export default function Cases() {
           </table>
         )}
       </div>
-      <p className="muted">{total} case(s)</p>
+      {rows && <p className="muted">{total} case(s)</p>}
     </div>
   );
 }
