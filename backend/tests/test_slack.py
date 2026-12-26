@@ -72,12 +72,12 @@ def no_network(monkeypatch):
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
 
 
-def make(decide, audit=None, allowed=None):
+def make(decide, audit=None, allowed=None, payload=None):
     client = AsyncMock(spec=AsyncWebClient)
     client.chat_postMessage.return_value = {"ok": True, "channel": CHANNEL, "ts": TS}
 
     async def load(_aid):
-        return PAYLOAD
+        return payload or PAYLOAD
 
     app = sl.build_slack_app(
         decide=decide,
@@ -392,6 +392,19 @@ async def test_approve_click_decides_and_removes_the_buttons():
     assert decide.await_args.args == ("apr_1", "approve")
     update = client.chat_update.await_args.kwargs
     assert all(b["type"] != "actions" for b in update["blocks"]) and update["text"] == "Approved by alice"
+
+
+async def test_an_approval_that_paid_nothing_says_so_on_the_card():
+    """The request only hands the case to a person. Its card can be one that an earlier release posted, with "Approve and
+    execute?" on the button, so the card as it is rewritten after the click says what the approval did."""
+    decide = AsyncMock(return_value=sl.DecisionResult(True, "APPROVE", "alice"))
+    decided = {**HAND_OVER, "status": "APPROVED", "customer_got": HOLDING}
+    app, client = make(decide, payload=decided)
+    assert (await dispatch(app, click(sl.ACTION_APPROVE))).status == 200
+    said = "Approved by alice: nothing was paid, a person has the case"
+    update = client.chat_update.await_args.kwargs
+    assert update["text"] == said and said in texts(update["blocks"])
+    assert client.chat_postMessage.await_args.kwargs["text"] == said
 
 
 async def test_second_click_reports_who_decided_first():

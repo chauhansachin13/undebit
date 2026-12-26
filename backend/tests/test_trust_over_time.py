@@ -259,6 +259,14 @@ def test_overdue_answers_pause_a_certified_stratum(t0):
         (100_01, "PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=2k", False),
         (2_000_00, "PAY_COMPENSATION+REVERSE_DEBIT|<=10k", True),
         (2_000_01, "PAY_COMPENSATION+REVERSE_DEBIT|<=10k", False),
+        (
+            2_050_00,
+            "PAY_COMPENSATION|<=10k",
+            True,
+        ),  # compensation alone is whole days: ₹2,100 is the least here
+        (2_100_00, "PAY_COMPENSATION|<=10k", False),
+        (10_099_99, "PAY_COMPENSATION|<=1L", True),
+        (10_100_00, "PAY_COMPENSATION|<=1L", False),
     ],
 )
 def test_a_kind_whose_least_payment_is_above_the_limit_is_shown_as_paused(t0, limit, kind, paused):

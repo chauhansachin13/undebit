@@ -46,6 +46,13 @@ def test_masking_covers_indian_formats_and_keeps_references(raw, gone, kept):
     assert gone not in out and kept in out, out
 
 
+def test_a_text_with_nul_characters_is_masked_and_not_a_crash():
+    # The masking marks the references it sets aside with NUL, a number, NUL. A model's text that held the same used to
+    # end in an IndexError, in the step that stores the proposal.
+    text = "call 98765 43210 now \x007\x00, ref UTR 123456789012"
+    assert mask_text(text) == "call [PHONE] now 7, ref UTR 123456789012"
+
+
 def test_a_case_reference_is_never_taken_for_a_card_number():
     """A reference used to be the date and eight characters, any of them a digit. With eight digits it is fourteen
     digits around a hyphen, and one in ten of those passes the check for a card number: the customer was then sent

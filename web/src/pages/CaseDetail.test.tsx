@@ -225,6 +225,17 @@ describe("case page: what an approval carries out", () => {
     expect(html).not.toContain("if you approve");
   });
 
+  it("does not call the agent's wording of an old escalation the reply that the customer gets", () => {
+    // Made before replies were written by code: no outgoing_reply. Every answer to it sends the holding reply.
+    const old: ProposalView = { ...agent, id: "prop_old", actions: [{ action: "ESCALATE_TO_HUMAN", amount_paise: 0 }], executes: [] };
+    const asked: ProposalView = { ...old, outgoing_reply: null, customer_message: "We will call you back.", decision: "HUMAN" };
+    const html = page(aCase([asked], [request(asked)]));
+    expect(html).toContain("Agent's wording, not sent: the customer is told that a colleague is reviewing the case");
+    expect(html).toContain('<div class="draft">We will call you back.</div>');
+    expect(html).not.toContain("Reply the customer gets (the agent's wording");
+    expect(html).toContain(NOTHING_PAID);
+  });
+
   it("offers to execute a payout, and says that its reply depends on the approval", () => {
     const html = page(aCase([payout], [request(payout)]));
     expect(buttons(html)).toEqual(["Approve and execute", "Reject", "Take over"]);

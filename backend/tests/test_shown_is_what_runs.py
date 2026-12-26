@@ -305,16 +305,20 @@ async def test_a_run_that_wakes_up_after_another_proposal_was_paid_raises_no_dis
     assert await told(db) == [card["reply"]] and await disputes(db, sc) == []
 
 
-async def test_a_decision_that_the_gate_stopped_is_not_carried_out_alone_after_a_restart(db, monkeypatch):
+@pytest.mark.parametrize("hours", [0, 26], ids=["at once", "a day later, with more compensation owed"])
+async def test_a_decision_that_the_gate_stopped_is_not_carried_out_alone_after_a_restart(
+    db, monkeypatch, hours
+):
     """The agent decided alone. When it came to pay, the kill switch was on: it stored that a person decides, and its
     process died before the checkpoint of that step. The switch is off again when the case is recovered. The stored
     proposal says that a person decides, so a person is asked. It used to be paid without one, and shown as a person's
-    decision."""
+    decision. A day later the compensation has grown, and the person is asked about that day's amounts."""
     first, slow, second, other, sc = await two_banks(db)
     certify_on_sight(monkeypatch, first)
     asleep, awake = sleep_after(first, "proposal")
     run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
     await asyncio.wait_for(asleep.wait(), 10)
+    first.clock.advance(hours=hours)
     first.settings.kill_switch = True  # somebody stops the agent, in this process
     dead = dies_after_it_stored(first, "execution_stopped")
     awake.set()
@@ -329,9 +333,13 @@ async def test_a_decision_that_the_gate_stopped_is_not_carried_out_alone_after_a
     (request,) = await rows(db, Approval)
     assert (case.status, case.decision) == ("AWAITING_APPROVAL", "HUMAN") and await done(db) == []
     assert (request.status, request.audit) == ("PENDING", False)
+    card = (await approval_payload(second, request.id))["proposal"]
+    owed = {a["action"]: a["amount_paise"] for a in card["executes"]}
+    assert owed["PAY_COMPENSATION"] == (500_00 if hours else 400_00)  # what is owed on the day of the request
     case = await approved(db, other)
     (executed,) = await rows(db, CaseEvent, CaseEvent.kind == "executed")
     assert case.decision == "HUMAN" and executed.data["decision"] == "HUMAN" and await done(db) == REFUND
+    assert {x.action: x.amount_paise for x in await rows(db, Execution)} == owed
 
 
 async def test_a_proposal_that_was_refused_twice_is_shown_as_the_hand_over_it_is(db):
@@ -363,6 +371,27 @@ async def test_a_proposal_that_was_refused_twice_is_shown_as_the_hand_over_it_is
     await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
     case = await the_case(db)
     assert case.status == "ESCALATED" and await done(db) == [] and await told(db) == [card["reply"]]
+
+
+async def test_a_thread_of_an_earlier_release_cannot_settle_a_case_with_nothing(db):
+    """In the release before, two runs shared one proposal row. Its thread could say "approved, pay the refund" while the
+    stored row was the other run's escalation. If that process died before it paid, this release goes on from the
+    thread and reads what to carry out from the row: nothing. The case then goes to a person. It must not count as
+    resolved with nothing done, where nobody looks at it."""
+    bank, runner = make(db, None)
+    bank.llm = asks_for_a_person()
+    sc = (await scenarios.build(bank, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    refund = [{"action": "REVERSE_DEBIT", "amount_paise": 3830_00, "reason": ""}]
+    old_thread = {"outcome": "approved", "decision": "HUMAN", "escalate_only": False, "executable": refund}
+    async with db() as s:  # the old process had applied the approval
+        await s.execute(update(Approval).values(status="APPROVED", verdict="approve", decided_by="ops"))
+        await s.commit()
+    await runner.graph.aupdate_state(runner.config(case), old_thread, as_node="await_approval")
+    await runner.graph.ainvoke(None, runner.config(case), durability="sync")
+    case = await the_case(db)
+    assert case.status == "ESCALATED" and await done(db) == []
+    assert await told(db) == [holding_reply(case.reference)]
 
 
 # ------------------------------------------------------------------------- an answer that still has to be carried out
@@ -539,10 +568,58 @@ async def test_the_dispute_is_raised_although_the_payer_died_and_the_thread_is_e
 
     await one_more_step_and_then_death(first, run)
     first.clock.advance(hours=1)
+    asked: list[str] = []
+
+    class NobodyAsks:
+        def bind_tools(self, _tools):
+            asked.append("the model")
+            return self
+
+    second.llm = NobodyAsks()  # the thread now leads to a step of the overtaken run, but the case is over
     assert (await sweep_once(second, other))["recovered"] == 1
     case = await the_case(db)
     assert (case.status, case.run_started_at) == ("RESOLVED", None) and await done(db) == REFUND
-    assert len(await disputes(db, sc)) == 1 and len(await told(db)) == 1
+    assert len(await disputes(db, sc)) == 1 and len(await told(db)) == 1 and asked == []
+
+
+@pytest.mark.parametrize("ends", ["finds the case settled", "dies, and the case is given up"])
+async def test_the_dispute_is_raised_although_the_run_that_paid_had_been_overtaken(db, monkeypatch, ends):
+    """A run that was taken for dead wakes up, pays on its own, and dies before it has raised the dispute. The case's
+    marker belongs to the run that took over, which is still at work. When that run ends because it finds the case
+    settled, or dies too and the case is given up after its restarts, the marker must not just be cleared: the sweeper
+    finds a case only by its marker, and the dispute was forgotten for good. Whoever clears the marker of a paid case
+    does what is left to do first."""
+    first, slow, second, other, sc = await two_banks(db)
+    certify_on_sight(monkeypatch, first)
+    run, sweep = await both_at_work(first, slow, second, other, sc)
+    raising = asyncio.Event()
+
+    async def hangs(*_args):
+        raising.set()
+        await asyncio.Event().wait()
+
+    first.rail.raise_dispute = hangs
+    first.llm.go.set()
+    await asyncio.wait_for(raising.wait(), 10)
+    run.cancel()  # the process that paid is gone
+    with contextlib.suppress(asyncio.CancelledError):
+        await run
+    assert await done(db) == ["PAY_COMPENSATION", "REVERSE_DEBIT"] and await disputes(db, sc) == []
+
+    if ends == "finds the case settled":
+        second.llm.go.set()
+        await asyncio.wait_for(sweep, 10)
+    else:
+        sweep.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweep
+        await other.give_up((await the_case(db)).id, "its run was cut off by 3 restarts")
+    for _ in range(2):
+        first.clock.advance(hours=1)
+        await sweep_once(second, other)
+    case = await the_case(db)
+    assert (case.status, case.decision, case.run_started_at) == ("RESOLVED", "AUTO", None)
+    assert await done(db) == REFUND and len(await disputes(db, sc)) == 1 and len(await told(db)) == 1
 
 
 async def test_two_processes_that_find_the_dispute_missing_raise_it_once(db):

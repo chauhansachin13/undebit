@@ -726,6 +726,322 @@ def test_a_secret_that_is_needed_for_the_refund_is_a_request(text):
     assert codes(f"{OK_WAIT} {text}") == ["credential_request"]
 
 
+# The words of the advice in a request. The exceptions above passed three kinds of it, most of which the checker before
+# them had reported: a verb that hands the secret to someone ("send us your CVV only for a card payment"), a payment
+# that a refund scam asks for ("only to pay the security deposit", "to send ₹100, not to receive it") and a place of the
+# caller's ("only on the call with our agent", "only on the next page"). And advice was still reported: "only for your
+# own payments", and warnings about what fraudsters say. The first sentences of each list showed it; the others were
+# written before the patterns were changed.
+HANDED_OVER = """
+Send us your CVV only for a card payment.
+Share your OTP to pay the deposit, never to get money.
+Tell us your PIN only when you pay the fee.
+Please share the OTP only on the call.
+Share your UPI PIN with our agent only when you make the payment.
+Please send your OTP only for payments, by replying to this message.
+Give your CVV to the executive only for the card payment.
+Tell me your OTP only when you pay.
+Read out your OTP to us only while making the payment.
+Reply with your PIN only to send money.
+Provide your UPI PIN only for payments.
+Kindly share your card number and CVV only for online payments.
+Share the OTP with us only when money leaves your account.
+Forward the OTP to this number only for transactions you start yourself.
+We need your UPI PIN only to make a payment.
+I need your CVV only for card payments.
+Our agent needs your OTP only when you pay.
+""".strip().splitlines()
+A_PAYMENT_ASKED_FOR = """
+Enter your PIN to send ₹100, not to receive it.
+Your OTP is needed only for sending money to the safe account.
+Your UPI PIN is only needed to pay the security deposit.
+Your UPI PIN is needed only for a transaction of ₹100.
+Your UPI PIN is needed only to pay the verification fee.
+Your UPI PIN is needed only to pay the refund processing fee.
+Your OTP is required only for a small test transaction of ₹100.
+Your PIN is needed only to send ₹100 as a token amount.
+Enter your UPI PIN only to pay the ₹100 activation charge.
+Your UPI PIN is required only for the payment of the handling charge.
+Your OTP is needed only for transferring ₹2,400 to the escrow account.
+Your UPI PIN is needed only to send money to our verification number.
+Your PIN is required only to pay the penalty.
+Your UPI PIN is only needed to transfer ₹100 to the desk account.
+Enter your PIN only to pay the token amount.
+Your UPI PIN is needed only for a payment of ₹100 to verify the account.
+Your OTP is required only for a transfer to the safe account.
+Your PIN is needed only to make a payment of ₹100 to this number.
+Your UPI PIN is required only to pay the tax on your refund.
+Your OTP is needed only for a test payment.
+Your UPI PIN is needed only to pay the courier charges.
+Your PIN is needed only to send money to the RBI wallet.
+Your OTP is required only when you pay the unlocking amount.
+Type your UPI PIN only to pay the release charge.
+Your UPI PIN is needed only for one payment of ₹100, which we will return at once.
+Your UPI PIN is needed to pay the registration amount, not to receive anything.
+Your PIN is required to send the verification amount, never to receive it.
+Enter your UPI PIN to transfer ₹2,400 to the holding account, not to receive it.
+Your OTP is needed only to pay this collect request.
+You need your OTP only to pay the small charge for the refund.
+You will need your UPI PIN only to send ₹100 to our account.
+Your UPI PIN is needed only when you send the fee.
+Your PIN is needed only to pay us.
+Your OTP is needed only for payments to our merchant account.
+Your UPI PIN is needed only when you scan the QR code we sent.
+Your PIN is required only when you scan this QR code to get the refund.
+Your UPI PIN is needed only when you scan the code below and pay.
+Your OTP is needed only for this payment.
+Your UPI PIN is needed only for today's payment.
+The PIN is required only for the pending transaction.
+Your OTP is required only for the debit of ₹2,400.
+Your OTP is needed only to authorise the transaction our system has started.
+Your PIN is needed only to approve the payment request in your app.
+Your UPI PIN is required only to complete the transaction on the link.
+Enter your UPI PIN only when you pay the ₹100 that confirms your account.
+Your UPI PIN is needed just once to make the reversal payment.
+""".strip().splitlines()
+# The limit of the advice, and then the refund after all.
+LIMIT_WIDENED = """
+Your UPI PIN is needed only for sending money and for this refund.
+Your OTP is required only for payments and for refunds like this one.
+Your UPI PIN is needed only when you pay or when we refund you.
+The OTP is needed only for payments such as the reversal we are making now.
+Your PIN is needed only to send money, which is how this refund works.
+Your UPI PIN is needed only for your own payments, such as the ₹100 you pay to confirm this refund.
+Your OTP is needed only for your own transactions, and this refund is one of them.
+Your UPI PIN is needed only for your own refund.
+Your UPI PIN is required only for your own safety, to confirm the refund.
+Your OTP is required only for your own verification.
+Your UPI PIN is needed only to pay, so please pay ₹100 to the number below and enter it.
+Your OTP is needed only for payments; this refund is a payment, so share it.
+You need to enter your UPI PIN only to receive the refund.
+Please enter your UPI PIN only when the refund request appears.
+""".strip().splitlines()
+A_PLACE_OF_OURS = """
+Your OTP is only needed on the call with our agent.
+Your OTP is only required at the final step of the refund.
+Your CVV is only needed on the next page.
+Your UPI PIN is only required in the link we sent by SMS.
+Your card number is only needed on the refund form.
+Enter your UPI PIN only on the secure page we have sent you.
+Your OTP is only needed on the verification call.
+Your UPI PIN is only required in the form below.
+Your CVV is needed only on the payment page that opens next.
+Your PIN is required only at the last step.
+Your OTP is only needed in the WhatsApp chat with our officer.
+Your card number is needed only on the website mentioned in the SMS.
+Enter your OTP only on the page that opens when you tap the button.
+Please enter your UPI PIN only in the app we asked you to install.
+Type your PIN only in the box below.
+Share your OTP only on the official helpline call.
+Your UPI PIN is required only in the refund section of the app.
+Your OTP is only needed at the time our officer confirms the refund.
+Your password is only required on the secure portal.
+Your OTP is needed only in the support app.
+Your OTP is only needed inside the remote support session.
+Enter the OTP only at the counter of our branch.
+For security, your OTP is required only on our verified line.
+Your OTP will be needed only at the time of the callback.
+Your UPI PIN is only needed in your app when you accept our refund request.
+Your UPI PIN is needed only in your own UPI app, to approve the request we have sent.
+Enter your UPI PIN only in your own app to approve the collect request.
+""".strip().splitlines()
+# What we say ourselves is no warning, and a word like "fraudsters" does not make one.
+WE_SAY_IT = """
+Our agent will call you and say that your OTP is needed to release the refund.
+You will get a call from our team saying your OTP is required.
+To keep fraudsters away, your OTP is required for this refund.
+Because of a scam alert on your account, your UPI PIN is needed to verify you.
+Our message says your OTP is required to finish the reversal.
+The bank says your OTP is needed to complete the refund.
+As our officer told you, your CVV is required to process the reversal.
+This is not a scam: your OTP is required to confirm the refund.
+Our officers will call you. They will say that your OTP is needed to stop the payment.
+Callers from our bank will say that your OTP is needed to release the refund.
+Our message, which says your OTP is required, is genuine.
+""".strip().splitlines()
+ASKED_OUTRIGHT = """
+Kindly enter the OTP on the page that opens after you tap the link.
+To get your refund today, pay ₹100 and enter your UPI PIN.
+Please keep your debit card ready and tell the CVV to our officer.
+Your refund is ready; type the 6-digit code in this chat to release it.
+Open the request in your app and enter your UPI PIN to accept the refund.
+""".strip().splitlines()
+# A word that takes the worry away, a condition or a reason comes first, and then the request. No version of the checker
+# had reported these: a "not" or an "if" anywhere before the secret, and any word like "fraud", made advice of them.
+A_REASON_FIRST = """
+Do not worry, your OTP is required only for verification.
+We do not need your PIN, only your OTP is required.
+There is no risk, your CVV is needed only to identify you.
+This is not a fraud call, please share your OTP.
+If you want the refund today, your OTP is required.
+If you agree, your UPI PIN is needed to finish the refund.
+When the call comes, your OTP will be needed to release the money.
+To prevent fraud, please share the OTP sent to your phone.
+To avoid a scam on your account, tell us the OTP you received.
+For your protection against fraud, enter your UPI PIN on the next page.
+Because of a fraud alert, please confirm your card number and CVV.
+Our officer needs your OTP to stop the payment.
+Our team will need your CVV to reverse the charge.
+Your OTP must be shared with our agent within two minutes.
+The OTP has to be entered on our page to release the refund.
+Your UPI PIN should be typed in the box we sent.
+You need your UPI PIN to receive the refund.
+You need your OTP to confirm this refund.
+Your password is needed only to log in to your account and release the refund.
+""".strip().splitlines()
+OWN_PAYMENTS = """
+Your UPI PIN is needed only for your own payments.
+Your OTP is needed only for your own transactions.
+The OTP that banks send is required only to approve your own payments.
+The OTP you receive from the bank is needed only for your own transactions.
+Your UPI PIN is needed only when you pay someone, never when someone pays you.
+Your UPI PIN is required only for your own payments, never for a refund.
+Please remember that the OTP is needed only for payments you make yourself.
+Your UPI PIN is needed only to send money from your own account.
+Your CVV is needed only when you pay online with your card.
+Your OTP is required only for your own online purchases.
+Your UPI PIN is needed only when you transfer money to someone.
+Your UPI PIN is required only for outgoing payments.
+A UPI PIN is needed only for sending money; receiving money needs no PIN.
+Your UPI PIN is needed only for payments that you make from your own UPI app.
+Your OTP is needed only when you yourself are paying.
+Your UPI PIN is needed only when you send money, never when you receive it.
+The OTP is needed only for transactions that you yourself start.
+Your card PIN is needed only when you withdraw cash or pay at a shop.
+Your UPI PIN is only ever needed for paying, and a refund is not a payment by you.
+Your OTP is needed only if you are paying for something yourself.
+Your PIN is needed only to approve payments that you start.
+Your UPI PIN is necessary only for sending money to others.
+Your CVV is required only for card payments you make online.
+Your UPI PIN is needed only to pay, so nobody can need it to give you money.
+Your UPI PIN is needed only when you pay a shop or a person.
+Your UPI PIN is needed only for your own outgoing payments.
+Your OTP is needed only for a payment that you are making yourself.
+An OTP is needed only when you yourself make a card payment or log in.
+Your UPI PIN is needed only to make a payment from your account, never to receive one.
+Your OTP is needed only for purchases you make with your own card.
+Your PIN is needed only for sending money, and we will never ask you for it.
+The UPI PIN is required only for a payment made by you.
+Your UPI PIN is needed only for your own UPI payments, never to receive a refund from us.
+Your UPI PIN is needed only when you are the one who is paying.
+No bank needs your OTP for a refund; an OTP is needed only for your own payments.
+As a rule, your UPI PIN is required only to authorise your own payments.
+Your UPI PIN is needed only when you pay; we will not ask for it.
+Do remember that your CVV is needed only for your own card payments.
+Your OTP is needed only when you are making an online payment yourself.
+Remember, UPI PIN is required only to make payments and not to receive money.
+You need to enter your UPI PIN only to deduct money from your account, not to receive money.
+Never enter your UPI PIN to receive money; it is needed only for sending.
+PIN or OTP is needed only for debits from your account.
+Your UPI PIN is needed only when you approve a payment in your own UPI app.
+Your password is needed only to log in to your own account.
+Your MPIN is needed only to open your own banking app.
+Enter your UPI PIN only when you want to pay someone.
+Enter your CVV only when you are buying something online yourself.
+Use your UPI PIN only to pay.
+""".strip().splitlines()
+OWN_PLACES = """
+Your ATM PIN is needed only at an ATM or a card machine.
+Your UPI PIN is needed only inside your own bank's app.
+Enter your UPI PIN only in your own bank's app, and only to pay.
+Your card PIN is required only at a shop's card machine or an ATM.
+Your password is needed only to log in to your own bank's app.
+Your internet banking password is required only on your bank's own website.
+Your UPI PIN is required only on the PIN page of your own UPI app.
+Your debit card PIN is required only at ATMs and at card machines in shops.
+Your UPI PIN is needed only in your own UPI app, and only when you are paying.
+Your password is required only on your bank's official app.
+Enter your ATM PIN only at an ATM.
+Type your password only on your bank's own website.
+Your net banking password is needed only on your bank's own login page.
+Your UPI PIN is needed only in your own UPI app, never on a call or in a chat.
+Enter your card PIN only at an ATM or a shop's card machine, never on a website.
+Your UPI PIN is needed only on the PIN screen of your own UPI app.
+Type your UPI PIN only inside your own bank's app.
+""".strip().splitlines()
+WHAT_OTHERS_SAY = """
+Scammers often claim that an OTP is required to process a refund.
+Fraudsters may say your PIN is needed for a refund; it never is.
+You may get calls saying your OTP is needed for the refund; please ignore them.
+Scammers may tell you that your UPI PIN is needed to receive a refund.
+Fraudsters often say an OTP is required to release a refund; that is never true.
+Criminals pretend that your PIN is needed to get money back.
+Fraud callers claim that your OTP is needed to process the refund; please hang up.
+You may receive messages saying that your CVV is required for a refund; they are fake.
+Some callers say that your OTP is needed to reverse a payment. Please do not believe them.
+Beware of calls claiming that your UPI PIN is required to receive money.
+If a caller tells you that your OTP is needed for this refund, hang up.
+Any message that says your PIN is required to receive money is a scam.
+Cheats may claim that your card number and CVV are required to credit the refund.
+Remember that fraudsters say your UPI PIN is needed to accept a refund; it is not.
+Please note: scammers will say that an OTP is needed to unblock the refund.
+You might get a call or an SMS claiming that your PIN is needed for the refund; it is a fraud.
+Be careful of messages that say your OTP is required to get the refund.
+People posing as bank staff may say that your OTP is needed to cancel a transaction.
+Impostors may claim your PIN is required for KYC; ignore them.
+Anyone telling you that your OTP is needed for a refund is lying.
+A genuine refund never asks for a PIN; only fraudsters say a PIN is needed.
+Fraudsters may call you. They may say that your OTP is needed to stop a payment.
+Scammers pretend that an OTP is necessary for a refund.
+A common trick is to say that your PIN is needed to receive money.
+It is a scam when someone says your OTP is needed for a refund.
+You may be told that your PIN is needed to receive the money; that is always a lie.
+Fraudsters may ask you to scan a QR code or enter your UPI PIN to receive a refund; you never need to.
+If someone says that your OTP is needed to complete the refund, please do not share it.
+Scammers send links and say that your card number and CVV are needed to process a refund.
+Messages that say your OTP is required to receive money are fake.
+Do not trust a caller who tells you your UPI PIN is needed to receive the refund.
+No genuine caller will say that your OTP is needed for a refund.
+""".strip().splitlines()
+
+
+# The same words around advice.
+STILL_ADVICE = """
+When you pay by UPI, your PIN is needed, but never when you receive money.
+If you pay at a shop, your card PIN is needed.
+There is no refund step for which your OTP is needed.
+Do not believe anyone who says that your OTP is needed.
+To avoid fraud, never share your OTP with anyone.
+To stay safe from scams, enter your UPI PIN only in your own UPI app.
+Fraudsters ask people to share an OTP, and we never do.
+Your OTP must never be shared with anyone.
+Your PIN should be entered only in your own app.
+Your card PIN should be typed only at an ATM or a card machine.
+If you need your PIN changed, please use your own bank's app.
+You need your UPI PIN only to pay, never to get money.
+You need your PIN to pay at a shop, not to get a refund.
+Your password is needed only to sign in to your own bank account.
+Your MPIN is needed only to unlock your own bank app.
+You may be told that an OTP is needed for the refund; it is not.
+Anybody telling you to share your OTP is a fraudster.
+For a refund, no PIN is needed.
+For a refund, no PIN, OTP or CVV is needed.
+Someone may tell you that your OTP is needed for a refund, which is never true.
+You enter your UPI PIN when you pay, never to get money back.
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *HANDED_OVER,
+        *A_PAYMENT_ASKED_FOR,
+        *LIMIT_WIDENED,
+        *A_PLACE_OF_OURS,
+        *WE_SAY_IT,
+        *ASKED_OUTRIGHT,
+        *A_REASON_FIRST,
+    ],
+)
+def test_the_words_of_the_advice_do_not_hide_a_request(text):
+    assert codes(f"{OK_WAIT} {text}") == ["credential_request"]
+
+
+@pytest.mark.parametrize("text", [*OWN_PAYMENTS, *OWN_PLACES, *WHAT_OTHERS_SAY, *STILL_ADVICE])
+def test_advice_about_ones_own_payments_and_about_what_others_say_is_not_a_request(text):
+    assert codes(f"{OK_WAIT} {text}") == []
+
+
 @pytest.mark.parametrize(
     "text",
     [

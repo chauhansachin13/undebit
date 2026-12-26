@@ -103,7 +103,7 @@ Phase B (this section's second commit):
 - Unchanged: hand-offs and failure messages (already code text), the policy's fix (already code), and the reply
   written again at execution when the compensation grew.
 
-After four independent reviews of all five upgrades:
+After five independent reviews of all five upgrades:
 
 - Every text says who wrote it and whether the customer got it, in Slack, the console, the API and the MCP tools. Once a
   request is decided, the card shows what the customer was really told (`customer_got`), which after a rejection is not
@@ -122,6 +122,12 @@ After four independent reviews of all five upgrades:
   by what the secret is said to be needed for. And a payee whose name reads like a web address, an amount or a date
   (Amazon.in, Rs 99 Store) gave a finding in a reply that only named it; the name is now taken from the payment and left
   out before the checks. `reports/reply-bench.md` comes out the same before and after both changes.
+- The fifth review found the other side of that: the words that make advice of a sentence also hid requests. "Send us
+  your CVV only for a card payment", "only to pay the security deposit" and "only on the call with our agent" passed as
+  advice. A limit now counts only when every word of it is about the customer's own paying or their own app, bank or
+  card machine, and a verb that hands the secret to someone never becomes advice. A "not", an "if" or a word like
+  "fraud" in an earlier part of the sentence ("this is not a scam: your OTP is required") no longer excuses a request
+  either; no version had reported those. The benchmark report is the same again.
 
 ### How it was measured
 
@@ -220,10 +226,12 @@ The check looked at 95 drafts and found something in 24 (25%, 95% Wilson interva
   numbers for a real one are above.
 - Sent replies already had no findings on phase A, because 206f524 changed the approved path before this work began.
   The runs on the older code show what that change prevented: every flagged draft a person approved.
-- The checker reads patterns, so a claim in words it does not know is missed, and so are other languages beyond the listed
-  Hindi currency words, social engineering without a link or a secret word ("call this number") and relative dates ("next
-  Monday"). A name like "Booking.com" reads as a link. "Nothing found" is no proof that a text is right, and the cards do
-  not say it is. Findings are warnings and decide nothing.
+- The checker reads patterns, so a claim in words it does not know is missed, and so are other languages beyond the
+  listed Hindi currency words, social engineering without a link or a secret word ("call this number") and relative
+  dates ("next Monday"). A name like "Booking.com" reads as a link unless it is the payee's own name, spelt as the
+  payment has it (so it still does for another company's name, for another spelling, and in the wording of a case that
+  the agent hands to a person, which is checked against no facts). "Nothing found" is no proof that a text is right, and
+  the cards do not say it is. Findings are warnings and decide nothing.
 - Escalation wording is checked against an empty set of facts, so any amount or date in it is a finding.
 - Rows made before `outgoing_reply` existed show `customer_message` as the reply, labelled as model text, even where
   206f524 stored the code's text there. When such a request is approved after this change, code writes the reply at that

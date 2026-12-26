@@ -64,10 +64,61 @@ class RulePack:
         raise KeyError(rule_id)
 
 
+# What this version reads of a pack, and the three settings that the code cannot change with a pack: replies to
+# customers, the reply check and the ledger's notes say "₹100 per day", amounts are rupees, and days are counted in India.
+_PACK_KEYS = {
+    "pack",
+    "title",
+    "citation",
+    "source_url",
+    "effective_from",
+    "currency",
+    "compensation_per_day_paise",
+    "timezone",
+    "general_instructions",
+    "interpretations",
+    "rules",
+}
+_RULE_KEYS = {
+    "id",
+    "annex_row",
+    "match",
+    "incident",
+    "remedy",
+    "compensation",
+    "tat_days",
+    "compensation_to",
+    "credit_push",
+    "applies_when_successful",
+    "delegate",
+}
+_MATCH_KEYS = {"rail", "flow", "mandate_revoked"}
+_FIXED = {"compensation_per_day_paise": 100_00, "currency": "INR", "timezone": "Asia/Kolkata"}
+
+
+def _only_known(where: str, given: Any, known: set[str]) -> None:
+    """A key that this version does not read is refused: a misspelt `compensation_to` would be read as no key at all."""
+    unknown = sorted(set(given) - known)
+    if unknown:
+        raise ValueError(f"{where}: {', '.join(map(repr, unknown))} is not read by this version of Undebit.")
+
+
 def _parse_pack(raw: dict[str, Any]) -> RulePack:
+    """A pack that says something the code does not do is refused, here, before any case runs. Read and then ignored,
+    it would let the console show one rule while customers are paid, and told, by another."""
+    _only_known("pack", raw, _PACK_KEYS)
+    for key, fixed in _FIXED.items():
+        if key in raw and raw[key] != fixed:
+            raise ValueError(
+                f"pack: {key} is {raw[key]!r}, but only {fixed!r} is built in. Replies to customers, the check of "
+                "their wording and the ledger's notes name ₹100 per day in India; another value needs a change to "
+                "the code, not only to the pack."
+            )
     rules = []
     for r in raw["rules"]:
+        _only_known(f"rule {r.get('id')}", r, _RULE_KEYS)
         match = r["match"]
+        _only_known(f"rule {r.get('id')}, match", match, _MATCH_KEYS)
         # A pack that names another receiver would be read and then ignored: the sender would still be paid,
         # and told so. Refusing it here says so before any case runs.
         receiver = r.get("compensation_to", "remitter")

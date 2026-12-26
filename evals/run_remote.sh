@@ -12,7 +12,8 @@
 # Each job's output is printed between "=== BEGIN label" and "=== END label (exit code)" lines, so a container log is
 # enough to read the results. The BEGIN line shows the job's settings. A setting whose name contains KEY, TOKEN, SECRET,
 # PASSWORD, PASSWD, SAS or WEBHOOK is shown as NAME=***, and an address is shown without the user name and the token
-# or password in it. Any other value is shown as it is. Optional:
+# or password in it. Any other value is shown as it is. A NAME=value that does not stand before the command is no
+# setting: undebit would print it whole, so that job is not run. Optional:
 #   BLOB_URL + BLOB_SAS   an Azure Blob container and a short-lived SAS token that may read, list and write: trained
 #                         models are read from models/ and the reports and logs written to results/<RUN>/ there. Without
 #                         models/, both models are trained here (the risk model from a 3,000-case stress run). If
@@ -51,8 +52,11 @@ blob() { # blob <PUT|GET> <name> <file>
 }
 
 # no_login <text>: the text as a log may show it. Every address in it loses the user name and the token or password
-# that it can carry between "://" and "@".
-no_login() { printf '%s\n' "$1" | sed -E 's#://[^/]*@#://#g'; }
+# that it can carry between "://" and "@". The second rule is for a password with a "/" in it, which the first one
+# does not cross.
+no_login() {
+  printf '%s\n' "$1" | sed -E -e 's#://[^/]*@#://#g' -e 's#://[^:/@[:space:]]*:[^@[:space:]]*@#://#g'
+}
 
 # shown <SETTING=value ...>: a job's settings as a log may show them. A setting whose name looks like a secret keeps
 # only its name.
@@ -110,6 +114,18 @@ run() {
   while [[ $# -gt 0 && $1 =~ ^[A-Z][A-Z0-9_]*= ]]; do
     settings+=("$1")
     shift
+  done
+  # A NAME=value that comes after the settings is no setting. It would go to undebit as an argument, and its argument
+  # parser prints what it does not know, value and all, into the log. Such a job is not started; its name is all
+  # that is shown.
+  local arg
+  for arg in "$@"; do
+    if [[ $arg =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      printf '=== BEGIN %s\nnot run: %s= stands where an argument is expected (settings come first, in capitals)\n' \
+        "$label" "${arg%%=*}"
+      printf '=== END %s (1)\n' "$label"
+      return 1
+    fi
   done
   # ${settings[*]-} here and ${settings[@]+...} below: before bash 4.4 an empty array is an error under `set -u`, and
   # the tests run on such a bash.

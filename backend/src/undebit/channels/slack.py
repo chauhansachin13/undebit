@@ -423,6 +423,9 @@ def build_slack_app(
         if not result.accepted:
             outcome = f"Already {result.decision.lower().replace('_', ' ')} by {esc(result.by)}"
         payload = await load_payload(approval_id)
+        if result.accepted and result.decision == "APPROVE" and hands_over(payload):
+            # The card may be one that an earlier release posted, with "Approve and execute?" on its button.
+            outcome += ": nothing was paid, a person has the case"
         await client.chat_update(
             channel=channel,
             ts=ts,

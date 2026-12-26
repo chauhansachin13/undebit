@@ -343,7 +343,9 @@ async def _answer_audits(deps: Deps, results_by_case: dict[str, tuple[Scenario, 
 async def _certified(deps: Deps, version: str | None) -> dict[str, tuple[int, int]]:
     """Certified strata of one agent version: key -> (answers counted, wrong)."""
     async with deps.sessions() as s:
-        rows = (await s.scalars(select(Stratum).where(Stratum.certified.is_(True)))).all()
+        # In a fixed order, as the report lists them: two runs of the same evaluation then give the same report.
+        certified = select(Stratum).where(Stratum.certified.is_(True)).order_by(Stratum.n.desc(), Stratum.key)
+        rows = (await s.scalars(certified)).all()
     return {r.key: (r.n, r.k) for r in rows if split_version(r.key)[1] == version}
 
 

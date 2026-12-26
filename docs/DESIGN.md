@@ -102,7 +102,9 @@ names the beneficiary when the credit is late, and the originator only when the 
 transaction late. We treat a failed transfer as a late reversal and credit the remitter (the debited
 customer), whose money is missing. A different reading is more than one YAML change: the ledger always
 credits the debited customer, so the pack parser refuses any other `compensation_to`, and paying someone
-else needs code.
+else needs code. The parser refuses in the same way whatever else the code would read and then ignore:
+another daily rate, currency or time zone (replies and the ledger's notes spell out ₹100 a day), and a key
+that this version does not know, such as a misspelt one.
 
 ## 5. Certified autonomy
 
@@ -224,7 +226,9 @@ are structured JSON.
   one it saw when it looked for dead runs, so a run that shows a sign of life in between keeps its case. A mark is the
   time with a random fraction of a second, so no two runs hold the same one, also where the clock stands still (the
   sandbox's does until somebody moves it). The hand-over after three failures takes the case's row lock first: a payment
-  of the same case that is being stored at that moment is waited for and seen, not overwritten. On shutdown the API
+  of the same case that is being stored at that moment is waited for and seen, not overwritten. A decision that the
+  gate stopped at the moment of payment is stored as a person's on its proposal, so no later run of the case carries it
+  out alone, also if the gate would allow it by then. On shutdown the API
   first waits up to 20 seconds for runs in flight.
 - **Two runs of a case can overlap, and need not agree.** A machine that was suspended wakes up long after another
   process went on with its case, and the two runs can have got different answers from their models. Three rules keep
@@ -241,7 +245,9 @@ are structured JSON.
   and then told something else. Once a payment is committed, a repeated step neither judges nor pays it again: it only
   finishes what comes after. What is left to do after a payment is stored (the dispute with the network, the audit's
   card in Slack) is read from the database, not from a run's state, so the sweeper finishes it for a case whose paying
-  run died, wherever the case's thread is by then. A Slack post that was cut off is sent again (one that Slack refused
+  run died, wherever the case's thread is by then. A run that stops because it finds its case paid does the same
+  before it clears its marker: the run that paid may have been one that was taken for dead, which has no marker, and
+  the sweeper finds a case only by its marker. A Slack post that was cut off is sent again (one that Slack refused
   is recorded on the case; the console shows every open request in any case), and every money movement has an
   idempotency key.
 - **One owner at a time.** A case that a person has is never paid by a later run or sweep.

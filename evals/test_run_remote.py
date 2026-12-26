@@ -20,12 +20,14 @@ SCRIPT = Path(__file__).resolve().parent / "run_remote.sh"
 PYTHON = """#!/usr/bin/env bash
 if [[ $1 == -c ]]; then echo "python 3.12 scikit-learn 1.7"; exit 0; fi # the versions that the setup prints
 command=$3 label=local train="" risk=""
+if [[ $command == *=* ]]; then echo "undebit: error: argument cmd: invalid choice: '$command'"; exit 2; fi
 shift 3
 while [[ $# -gt 0 ]]; do
   case $1 in
     --label) label=$2 ;;
     --train-risk) train=1 ;;
     --use-risk) risk=1 ;;
+    [A-Za-z_]*=*) echo "undebit: error: unrecognized arguments: $1"; exit 2 ;; # as argparse does: value and all
   esac
   shift
 done
@@ -330,7 +332,12 @@ class RunRemote(unittest.TestCase):
         shown += ["UNDEBIT_AUTONOMY_PRIOR_B=1", "UNDEBIT_DATABASE_URL=postgresql://db/x"]
         given += ["UNDEBIT_REDIS_URL=redis://:made-up-first@one:6379/0,redis://reader:made-up-second@two:6379/0"]
         shown += ["UNDEBIT_REDIS_URL=redis://one:6379/0,redis://two:6379/0"]
-        secrets += ["made-up-password", "made-up-first", "made-up-second"]
+        # A password can have a slash or a comma in it.
+        given += ["UNDEBIT_CHECKPOINT_URL=postgresql+psycopg://bank:made/up+slash=@db.example:5432/x"]
+        shown += ["UNDEBIT_CHECKPOINT_URL=postgresql+psycopg://db.example:5432/x"]
+        given += ["OTHER_URL=postgresql://bank:made,up-comma@db/x"]
+        shown += ["OTHER_URL=postgresql://db/x"]
+        secrets += ["made-up-password", "made-up-first", "made-up-second", "made/up+slash=", "made,up-comma"]
         got = self.bash("run_all", JOBS=f"final|{' '.join(given)} eval --label final")
         begin = [line for line in got.stdout.splitlines() if line.startswith("=== BEGIN final (")]
         self.assertEqual(len(begin), 1, got.stdout)
@@ -341,6 +348,28 @@ class RunRemote(unittest.TestCase):
         for value in secrets:
             self.assertNotIn(value, written)
         self.assertEqual(got.returncode, 0)
+
+    def test_a_setting_in_the_wrong_place_is_not_passed_on_and_its_value_is_shown_nowhere(self) -> None:
+        # After the command, or with a name in small letters, it is no setting: undebit would get it as an argument, and
+        # its argument parser prints what it does not know, value and all, into the log that is kept and uploaded.
+        lines = {
+            "after": "eval UNDEBIT_LLM_API_KEY=made-up-key-1 --label after",
+            "last": "eval --label last UNDEBIT_LLM_API_KEY=made-up-key-2",
+            "small": "https_proxy=http://user:made-up-key-3@proxy:3128 eval --label small",
+            "final": "UNDEBIT_AUTONOMY_PRIOR_B=1 eval --label final",  # and one that is right
+        }
+        got = self.bash("run_all", JOBS="\n".join(f"{label}|{line}" for label, line in lines.items()))
+        for label, name in (
+            ("after", "UNDEBIT_LLM_API_KEY"),
+            ("last", "UNDEBIT_LLM_API_KEY"),
+            ("small", "https_proxy"),
+        ):
+            self.assertIn(f"=== BEGIN {label}\nnot run: {name}= stands where an argument is expected", got.stdout)
+            self.assertIn(f"=== END {label} (1)", got.stdout)
+        self.assertIn("=== END final (0)", got.stdout)
+        self.assertNotIn("made-up-key", self.written(got))
+        self.assertIn("4 job(s), 3 failed", got.stdout)
+        self.assertEqual(got.returncode, 1)
 
     def test_a_job_that_cannot_sign_in_is_not_run_and_its_address_is_shown_without_a_password(self) -> None:
         refused = "curl() { return 22; }; python3() { cat >/dev/null; }; sleep() { :; }"  # no identity on this machine

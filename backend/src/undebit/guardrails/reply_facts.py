@@ -379,6 +379,7 @@ _ASK = _any_of(
     r"|read\s+(?:\w+\s+){0,3}?(?:out|back|aloud|to\s+(?:me|us))|repl(?:y|ying)"
     r"|respond|revert|(?:message|text|whatsapp|dm)\s+(?:me|us))\b",
     r"\b(?:need|requir(?:e|es|ing)|want|(?:we|i)\s+(?:\w+\s+)?receive|lacks?|missing|waiting\s+for"
+    r"|(?:agent|officer|executive|team|colleague|staff|desk|department)\s+(?:will\s+)?needs?"
     r"|what\s+(?:is|are|was|were)(?!\s+an?\b)|what['’]s(?!\s+an?\b)"
     r"|(?:may|can|could)\s+(?:i|we)\s+(?:(?:please|just|quickly)\s+)?(?:have|get|see|know|grab|take|note)|let\s+(?:me|us)\s+(?:have|know)"
     r"|ask(?:ing)?\s+(?:you\s+)?for)\b",
@@ -396,11 +397,16 @@ _SECRET_PLEASE = re.compile(
     re.I,
 )
 _NEEDED = r"(?:required|needed|necessary|mandatory)"
+# "Must be shared", "has to be entered": the same demand in the passive.
+_TO_BE_GIVEN = (
+    r"(?:must|should|(?:has|have|needs?|is|are)\s+to)\s+be"
+    r"\s+(?:shared|sent|given|told|provided|entered|typed|submitted|confirmed|read\s+out)"
+)
 # "Your OTP is required to confirm the refund." A few words may stand between, but no new clause: "the OTP sent to
 # your phone is required".
 _SECRET_NEEDED = re.compile(
-    rf"{_SECRET_WORDS}(?:\s+(?!(?:is|are|will|and|or|but|so|if|when|while|because)\b)\w+){{0,6}}?"
-    rf"\s+(?:is|are|will\s+be)\s+(?:\w+\s+)?{_NEEDED}\b",
+    rf"{_SECRET_WORDS}(?:\s+(?!(?:is|are|will|must|should|has|have|needs?|and|or|but|so|if|when|while|because)\b)\w+){{0,6}}?"
+    rf"\s+(?:(?:is|are|will\s+be)\s+(?:\w+\s+)?{_NEEDED}|{_TO_BE_GIVEN})\b",
     re.I,
 )
 _POINTS_BACK = re.compile(
@@ -410,6 +416,7 @@ _NOTHING_AFTER = re.compile(
     r"\w+\s*(?:[.!,]|$|(?:now|today|here|below|immediately|asap)\b)", re.I
 )  # "UPI PIN required, pls share."
 _A_NOUN = re.compile(r"\b(?:a|an|the|your|my|our|this|that|in|by)\s+$", re.I)  # "out of your reply."
+_WHAT_FOR = re.compile(rf"\b{_NEEDED}\s+(?:only\s+)?(?:for|to)\s+$", re.I)  # "it is needed only for sending."
 _NEGATION = re.compile(
     r"\b(?:not|never|no|none|nobody|without|avoid|refrain|beware|dont|wont|cant|doesnt)\b|n['’]t\b", re.I
 )
@@ -425,8 +432,16 @@ _INTERJECTED = re.compile(
 # What comes after one of these is no longer what is asked for.
 _ENDS_REACH = re.compile(r";|,\s+(?:so|but|and\s+(?:we|our|the))\b", re.I)
 _WARNS = _any_of(
-    r"\b(?:any|some)(?:one|body)\b[^.!?,;]{0,40}?\b(?:ask(?:s|ed|ing)?|wants?|tells?)\b",
+    r"\b(?:any|some)(?:one|body)\b[^.!?,;]{0,40}?\b(?:ask(?:s|ed|ing)?|wants?|tell(?:s|ing)?)\b",
     r"\b(?:fraud(?:ster)?s?|scam(?:mer)?s?|criminals?|phishing|fake|unsafe|dangerous|risky)\b",
+)
+# A fraud word that only gives the reason for what is asked, or takes the worry away, warns of nothing: "to prevent
+# fraud, please share the OTP", "because of a fraud alert, confirm your CVV", "this is not a scam, share your OTP".
+_IS_A_REASON = _any_of(
+    r"\bto\s+(?:\w+\s+){0,2}?(?:prevent|avoid|stop|fight|block|protect|guard|secure|save|keep|stay)\b[^,.!?;:]{0,60}",
+    r"\bfor\s+(?:your|the)\s+(?:own\s+)?(?:safety|security|protection)\b[^,.!?;:]{0,60}",
+    r"\b(?:because\s+of|due\s+to|owing\s+to|as\s+there\s+is|there\s+(?:is|was))\b[^,.!?;:]{0,60}",
+    r"\b(?:not|no|isn['’]t)\s+(?:a\s+|any\s+)?(?:fraud|scam|fake|phishing|risky|dangerous|unsafe)\b(?:\s+(?:call|message|sms|mail|link))?",
 )
 # "Ignore any call or message asking for your OTP": what others do, unless the call is ours ("our call asking for ...").
 _THEIR_CALL = re.compile(
@@ -434,62 +449,123 @@ _THEIR_CALL = re.compile(
     re.I,
 )
 _WHEN = re.compile(r"\b(?:if|when|whenever|where|wherever|whether)\b", re.I)
-# "Anyone who says your PIN is needed for a refund is lying": what others say.
-_WHO_SAYS = re.compile(
-    r"\b(?:(?:any|some)(?:one|body)|callers?|person|people)\s+(?:who|that)\s+(?:says?|claims?|tells?\s+you)\s+"
-    r"(?:that\s+)?(?:\w+\s+){0,4}$",
-    re.I,
+# What others say, and we do not: "anyone who says your PIN is needed for a refund is lying", "fraudsters often claim
+# that an OTP is required", "you may get calls saying your OTP is needed". The one who says it must be named: a word
+# like "fraudsters" alone makes no warning ("to keep fraudsters away, your OTP is required").
+_US = re.compile(r"\b(?:we|us|our|i|my|me)\b", re.I)
+_SAYS = r"(?:says?|said|saying|claim(?:s|ed|ing)?|(?:tells?|telling|told)\s+you|pretend(?:s|ing)?|insist(?:s|ing)?)"
+_CROOKS = (
+    r"(?:fraud(?:ster)?s?|scam(?:mer|ster)?s?|criminals?|cheats?|crooks?|impost[eo]rs?|tricksters?|thieves|hackers?"
+    r"|tricks?|posing\s+as|pretending\s+to\s+be)\b"
 )
-# A place of the customer's own: "enter it only in your own app", "your PIN is only needed at an ATM". Not a place of
-# ours ("only in this chat", "only on our secure page"), and not a moment ("only at the time of the refund").
-_ONLY_THERE = re.compile(
-    rf"\bonly\s+(?:{_NEEDED}\s+)?(?:on|in|at|inside)\b"
-    r"(?!\s+(?:this|here|our(?!\s+(?:\w+\s+)?app\b)|the\s+(?:time|moment))\b)"
-    r"|\b(?:to|with)\s+(?:no\s+one|nobody|none)\b",
-    re.I,
+_NOT_US = r"(?!(?:we|us|our|i|my|me)\b)"
+_WHAT_IS_SAID = r"\s+(?:that\s+)?(?:(?!(?:but|so|because)\b)\w+\s+){0,4}$"
+_WHO_SAYS = _any_of(
+    # Fraudsters, with a few words between: "fraud callers often claim", "scammers send links and say".
+    rf"\b{_CROOKS}(?:\s+{_NOT_US}\w+){{0,5}}?\s+{_SAYS}{_WHAT_IS_SAID}",
+    # Anyone, a caller, a call or a message, unless it is ours: "you will get a call from our team saying ...".
+    rf"^(?!.*\b(?:we|us|our|i|my|me)\b).*\b(?:(?:any|some)(?:one|body)|callers?|person|people|calls?|messages?|sms"
+    rf"|e-?mails?|texts?)(?:\s+(?:who|that|which|may|might|could|can|often|sometimes))?\s+{_SAYS}{_WHAT_IS_SAID}",
+    rf"^(?!.*\b(?:we|us|our|i|my|me)\b).*\byou\s+(?:may|might|could)\s+be\s+told{_WHAT_IS_SAID}",
 )
-# The usual advice says what a PIN is really needed for: paying, which the customer does alone. "UPI PIN is needed only
-# to send money, never to receive it", "only when you pay", "for payments only". A request says the same of the refund
-# ("your OTP is needed only to confirm the refund"). So the limit counts only when it is paying in general and not a
-# payment of ours: not "the payment", "to pay you" or "to send it back".
+# "Fraudsters may call you. They will say that your OTP is needed": who "they" are stands in the sentence before.
+_THEY_SAY = re.compile(rf"^\W*they\s+(?:\w+\s+){{0,2}}?{_SAYS}{_WHAT_IS_SAID}", re.I)
+_A_CROOK = re.compile(rf"\b{_CROOKS}", re.I)
+_TO_NO_ONE = re.compile(r"\b(?:to|with)\s+(?:no\s+one|nobody|none)\b", re.I)  # "share your OTP with no one"
+# The usual advice says what a PIN is really needed for and where: paying, which the customer does alone, in a place of
+# their own. "UPI PIN is needed only to send money, never to receive it", "only when you pay", "for payments only",
+# "enter it only in your own app". A request says the same of the refund ("your OTP is needed only to confirm the
+# refund"), of a payment that someone asks for ("only to pay the security deposit", "only for a transaction of ₹100",
+# "only for sending money to the safe account") and of a place that may be the caller's ("only on the call", "only on
+# the next page", "only in the link we sent"). So the lists are turned round: a limit counts only when every word of
+# it is known as a word of the customer's own paying or own place. Anything else in it, and it is a request.
 _PAYS = (
     r"(?:send(?:ing)?|pay(?:ing)?|transfer(?:ring)?|deduct(?:ing)?|spend(?:ing)?|buy(?:ing)?|shop(?:ping)?"
     r"|withdraw(?:ing)?|purchas(?:e|ing)|log(?:ging)?[\s-]?in|sign(?:ing)?[\s-]?in)\b"
     rf"(?!\s+(?:it|you|us|back|(?:the|this|that|your)\s+{_FUNDS})\b)"
 )
 _A_PAYMENT = r"(?:payment|purchase|transfer|transaction|debit|withdrawal)"
-# "Payments", "a payment", "any card payment". The word alone only where the limit ends: "only for payment, not for
-# refund", and not "only for payment verification".
-_PAYMENTS = rf"(?:{_A_PAYMENT}s\b|(?:a|an|any)\s+(?:\w+\s+)?{_A_PAYMENT}\b)"
+# The kinds of payment a customer makes: "a card payment", "any online purchase". Not "a test transaction".
+_KIND = r"(?:card|upi|online|outgoing|digital|mobile|bill|bank|money|cash|atm|qr|shop|merchant)"
+# "Payments", "your own card payments", "a payment", "any card payment". The word alone only where the limit ends:
+# "only for payment, not for refund", and not "only for payment verification" or "only for your payment".
+_PAYMENTS = rf"(?:(?:your\s+own\s+)?(?:{_KIND}\s+){{0,2}}{_A_PAYMENT}s\b|(?:a|an|any)\s+(?:{_KIND}\s+)?{_A_PAYMENT}\b)"
 _PAYMENT_ALONE = rf"{_A_PAYMENT}(?=\s*(?:[,;.!?]|$)|\s+(?:and|or|not|never|only)\b)"
 _OWN_WAY = (
     r"(?:(?:mak(?:e|ing)|start(?:ing)?|do(?:ing)?|authori[sz](?:e|ing)|approv(?:e|ing)|complet(?:e|ing)"
     r"|money|cash|online|outgoing|debit|upi|card)\s+){0,3}"
 )
-_FEW_WORDS = r"(?:[\w'’-]+\s+){0,7}?"
-_AT_A_TIME = r"(?:when|while|if|at\s+the\s+(?:time|moment)(?:\s+(?:of|when|that))?)"
-_TO_PAY = _any_of(
-    rf"\b(?:for|to|{_AT_A_TIME})\s+{_OWN_WAY}(?:{_PAYS}|{_PAYMENTS}|{_PAYMENT_ALONE})",
-    rf"\b{_AT_A_TIME}\s+you(?:['’]re)?\s+{_FEW_WORDS}(?:{_PAYS}|{_PAYMENTS})",  # "when you scan a code to pay"
-    # Money that goes out: "when money leaves your account", "to deduct money from your account".
-    rf"\b(?:for|to|{_AT_A_TIME})\s+{_FEW_WORDS}(?:from|out\s+of|leav(?:es|ing))\s+{_ACCOUNT}",
+# Words that say whose paying it is, how and to whom, in general: "money to someone", "bills", "online with your
+# card", "that you start yourself". No amount, no fee, no deposit, no "the", "this" or "our": a payment that someone
+# asks for has a name, an amount or a receiver.
+_OWN_WORD = (
+    r"(?:money|cash|someone|somebody|anyone|anybody|others?|another|person|people|friends?|family|shops?|stores?"
+    r"|merchants?|sellers?|bills?|goods|something|anything|online|yourself|you|your|own|by|with|from|out|of|to|at|in"
+    r"|for|a|an|any|or|and|that|who|are|is|have|one|the\s+(?:app|one)|mak(?:e|ing)|made|start(?:ed|ing)?|do(?:ing)?"
+    r"|authori[sz](?:e|ing)|approv(?:e|ing)|complet(?:e|ing)|want|going|goes|card|upi|apps?|bank(?:['’]s)?|banking"
+    r"|net|qr|code|scan|open|limit|above|(?<=your\s)account|(?<=own\s)account|(?<=bank\s)account)\b"
 )
+_FEW_WORDS = rf"(?:{_OWN_WORD}\s+){{0,7}}?"
+_AT_A_TIME = r"(?:when|while|if|at\s+the\s+(?:time|moment)(?:\s+(?:of|when|that))?)"
+_OWN_ACCOUNT = r"your\s+(?:(?:own|bank|savings)\s+){0,2}(?:account|a/c|card|wallet|balance)\b"
+_TO_PAY = (
+    rf"(?:(?:for|to|{_AT_A_TIME})\s+{_OWN_WAY}(?:{_PAYS}|{_PAYMENTS}|{_PAYMENT_ALONE})"
+    rf"|{_AT_A_TIME}\s+you(?:['’]re)?\s+{_FEW_WORDS}(?:{_PAYS}|{_PAYMENTS})"  # "when you scan a code to pay"
+    # Money that goes out: "when money leaves your account", "for money going out of your account".
+    rf"|(?:for|to|{_AT_A_TIME})\s+{_FEW_WORDS}(?:from|out\s+of|leav(?:es|ing))\s+{_OWN_ACCOUNT})"
+    rf"(?:\s+(?:{_OWN_WORD}|{_PAYS}|{_PAYMENTS}))*"  # "... bills or to send money to someone"
+)
+# A place of the customer's own: their own app, their bank's own app or website, an ATM, a shop's card machine.
+_OWN_APP = (
+    r"(?:the\s+(?:(?:pin|login|payment)\s+)?(?:screen|page)\s+of\s+)?"  # "the PIN screen of your own UPI app"
+    r"your\s+(?:own\s+)?(?:bank(?:['’]s)?\s+)?(?:(?:own|official)\s+)?"
+    r"(?:(?:upi|bank|banking|mobile|net|internet|payments?)\s+){0,2}(?:apps?|website|site|banking|login\s+page)\b"
+)
+_A_MACHINE = (
+    r"(?:(?:an?|any|the)\s+)?atms?(?:\s+machines?)?\b"
+    r"|(?:(?:a|any|the)\s+)?(?:(?:shop|store|merchant)(?:['’]s)?\s+)?(?:card|swipe|pos)\s+(?:machines?|terminals?)\b"
+    r"(?:\s+in\s+(?:a\s+)?(?:shops?|stores?)\b)?"
+)
+# "Only to log in to your own account", "only to open your own banking app".
+_OWN_LOG_IN = re.compile(
+    rf"(?:for|to|{_AT_A_TIME}\s+you)\s+(?:(?:log|sign)(?:ging|ing)?[\s-]?in(?:\s?to\s+(?:{_OWN_APP}|{_OWN_ACCOUNT}))?"
+    rf"|(?:open|unlock)(?:ing)?\s+{_OWN_APP})\s*",
+    re.I,
+)
+_AT = r"(?:on|in|at|inside)"
+_OWN_PLACE = rf"(?:{_OWN_APP}|{_A_MACHINE})"
+_THERE = rf"{_AT}\s+{_OWN_PLACE}(?:\s+(?:or|and)\s+(?:{_AT}\s+)?{_OWN_PLACE})*"
+_OWN_LIMIT = re.compile(rf"(?:{_THERE}(?:\s+{_TO_PAY})?|{_TO_PAY})\s*", re.I)
 # Ours, or money that comes to the customer: with one of these in it, the limit is not the customer's own paying.
 _OURS = _any_of(
     r"\b(?:refund|revers|reimburs|compensat|cashback|receiv|return|accept|collect|claim|credit(?!\s+card))\w*",
     r"\b(?:get(?:s|ting)?|back|we|us|our|me)\b",
-    rf"\bto\s+you\b|\b(?:to|into|in)\s+{_ACCOUNT}",
+    rf"\b(?:to|for)\s+you\b|\b(?:to|into|in)\s+{_ACCOUNT}",
 )
 _LIMIT_ENDS = re.compile(r"[,;.!?]|\b(?:not|never|nor|no)\b|n['’]t\b", re.I)
 # "Only" stands before the limit ("is only needed to", "is required only for") or after it ("for sending money only").
-_ONLY_BEFORE = re.compile(rf"\bonly\s+(?:(?:ever|{_NEEDED})\s+){{0,2}}$", re.I)
-_ONLY_AFTER = re.compile(r"(?:\s+\w+){0,3}?\s+only\s*", re.I)
+_ONLY_NEEDED = re.compile(rf"\bonly\s+{_NEEDED}$", re.I)
+_ONLY_FIRST = re.compile(r"\s*(only\s+)?", re.I)
+_ONLY_AFTER = re.compile(r"\s+only\s*$", re.I)
+_ONLY_BEFORE = re.compile(r"\bonly\s+(?:ever\s+)?$", re.I)  # "you only need your PIN to pay"
 # "... to send money, not to receive it": the same limit, said without "only".
 _NOT_TO_RECEIVE = re.compile(
     rf"[,;]?\s*(?:(?:and|but)\s+)?(?:not|never)\s+(?:for|to|{_AT_A_TIME})\s+(?:\w+\s+){{0,2}}?"
     r"(?:receiv|get|refund|credit|incoming|collect|accept)",
     re.I,
 )
+# What the customer does with a secret alone, so that a limit can make advice of it: "enter your PIN only to send
+# money", "you need your PIN only when you pay". A verb that hands it to someone never does: "share", "send", "tell
+# us", "read out", "we need".
+_ALONE = re.compile(r"enter(?:ing)?|typ(?:e|ing)|punch|put|fill\s+in|key\s+(?:\w+\s+){0,3}?in", re.I)
+_YOU_NEED = re.compile(
+    r"\byou(?:['’]ll)?\s+(?:(?:will|would|shall|may|might|only|ever|just|still|also)\s+){0,3}$", re.I
+)
+# The comma in "no PIN, OTP or password is needed" begins no new clause. It does in "no PIN, your OTP is needed".
+_A_LIST = re.compile(rf"({_SECRET_WORDS})\s*,\s+(?=(?:(?:and|or)\s+)?(?:{_SECRET_WORDS}|$))", re.I)
+_MORE_SECRETS = re.compile(
+    rf"(?:(?:\s*,|\s+(?:and|or))\s+(?:(?:your|the|any)\s+)?(?:\w+\s+)?{_SECRET_WORDS}){{0,3}}", re.I
+)  # "your PIN or OTP"
 # "when you type your PIN", "you enter your PIN to pay": what the customer does elsewhere, unless it is done for us.
 _AS_YOU_DO = _any_of(
     r"\b(?:if\s+you|(?:when|whenever|while|before|after)(?:\s+you)?)\s+(?:\w+\s+)?$",
@@ -630,34 +706,52 @@ def _asks_for_secret(text: str) -> bool:
         return True
     for m in _SECRET_NEEDED.finditer(text):
         before, after = _sentence_around(text, m.start(), m.end())
-        said = m.group() + after
-        if _NEGATION.search(before + m.group()) or _WHEN.search(before) or _WHO_SAYS.search(before):
+        # A negation or a condition counts in the clause of the secret: "do not worry, your OTP is required" and "if you
+        # want the refund today, your OTP is required" are requests. An earlier clause makes advice only if it is about
+        # the customer's own paying: "when you pay by UPI, your PIN is needed".
+        *earlier, clause = _NEW_CLAUSE.split(_A_LIST.sub(r"\1 ", before))
+        if _NEGATION.search(clause + m.group()) or _INTERJECTED.search(before) or _WHEN.search(clause):
             continue  # "no PIN is needed", "when your PIN is needed, enter it only in your own app"
-        if not (_ONLY_THERE.search(said) or _only_to_pay(said)):
-            return True  # not "is needed only at an ATM" or "only to send money, never to receive it"
+        if any(_OWN_LIMIT.fullmatch(c.strip()) and not _OURS.search(c) for c in earlier):
+            continue
+        if _others_say(text, m.start(), before):
+            continue
+        if _TO_NO_ONE.search(m.group() + after) or _own_limit(after, bool(_ONLY_NEEDED.search(m.group()))):
+            continue  # "is needed only at an ATM", "only to send money, never to receive it"
+        return True
     for m in _ASK.finditer(text):
-        before, after = _sentence_around(text, m.start(), m.end())
-        if stop := _ENDS_REACH.search(after):
-            after = after[: stop.start()]
-        asked = m.group() + after
+        before, rest = _sentence_around(text, m.start(), m.end())
+        stop = _ENDS_REACH.search(rest)
+        asked = m.group() + (rest[: stop.start()] if stop else rest)
         secret = _SECRET.search(asked)
+        named = _MORE_SECRETS.match(asked, secret.end()) if secret else _POINTS_BACK.match(asked)
         if secret is None:
             nothing_after = _NOTHING_AFTER.match(asked) and not (
-                _WE_WANT.match(asked) or _A_NOUN.search(before)
+                _WE_WANT.match(asked) or _A_NOUN.search(before) or _WHAT_FOR.search(before)
             )
-            if not (_POINTS_BACK.match(asked) or nothing_after) or not _names_a_secret(
-                text, m.start(), before
-            ):
+            if not (named or nothing_after) or not _names_a_secret(text, m.start(), before):
                 continue
-        if _NEGATION.search(
-            _NEW_CLAUSE.split(before)[-1] + (asked[: secret.start()] if secret else m.group())
-        ):
+        clause = _NEW_CLAUSE.split(before)[-1]
+        if _NEGATION.search(clause + (asked[: secret.start()] if secret else m.group())):
             continue  # "do not share your PIN or OTP", "send the reference but no PIN": advice, not a request
-        if _INTERJECTED.search(before) or _WARNS.search(before + asked):
+        if _INTERJECTED.search(before) or _WARNS.search(_IS_A_REASON.sub(" ", before + asked)):
             continue  # "anyone who asks you to share your PIN is a fraudster"
-        if _ONLY_THERE.search(asked) or _only_to_pay(asked):
+        if _TO_NO_ONE.search(asked):
+            continue
+        # "You need your OTP to get the refund" says the same as "your OTP is needed to get the refund". Not so "if you
+        # need your PIN changed".
+        you_need = (
+            m.group().lower() in ("need", "require") and _YOU_NEED.search(before) and not _WHEN.search(clause)
+        )
+        # What follows the secret in the whole sentence, also behind a "so" or a "but".
+        if (
+            (you_need or _ALONE.fullmatch(m.group()))
+            and named
+            and not _TO_US.search(asked[: named.end()])
+            and _own_limit((m.group() + rest)[named.end() :], bool(you_need or _ONLY_BEFORE.search(before)))
+        ):
             continue  # "enter it only in your own app", "enter your PIN only to send money"
-        if _AS_YOU_DO.search(before) and not _TO_US.search(asked):
+        if not (you_need and secret) and _AS_YOU_DO.search(before) and not _TO_US.search(asked):
             continue
         if not before.strip() and _THE_ACT.match(asked):
             continue
@@ -669,20 +763,36 @@ def _asks_for_secret(text: str) -> bool:
     return False
 
 
-def _only_to_pay(said: str) -> bool:
-    """Whether `said` limits the need for a secret to paying in general ("only to send money", "for payments only",
-    "to send money, not to receive it"), with nothing of ours in the limit ("only to send the refund to you")."""
-    for m in _TO_PAY.finditer(said):
-        rest = said[m.end() :]
-        stop = _LIMIT_ENDS.search(rest)
-        limit = rest[: stop.start()] if stop else rest
-        if _OURS.search(m.group() + limit):
-            continue
-        if _ONLY_BEFORE.search(said[: m.start()]) or _ONLY_AFTER.fullmatch(limit):
-            return True
-        if stop and _NOT_TO_RECEIVE.match(rest, stop.start()):
-            return True
-    return False
+def _own_limit(after: str, only: bool) -> bool:
+    """Whether what follows the need for a secret limits it to the customer's own paying or own place: "only to send
+    money", "for payments only", "only in your own app", and without "only" in "to send money, not to receive it".
+    The limit must come first and be made of nothing else, and what follows it in the sentence must not bring in
+    something of ours ("only in your own app, to approve the request we have sent") unless it denies it."""
+    first = _ONLY_FIRST.match(after)
+    stop = _LIMIT_ENDS.search(after, first.end())
+    if stop is None and len(after) >= _REACH:
+        return False  # the limit goes on beyond what is read
+    limit = after[first.end() : stop.start() if stop else len(after)]
+    last = _ONLY_AFTER.search(limit)
+    if last:
+        limit = limit[: last.start()]
+    if not _OWN_LOG_IN.fullmatch(limit) and (not _OWN_LIMIT.fullmatch(limit) or _OURS.search(limit)):
+        return False
+    then = after[stop.start() :] if stop else ""
+    if not (only or first.group(1) or last or _NOT_TO_RECEIVE.match(then)):
+        return False
+    return bool(_NEGATION.search(then)) or not (_OURS.search(then) or _TO_US.search(then))
+
+
+def _others_say(text: str, start: int, before: str) -> bool:
+    """Whether what stands at `start` is what others say, not we: `before` names them, or it begins with "they" and
+    the last sentence named fraudsters and nothing of ours."""
+    if _WHO_SAYS.search(before):
+        return True
+    if not _THEY_SAY.search(before):
+        return False
+    last, _ = _sentence_around(text, max(0, start - len(before) - 1), start)
+    return bool(_A_CROOK.search(last)) and not _US.search(last)
 
 
 def _names_a_secret(text: str, start: int, before: str) -> bool:

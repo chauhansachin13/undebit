@@ -57,6 +57,9 @@ def _mask_card(match: re.Match[str]) -> str:
 def mask_text(text: str) -> str:
     if not text:
         return text
+    # The parking below marks its places with NUL characters. A text that brings its own (only a model's could: the
+    # database stores none) would be read as such a mark, so they are taken out first.
+    text = text.replace("\x00", "")
     # Park quoted payment references so no pattern below can touch them, then put them back.
     parked: list[str] = []
 

@@ -97,6 +97,35 @@ def test_a_pack_that_pays_the_compensation_to_someone_else_is_refused(receiver):
     assert "always credits the customer who was debited" in message
 
 
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (
+            {"compensation_per_day_paise": 200_00},
+            "only 10000 is built in",
+        ),  # the replies would still say ₹100 a day
+        ({"timezone": "UTC"}, "only 'Asia/Kolkata' is built in"),
+        ({"currency": "USD"}, "only 'INR' is built in"),
+        ({"grace_days": 1}, "pack: 'grace_days' is not read"),
+        (
+            {"rule": {"compensate_to": "beneficiary"}},
+            "rule upi.p2p_not_credited: 'compensate_to' is not read",
+        ),
+        ({"match": {"channel": "app"}}, "rule upi.p2p_not_credited, match: 'channel' is not read"),
+    ],
+)
+def test_a_pack_that_says_what_the_code_does_not_do_is_refused(change, says):
+    # With ₹200 a day in the pack the engine paid ₹800 for four days, and the reply said "at ₹100 per day".
+    raw = yaml.safe_load(_pack_text("rbi_tat_2019"))
+    rule = next(r for r in raw["rules"] if r["id"] == "upi.p2p_not_credited")
+    rule.update(change.pop("rule", {}))
+    rule["match"].update(change.pop("match", {}))
+    raw.update(change)
+    with pytest.raises(ValueError) as refused:
+        _parse_pack(raw)
+    assert says in str(refused.value)
+
+
 @pytest.mark.parametrize(("rail", "flow", "extra", "rule_id", "tat"), ROWS)
 def test_each_row_deadline_and_compensation(rail, flow, extra, rule_id, tat):
     f = facts(rail=rail, flow=flow, **extra)

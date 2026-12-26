@@ -64,6 +64,10 @@ proposal and the actions that ran:
 - No link, no request for an OTP, PIN, password or card number, no amount written in words, no number written with
   look-alike letters (5O,OOO), no internal rule id.
 
+The payee's name is left out before amounts, dates, links and numbers are read, where it stands as a whole and as the
+payment spells it: a shop called "Amazon.in" or "Rs 99 Store" is not a link or an amount. So the name cannot state the
+refund amount either.
+
 Escalated and handed-off cases get a holding reply, so only its reference is checked. A missing reply is a finding. The
 report gives `replies with findings` (it should be 0) and the findings by code.
 

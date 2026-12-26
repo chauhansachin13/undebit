@@ -79,9 +79,12 @@ def least_amount(key: str, compensation_per_day_paise: int = 0) -> int:
     names = set(actions.split("+"))
     least = BAND_FLOOR.get(band, -1) + 1
     refund = ActionType.REVERSE_DEBIT.value in names
-    if ActionType.PAY_COMPENSATION.value in names:
-        return max(least, compensation_per_day_paise + int(refund), 1)
-    return max(least, 1) if refund else least
+    if ActionType.PAY_COMPENSATION.value not in names:
+        return max(least, 1) if refund else least
+    day = compensation_per_day_paise
+    if refund or day <= 0:
+        return max(least, day + int(refund), 1)
+    return max(-(-least // day) * day, day)  # compensation alone is a whole number of days
 
 
 def overdue_answers(

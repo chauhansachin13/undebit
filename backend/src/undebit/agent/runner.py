@@ -157,7 +157,7 @@ class CaseRunner:
             except Exception as exc:
                 if isinstance(exc, RunTakenOver) or not await self._still_mine(case.id, marker):
                     log.warning("run.taken_over", case_id=case.id)
-                    await self._clear_marker(case.id, marker)
+                    await self._leave(case.id, marker)
                     return {}
                 await self._note_failure(case, attempt, exc, final=attempt == attempts)
                 if attempt == attempts:
@@ -227,6 +227,21 @@ class CaseRunner:
         marker.at = now
         return True
 
+    async def _leave(self, case_id: str, marker: _Marker) -> None:
+        """This run stops because the case has gone on without it. If the case was paid, the run that paid may have been
+        one without a marker (it was taken for dead, woke up and paid) and may have died right after the payment. Then
+        the marker that this run is about to clear is the only thing by which the sweeper would find the case, so what
+        is left to do after a payment is done here, first. If that fails the marker stays, and the sweeper comes back."""
+        try:
+            async with self.deps.sessions() as s:
+                status = await s.scalar(select(Case.status).where(Case.id == case_id))
+            if status in CARRIED_OUT:
+                await settle_up(self.deps, case_id)
+        except Exception as exc:
+            log.warning("run.not_settled_up", case_id=case_id, error=str(exc)[:300])
+            return
+        await self._clear_marker(case_id, marker)
+
     async def _clear_marker(self, case_id: str, marker: _Marker) -> None:
         """The run is over. Does nothing if another run has set its own marker by now."""
         clear = (
@@ -256,7 +271,8 @@ class CaseRunner:
                 text=f"attempt {attempt}: {type(exc).__name__}: {str(exc)[:300]}",
                 data={"attempt": attempt, "final": final},
             )
-            if final:
+            paid = final and row.status in CARRIED_OUT
+            if final and not paid:
                 row.run_started_at = None  # with the hand-over, so that no restart takes the case up again
                 request = await strata.newest_request(s, case.id)
                 if request is not None and request.status == "CLAIMED":
@@ -288,6 +304,17 @@ class CaseRunner:
                 )
                 await tell_customer(s, row, holding_reply(row.reference), now)
             await s.commit()
+        if paid:
+            # The case is settled, and this run will not come back to it. What a payment still leaves to do (see _leave)
+            # is done before the marker goes; if it cannot be done now, the marker stays for the sweeper.
+            try:
+                await settle_up(self.deps, case.id)
+            except Exception as failed:
+                log.warning("run.not_settled_up", case_id=case.id, error=str(failed)[:300])
+            else:
+                async with self.deps.sessions() as s:
+                    await s.execute(update(Case).where(Case.id == case.id).values(run_started_at=None))
+                    await s.commit()
         if needs_person and self.deps.notify_approval:
             with contextlib.suppress(Exception):
                 await self.deps.notify_approval(
@@ -310,18 +337,22 @@ class CaseRunner:
     async def recover(self, case_id: str, seen: datetime | None) -> bool:
         """Re-drive a case whose run stopped half way (process restart, crash, a task cancelled at
         shutdown). `seen` is the run marker with which it was found. Every step is safe to run again: approvals are
-        reused and every money movement has an idempotency key. Returns True if it ran."""
+        reused and every money movement has an idempotency key. Returns True if there was a run
+        to finish."""
         async with self.lock(case_id):
             marker = await self._take_over(case_id, seen)
             if marker is None:
                 return False
             async with self.deps.sessions() as s:
                 case = await s.get(Case, case_id)
-            if case.status in CARRIED_OUT:
-                # Paid, and the run that paid is gone. What it still had to do is read from the database: the thread can
-                # be somewhere else by now (another run of the case wrote there last), and then nothing below does it.
-                await settle_up(self.deps, case_id)
             snap = await self.graph.aget_state({"configurable": {"thread_id": case_id}})
+            if case.status in CARRIED_OUT and case.reply is not None:
+                # Paid and told, and the run that paid is gone. All that can be left is read from the database (_leave). The
+                # thread is not followed: another run may have written there last, at a step that asks the model once
+                # more about a case that is over. (Without a reply an earlier release settled it: its thread still
+                # leads to the step that tells the customer.)
+                await self._leave(case_id, marker)
+                return bool(snap.tasks)
             pending = await self.pending_interrupt(case_id)
             if pending:
                 async with self.deps.sessions() as s:
@@ -421,7 +452,7 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
                 select(Proposal)
                 .where(Proposal.case_id == case_id)
                 # In the same moment: the agent's attempts in their order, then the policy's own fix, which replaces them.
-                .order_by(Proposal.created_at, Proposal.source, Proposal.attempt)
+                .order_by(Proposal.created_at, Proposal.source, Proposal.attempt, Proposal.id)
             )
         ).all()
         approvals = (

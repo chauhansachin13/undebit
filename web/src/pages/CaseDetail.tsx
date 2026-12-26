@@ -11,7 +11,8 @@ import StratumLabel from "../Stratum";
  * A proposal the guardrails stopped sends nothing, so only the model's wording is shown. Other rows without an
  * outgoing_reply were made before replies were written by code: their text is labelled as the agent's.
  * A proposal that carries out nothing (see handsOver) sends its reply whatever the person answers, so its heading
- * does not say "if you approve".
+ * does not say "if you approve". If such a row has only the agent's wording (it was made before replies were written by
+ * code), that wording is not what the customer gets: every answer sends the holding reply, and the heading says so.
  */
 export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolean }) {
   const byAgent = (p.source ?? "llm") === "llm";
@@ -27,14 +28,18 @@ export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolea
         : "Reply the customer gets if you approve"
       : "Reply prepared for this proposal, not sent";
   const writer = byCode ? "written by code" : "the agent's wording: model text, unverified";
+  const notSent = pending && handsOver(p) && !byCode && !p.reply_sent;
+  const heading = notSent
+    ? "Agent's wording, not sent: the customer is told that a colleague is reviewing the case (older record; model text, unverified)"
+    : `${what} (${writer})`;
   return (
     <>
       {reply && (
         <>
           <p className="muted" style={{ marginBottom: 4 }}>
-            {what} ({writer})
+            {heading}
           </p>
-          <div className={p.reply_sent || pending ? "reply" : "draft"}>{reply}</div>
+          <div className={(p.reply_sent || pending) && !notSent ? "reply" : "draft"}>{reply}</div>
         </>
       )}
       {byAgent && byCode && p.customer_message && (

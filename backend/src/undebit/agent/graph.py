@@ -1052,10 +1052,19 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         """Pay and record a decision, in the caller's transaction. Returns what was done, or {"ask": state update}
         when a person has to decide after all."""
         alone = state["decision"] == Decision.AUTO.value
-        if alone and proposal.decision != Decision.AUTO.value:
-            return {"ask": _ask(proposal.gate_reasons)}  # found by another run, which was about to pay it too
+        # The gate stopped this decision once already, and that is stored: a person decides, whatever the gate would
+        # say today. The run that stored it died before it asked, or another run of the case is about to pay it too.
+        stopped = alone and proposal.decision != Decision.AUTO.value
         _show_on_case(case, proposal)
         actions, txn_id = what_runs(proposal)["executable"], proposal.txn_id
+        if not actions:
+            # Nothing to carry out: a person takes the case. This release ends the approval of such a proposal one step
+            # earlier. A thread that the release before left at this step can still come here: there two runs shared
+            # one proposal row, and the thread of one could say "approved" about the escalation of the other.
+            note = "its proposal carries nothing out; a person takes the case"
+            await set_status(s, case, CaseStatus.ESCALATED, now, note=note)
+            await tell_customer(s, case, holding_reply(case.reference), now)
+            return {"actions": [], "outcome": "with_person"}
         money_names = {m.value for m in MONEY_ACTIONS}
         txn = await s.get(Transaction, txn_id, with_for_update=True) if txn_id else None
         if txn is not None:
@@ -1103,14 +1112,22 @@ def build_graph(deps: Deps, checkpointer: Any = None):
                 return {"ask": await _ask_again(s, case, proposal, txn, fresh, [reason], now)}
 
         if alone:
-            reasons = await _reasons_to_ask(s, state, proposal, actions, fresh, now)
-            if reasons and changed:
-                # The approver has to see what is owed today, not on the day of the decision.
-                return {"ask": await _ask_again(s, case, proposal, txn, fresh, reasons, now)}
+            reasons = (
+                list(proposal.gate_reasons)
+                if stopped
+                else await _reasons_to_ask(s, state, proposal, actions, fresh, now)
+            )
             if reasons:
+                # Stored on the proposal, so that no later run of the case carries it out alone, also if this one is cut
+                # off before it has asked.
                 proposal.decision = case.decision = Decision.HUMAN.value
                 proposal.gate_reasons = reasons
-                await add_event(s, case.id, "execution_stopped", "system", now, text="; ".join(reasons)[:500])
+                if changed:
+                    # The approver has to see what is owed today, not on the day of the decision.
+                    return {"ask": await _ask_again(s, case, proposal, txn, fresh, reasons, now)}
+                if not stopped:
+                    stop = "; ".join(reasons)[:500]
+                    await add_event(s, case.id, "execution_stopped", "system", now, text=stop)
                 return {"ask": _ask(reasons)}
         if changed:
             await add_event(
