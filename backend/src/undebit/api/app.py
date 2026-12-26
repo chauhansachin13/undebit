@@ -550,7 +550,7 @@ def create_app(
         eps, alpha, prior = settings.autonomy_epsilon, settings.autonomy_alpha, settings.certificate_prior()
         current, now = app.deps.agent_version, app.deps.now()
         async with app.sessions() as s:
-            rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc()))).all()
+            rows = (await s.scalars(select(Stratum).order_by(Stratum.n.desc(), Stratum.key))).all()
             waiting = await strata.waiting(s)
         out = []
         for r in rows:
