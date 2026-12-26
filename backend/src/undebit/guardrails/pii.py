@@ -29,6 +29,9 @@ _REFERENCE = re.compile(
     r"(?i)\b(?:utr|rrn|ref(?:erence)?(?:\s*no\.?)?|txn\s*id)\s*[:#\-]?\s*"
     r"([A-Z]{0,4}\d[\dA-Z]{3,21}(?:[ -]\d{4}){0,3})(?![\dA-Z])"
 )
+# Our own case references (cases.new_reference): never personal data, whatever their digits look like. One made before
+# references started with a letter can be fourteen digits around a hyphen.
+_CASE_REFERENCE = re.compile(r"(?<![A-Za-z0-9])UDB-\d{6}-[0-9A-Z]{8}(?![A-Za-z0-9])")
 
 
 def luhn_ok(digits: str) -> bool:
@@ -61,7 +64,8 @@ def mask_text(text: str) -> str:
         parked.append(m.group(0))
         return f"\x00{len(parked) - 1}\x00"
 
-    out = _REFERENCE.sub(park, text)
+    out = _CASE_REFERENCE.sub(park, text)
+    out = _REFERENCE.sub(park, out)
     out = _EMAIL.sub("[EMAIL]", out)
     out = _VPA.sub("[UPI-ID]", out)
     out = _AADHAAR_LABELLED.sub(lambda m: m.group(1) + "[AADHAAR]", out)

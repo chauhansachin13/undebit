@@ -1,22 +1,25 @@
 """Regression tests for the security review. Each test names the hole it keeps closed."""
 
-from datetime import timedelta
+import re
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
 
 from undebit import ledger
+from undebit.agent.messages import holding_reply
 from undebit.agent.runner import CaseNotWaiting
 from undebit.agent.tools import assess
 from undebit.api.app import create_app
 from undebit.autonomy.gate import GateInput, StratumState, decide
+from undebit.cases import new_reference
 from undebit.config import Settings
 from undebit.db.models import Customer
 from undebit.domain import IST, ActionType, Decision, TxnStatus
 from undebit.evals import scenarios
 from undebit.guardrails.actions import ProposalIn, ProposedAction, amounts_in, check_proposal
 from undebit.guardrails.injection import fence, screen
-from undebit.guardrails.pii import mask_text
+from undebit.guardrails.pii import luhn_ok, mask_text
 from undebit.policy import PolicyEngine, TxnFacts
 from undebit.postmortem.agent import guard_bash
 from undebit.rails.sim import SimRail, SimScript
@@ -41,6 +44,20 @@ from .test_e2e import NOW, intent_model, make  # noqa: F401
 def test_masking_covers_indian_formats_and_keeps_references(raw, gone, kept):
     out = mask_text(raw)
     assert gone not in out and kept in out, out
+
+
+def test_a_case_reference_is_never_taken_for_a_card_number():
+    """A reference used to be the date and eight characters, any of them a digit. With eight digits it is fourteen
+    digits around a hyphen, and one in ten of those passes the check for a card number: the customer was then sent
+    "Your reference number is UDB-[CARD ****2263]." An evaluation run met one. New references start with a letter after
+    the date, and the masking leaves every reference of ours alone, also the old ones."""
+    old = next(f"UDB-270115-{n}" for n in range(65842200, 65842300) if luhn_ok(f"270115{n}"))
+    text = holding_reply(old)
+    assert mask_text(text) == text and old in mask_text(f"About {old}: card 4111 1111 1111 1111.")
+    assert "[CARD ****1111]" in mask_text(f"About {old}: card 4111 1111 1111 1111.")
+    made = [new_reference(datetime(2027, 1, 15, 12, tzinfo=IST)) for _ in range(20_000)]
+    assert all(re.fullmatch(r"UDB-270115-[A-Z][A-Z2-9]{7}", r) for r in made) and len(set(made)) == len(made)
+    assert all(mask_text(holding_reply(r)) == holding_reply(r) for r in made)
 
 
 @pytest.mark.parametrize(

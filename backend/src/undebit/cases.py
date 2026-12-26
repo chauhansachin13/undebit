@@ -13,12 +13,16 @@ from undebit.db.models import Case, CaseEvent, Notification
 from undebit.domain import IST, CaseStatus
 from undebit.guardrails.pii import mask_any, mask_text
 
-_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
+_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"  # no O/I
+_ALPHABET = _LETTERS + "23456789"  # no 0/1
 
 
 def new_reference(at: datetime) -> str:
-    """Human-friendly ODR reference, e.g. UDB-261221-7F3K9QX2 (32^8 per day, so references cannot be guessed)."""
-    return f"UDB-{at.astimezone(IST):%y%m%d}-" + "".join(secrets.choice(_ALPHABET) for _ in range(8))
+    """Human-friendly ODR reference, e.g. UDB-261221-F73K9QX2 (24 x 32^7 per day, so references cannot be guessed).
+    The part after the date starts with a letter: eight digits there, right after the six of the date, read like a
+    card number, and the masking of personal data then rewrote one reference in some hundred thousand."""
+    rest = "".join(secrets.choice(_ALPHABET) for _ in range(7))
+    return f"UDB-{at.astimezone(IST):%y%m%d}-{secrets.choice(_LETTERS)}{rest}"
 
 
 async def create_case(
