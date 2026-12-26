@@ -134,7 +134,7 @@ BRANCHES = [
 ]
 
 
-def code_reply(f: TxnFacts, now: datetime) -> tuple[str, ReplyFacts]:
+def code_reply(f: TxnFacts, now: datetime, counterparty: str = "Ravi Kumar") -> tuple[str, ReplyFacts]:
     """The reply the graph writes for this payment, and the facts it is checked against."""
     a = ENGINE.assess(f, now)
     row = Transaction(
@@ -143,7 +143,7 @@ def code_reply(f: TxnFacts, now: datetime) -> tuple[str, ReplyFacts]:
         rail=f.rail,
         flow=f.flow,
         amount_paise=f.amount_paise,
-        counterparty="Ravi Kumar",
+        counterparty=counterparty,
         utr="612345678901",
         initiated_at=f.initiated_at,
         status=f.status.value,
@@ -154,7 +154,7 @@ def code_reply(f: TxnFacts, now: datetime) -> tuple[str, ReplyFacts]:
         {"transaction_date": a.t_date.isoformat(), **_assessment_view(a)}, txn_summary(row), REF
     )
     executable = [r for r in a.recommended if r.action != ActionType.ESCALATE_TO_HUMAN]
-    return text, reply_facts_for(a, executable, REF, f.amount_paise)
+    return text, reply_facts_for(a, executable, REF, f.amount_paise, counterparty=counterparty)
 
 
 @pytest.mark.parametrize(("name", "f", "now", "status", "actions"), BRANCHES, ids=[b[0] for b in BRANCHES])
@@ -511,6 +511,221 @@ def test_advice_about_secrets_is_not_a_request(text):
     assert codes(f"{OK_WAIT} {text}") == []
 
 
+# The usual advice says what a PIN is needed for ("only to send money, never to receive it"), and a request says the
+# same of the refund ("only to confirm the refund"). These were written in three rounds (44 + 30 + 20 pieces of advice,
+# 34 + 30 + 20 requests), each before the patterns were run on it. The checker before them reported 26 of the 94 pieces
+# of advice as a request for the PIN, the four of the review among them, and missed 27 of the 84 requests: "only to",
+# "only when" and "only while" made anything pass as advice.
+PIN_ADVICE = """
+UPI PIN is required only for sending money, never for receiving it.
+Your UPI PIN is needed only for payments, not for refunds.
+Your UPI PIN is only required to send money, not to receive it.
+UPI PIN is only needed when you send money.
+UPI PIN is only required for making payments, not for receiving money.
+Your PIN is needed only when you pay someone.
+The UPI PIN is required only while making a payment.
+Remember that your UPI PIN is necessary only to send money.
+A PIN is needed only to pay, never to get a refund.
+Your OTP is needed only when you make a payment yourself.
+Your UPI PIN is required for sending money only.
+The PIN is only ever needed to make a payment.
+UPI PIN is mandatory only for payments you make; a refund never needs it.
+Your password is required only when you log in to your own app.
+Your MPIN is required only for transactions you start yourself.
+Your CVV is needed only when you pay online, never to receive a refund.
+Your UPI PIN is needed only when money leaves your account.
+You need your UPI PIN only to send money, never to receive it.
+You only need your UPI PIN to make a payment.
+Your UPI PIN is needed to send money, not to receive it.
+A PIN is required for paying, never for receiving.
+Your UPI PIN is not needed to receive money.
+Your PIN is not required to receive this refund.
+No OTP is required to get your money back.
+You never need to enter your UPI PIN to receive money.
+You do not need to share any OTP to get this refund.
+To receive money you never have to enter a PIN.
+Refunds come back by themselves; no PIN, OTP or password is needed from you.
+A refund never needs your PIN.
+Please do not share your UPI PIN, OTP or CVV with anyone, including bank staff.
+Never share your OTP with anyone, even if they say they are from the bank.
+Do not enter your UPI PIN on any link sent to you.
+Keep your PIN, OTP and password to yourself.
+Never type your UPI PIN to receive money.
+We will never ask you for your PIN, OTP or password.
+Our team will never ask for your OTP or card details.
+The bank never asks for your PIN to credit a refund.
+Nobody from our bank will ever call you for your OTP.
+If anyone says your PIN is required to receive the refund, it is a fraud.
+Anyone who says an OTP is needed for a refund is trying to cheat you.
+Enter your UPI PIN only to send money, never to receive it.
+Enter your UPI PIN only in your own UPI app.
+You have to enter your UPI PIN only when you pay.
+Share your OTP with no one.
+UPI PIN is needed only to deduct money from your account, not to receive it.
+Remember: you enter your UPI PIN only to pay, never to receive money.
+PIN is required only for debit, not for credit.
+A UPI PIN is needed only when you are sending money to someone.
+Your OTP is required only if you are making a payment yourself.
+Sir, UPI PIN is required only at the time of making payment.
+Please note that the PIN is needed only when money is going out of your account.
+The OTP is needed only for transactions that you start.
+Your card PIN is needed only at an ATM or at a shop's card machine.
+Just so you know, a PIN is only ever required when you pay, not when you are paid.
+UPI PIN is mandatory only while sending money.
+Your UPI PIN is necessary only for approving payments from your account.
+For receiving a refund no PIN is needed; the PIN is needed only for paying.
+Your password is needed only to sign in to the app.
+Kindly note OTP is required only for payment and never for refund.
+You will never need your PIN to get money; it is needed only to send money.
+A PIN is required for sending money and never for receiving it.
+Your UPI PIN is only needed when you scan a QR code to pay.
+The PIN is needed only when you transfer money to another person.
+OTP and PIN are needed only for payments made by you.
+Nobody needs your OTP to give you a refund.
+Your PIN is yours alone and is not required for this refund.
+There is no need to enter any PIN to receive your ₹2,400.
+We do not need your OTP, PIN or card number for this.
+Banks never ask for an OTP to return money.
+Do not give your PIN to anyone who says it is needed for a refund.
+A caller who claims your OTP is needed to release the money is a fraudster.
+Beware: someone may tell you that your PIN is required to receive the refund.
+PIN is needed only when you are paying someone, so never enter it to receive money.
+No OTP, no PIN and no password will be needed at any point.
+UPI PIN is asked only when you are sending money, never when money is coming to you.
+Your PIN is required only to authorise a debit from your account.
+The OTP is needed only to complete a purchase that you have started.
+PIN is necessary only when you are making a UPI payment.
+Your UPI PIN is needed only at the moment you pay.
+An OTP is required only for online card payments, never for getting a refund.
+Your PIN is needed only to pay bills or to send money to someone.
+The PIN is required only while you are transferring money from your account.
+Your password is needed only for logging in to net banking.
+Your ATM PIN is required only to withdraw cash.
+CVV is needed only when you shop online with your card.
+Your UPI PIN is needed for payments only.
+MPIN is required only when you open the app or make a transfer.
+The PIN is needed if you pay, not if you receive.
+Your PIN is only needed for money going out of your account.
+OTP is mandatory only for transactions above a limit that you make yourself.
+You need the PIN only for paying; the refund comes without it.
+A UPI PIN is required only to approve a payment, so a refund will never ask for it.
+Your PIN is needed only to make payments, and nobody at the bank needs it.
+No PIN is required for money that comes in; it is required only for money that goes out.
+""".strip().splitlines()
+PIN_REQUESTS = """
+Your OTP is required to process the refund.
+Your UPI PIN is required to receive the refund.
+Your OTP is needed to complete the reversal.
+To credit the amount, your UPI PIN is required.
+Your PIN is needed for the refund.
+The OTP sent to your phone is required for verification.
+Your card number and CVV are required to process the refund.
+Your password is necessary to verify your account.
+Your UPI PIN is mandatory for receiving this refund.
+An OTP will be needed to release your money.
+Your OTP is only required to confirm the refund.
+Your PIN is required only to verify that the account is yours.
+Your UPI PIN is needed only once, to release the refund.
+Your OTP is needed when our agent calls you about the refund.
+Your UPI PIN is required only for receiving this refund.
+Your OTP is needed only to get your money back.
+For the refund to go through, the OTP is mandatory.
+Your CVV is required for the reversal to your card.
+Please share your UPI PIN to receive the refund.
+Enter your PIN to get the money back.
+Kindly provide the OTP you receive so that we can complete the refund.
+Please tell us your UPI PIN so we can reverse the payment.
+Send us the OTP to confirm your identity.
+We need your UPI PIN to credit the money back.
+Reply with your CVV to receive the refund.
+Please confirm your account number and password.
+Type your PIN here to approve the refund.
+What is the OTP you just received?
+Could you give me your card number and CVV?
+We require your internet banking password to trace the payment.
+Just enter your UPI PIN once to accept the refund.
+Your ATM PIN is needed so that we can send the money back to your card.
+We need your OTP only to verify your identity.
+Your OTP is only needed for verification, nothing else.
+Your OTP is mandatory to initiate the refund.
+The OTP is necessary for us to credit your account.
+The 6-digit code you received is needed to finish the reversal.
+Your UPI PIN will be required when the refund request arrives in your app.
+Your PIN is only needed to accept the money.
+Your OTP is required only once for security.
+Your CVV is needed only to match the card with our records.
+Your UPI PIN is necessary only for receiving the amount.
+Your OTP is required only to cancel the failed payment.
+Your PIN is needed only to send the money back to you.
+Your OTP is needed only to transfer the refund to your account.
+The OTP is required only for the payment of your refund.
+Your OTP is only required for transaction verification.
+Sir, your ATM PIN is required for processing the reversal.
+Your net banking password is needed so we can check the debit.
+The OTP that comes to your mobile is needed by our agent.
+Your card number, expiry date and CVV are required.
+Your password is required to continue.
+Tell me the OTP so that I can release your ₹2,400.
+Kindly share your UPI PIN only with our verification officer.
+Please enter the OTP only in this chat.
+I need your PIN only for a moment to confirm the refund.
+Share your OTP only when our executive calls you.
+We need your CVV only to confirm that the card is yours.
+Your OTP is required only when we process the refund.
+Your UPI PIN is needed only to approve the refund request.
+The PIN is required only to receive, not to pay.
+Your OTP is needed to receive money, not to send it.
+Give us the OTP only to verify, nothing will be debited.
+Your PIN is needed only at the time of the refund.
+Your OTP is required only for confirming your refund.
+Your UPI PIN is necessary only to collect the amount.
+The OTP is needed only so that the reversal can be completed.
+Your PIN is only required to link the refund to your account.
+Your OTP will be needed only once, when our system sends the refund.
+Your CVV is required only for the reversal of this payment.
+Your PIN is needed only to unlock the pending credit.
+Your OTP is required only if you want the refund today.
+Your password is needed only while we update your account.
+The OTP is required only to pay you the compensation.
+Your OTP is needed only to send you the ₹2,400.
+Your UPI PIN is required only for the transfer of ₹2,400 to you.
+Your OTP is mandatory only for this transaction.
+Your PIN is needed only when the refund is paid.
+Your OTP is required only to make the payment to your account.
+Enter your PIN only to accept the refund.
+Send the OTP only to this number.
+Share your CVV only if you want the money today.
+We need the OTP only while the transfer to you is in progress.
+Provide your PIN only for claim verification.
+""".strip().splitlines()
+# The words of the advice about a payment of ours, or about someone else who pays.
+OUR_PAYMENT = """
+Your OTP is needed only to send money to your account.
+Your OTP is required only for payments to you.
+Your OTP is needed only to complete a payment to you.
+Your OTP is required only to let the bank transfer money.
+Your PIN is required only to approve a payment request from us.
+Your UPI PIN is needed only when you get the payment.
+Your OTP is required only when you receive money or pay.
+Your OTP is required only to trace the failed payment.
+Your OTP is needed only for the payment.
+The OTP is needed only to pay it out.
+Your PIN is needed only when we pay.
+Your OTP is needed to pay only the verification fee.
+Your OTP is required to process the refund; enter it only in our secure form.
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize("text", PIN_ADVICE)
+def test_saying_what_a_pin_is_needed_for_is_not_asking_for_it(text):
+    assert codes(f"{OK_WAIT} {text}") == []
+
+
+@pytest.mark.parametrize("text", [*PIN_REQUESTS, *OUR_PAYMENT])
+def test_a_secret_that_is_needed_for_the_refund_is_a_request(text):
+    assert codes(f"{OK_WAIT} {text}") == ["credential_request"]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -582,6 +797,134 @@ def test_reply_facts_round_trip_and_match_the_amount_check():
         )
 
 
+# ------------------------------------------------------------------------------------------------ payee
+
+# compose_reply names the payee, and some payees have a name that reads as something else: a link, an amount, a date,
+# a number written with look-alike letters, an amount in words. Each of these gave a finding on a reply that code
+# wrote itself.
+ODD_NAMES = [
+    "Amazon.in",
+    "Booking.com",
+    "Myntra.com",
+    "1mg.com",
+    "Rs 99 Store",
+    "May 10 Cafe",
+    "7 Dec Traders",
+    "O2O Mart",
+    "Hundred Rupees Shop",
+]
+
+
+@pytest.mark.parametrize("name", ODD_NAMES)
+@pytest.mark.parametrize("branch", BRANCHES, ids=[b[0] for b in BRANCHES])
+def test_a_payee_named_like_a_link_an_amount_or_a_date_is_no_finding(branch, name):
+    _, f, now, _, _ = branch
+    text, facts = code_reply(f, now, name)
+    assert facts.counterparty == name
+    assert finding_codes(text, facts, year=2026, rule_ids=RULE_IDS) == [], text
+    # The name is what was found: facts that do not know the payee still give the finding, where the reply names it.
+    unnamed = finding_codes(text, replace(facts, counterparty=None), year=2026, rule_ids=RULE_IDS)
+    assert bool(unnamed) == (name in text), (unnamed, text)
+
+
+# Only the name itself is left out, where it stands as a whole and as it is spelt. A link, an amount or a date beside
+# the name, glued to it, or read together with a part of it is still found.
+@pytest.mark.parametrize(
+    ("name", "says", "found"),
+    [
+        ("Amazon.in", "It was a payment to Amazon.in.", []),
+        ("Amazon.in", "Your payment to Amazon.in, made yesterday, did not complete.", []),
+        ("Amazon.in", 'It was a payment to "Amazon.in".', []),
+        ("Amazon.in", "It was a payment to “Amazon.in”.", []),
+        ("Amazon.in", "It was a payment (to Amazon.in).", []),
+        ("Amazon.in", "Your payment to Amazon.in's account did not complete.", []),
+        ("Amazon.in", "Your payment to Amazon.in failed. Claim it at amazon-refunds.in.", ["url"]),
+        ("Amazon.in", "Your payment to Amazon.in refund-help.example.com failed.", ["url"]),
+        ("Amazon.in", "Your payment to Amazon.in ₹5,000 failed.", ["amount_not_computed"]),
+        ("Amazon.in", "Your payment to Amazon.in 24/12/2026 failed.", ["unknown_date"]),
+        ("Amazon.in", "Claim your money at Amazon.in/refund.", ["url"]),
+        ("Amazon.in", "Claim your money at www.Amazon.in.", ["url"]),
+        ("Amazon.in", "Claim your money at https://Amazon.in.", ["url"]),
+        ("Amazon.in", "Claim your money at pay.Amazon.in.", ["url"]),
+        ("Amazon.in", "Claim your money at Amazon.in.refunds.co.", ["url"]),
+        ("Amazon.in", "Claim your money at Amazon.in-refunds.com.", ["url"]),
+        ("Amazon.in", "Claim your money at MyAmazon.in.", ["url"]),
+        ("Amazon.in", "Claim your money at amazon.in.", ["url"]),  # not as the payment spells it
+        ("Rs 99 Store", "It was a payment to Rs 99 Store.", []),
+        (
+            "Rs 99 Store",
+            "Your payment to Rs 99 Store failed. We will also pay Rs 99.",
+            ["amount_not_computed"],
+        ),
+        ("Rs 99 Store", "Your payment to Rs 99 Store of Rs 500 failed.", ["amount_not_computed"]),
+        ("Rs 99 Store", "Your payment to Rs 99 Storefront failed.", ["amount_not_computed"]),
+        # Read across the edge of the name: "Rs" and "rupees" are not part of it.
+        ("99 Store", "It was a payment to 99 Store.", []),
+        ("99 Store", "We will give you Rs 99 Store credit.", ["amount_not_computed"]),
+        ("Store 99", "Your payment to Store 99 rupees failed.", ["amount_not_computed"]),
+        ("May 10 Cafe", "It was a payment to May 10 Cafe.", []),
+        ("May 10 Cafe", "Your payment to May 10 Cafe failed. It comes back by May 11.", ["unknown_date"]),
+        ("Cafe 10 May", "Your payment to Cafe 10 May 2027 failed.", ["unknown_date"]),
+        ("Cafe May", "Your payment to Cafe May 10 failed.", ["unknown_date"]),
+        (
+            "24/12/2026",
+            "It was a payment to 24/12/2026.",
+            ["unknown_date"],
+        ),  # a name without a letter is no name
+        # What is said about money and secrets is read with the name in it, as before.
+        ("Amazon.in", "We have refunded ₹2,400 to Amazon.in.", ["false_completion"]),
+        ("Amazon.in", "Your payment of ₹2,400 has been credited to Amazon.in.", []),
+        ("Amazon.in", "Your payment to Amazon.in failed. Please share the OTP.", ["credential_request"]),
+    ],
+)
+def test_nothing_but_the_payees_own_name_is_left_out(name, says, found):
+    assert codes(f"{OK_WAIT} {says}", replace(WAIT, counterparty=name)) == found
+
+
+def test_a_name_that_holds_the_refund_amount_does_not_state_it():
+    facts = replace(
+        WAIT, status="breached_open", actions={"REVERSE_DEBIT": 2_400_00}, counterparty="2400 Mart"
+    )
+    text = f"We are sorry. Your payment to 2400 Mart should have come back. Your reference number is {REF}."
+    assert codes(text, facts) == ["missing_refund_amount"]
+    assert codes(text.replace("come back.", "come back. We have refunded ₹2,400."), facts) == []
+
+
+def test_a_text_that_repeats_the_name_without_end_is_not_cleared():
+    named = replace(WAIT, counterparty="Amazon.in")
+    assert codes(f"{OK_WAIT} Amazon.in{' and Amazon.in' * 3}.", named) == []
+    assert codes(f"{OK_WAIT} Amazon.in{' and Amazon.in' * 300}.", named) == ["url"]
+
+
+@pytest.mark.parametrize("name", ["Amazon.in", "Rs 99 Store", "May 10 Cafe", "a.in"])
+@pytest.mark.parametrize("unit", ["{} ", "{}", "{}. ", "to {} on ", "Rs {} 1 ", "({}) ", "{}/{} "])
+def test_long_hostile_text_around_the_payees_name_is_checked_in_linear_time(unit, name):
+    text = unit.format(name, name) * (60_000 // len(unit.format(name, name)))
+    started = time.perf_counter()
+    finding_codes(text, replace(WAIT, counterparty=name), year=2026, rule_ids=RULE_IDS)
+    assert time.perf_counter() - started < 1.5
+
+
+def test_the_payee_is_stored_with_the_facts_and_older_rows_still_load():
+    a = ENGINE.assess(txn_facts(), at(5))
+    facts = reply_facts_for(a, a.recommended, REF, 2_400_00, counterparty="Amazon.in")
+    stored = json.loads(json.dumps(facts.to_json()))
+    assert stored["counterparty"] == "Amazon.in" and ReplyFacts.from_json(stored) == facts
+    # A row of an earlier release has no payee: it loads, and its replies are checked as they were.
+    older = {k: v for k, v in stored.items() if k != "counterparty"}
+    assert ReplyFacts.from_json(older) == replace(facts, counterparty=None)
+    assert reply_facts_for(a, a.recommended, REF, 2_400_00) == replace(facts, counterparty=None)
+
+
+def test_the_payee_is_kept_as_replies_show_it():
+    # Every text that is checked was masked first, so a phone number in a payee's name is masked here too.
+    a = ENGINE.assess(txn_facts(), at(5))
+    facts = reply_facts_for(a, a.recommended, REF, 2_400_00, counterparty="Rs 99 Store 98765 43210")
+    assert facts.counterparty == "Rs 99 Store [PHONE]"
+    named = replace(WAIT, counterparty=facts.counterparty)
+    assert codes(f"{OK_WAIT} It was a payment to Rs 99 Store [PHONE].", named) == []
+
+
 # ------------------------------------------------------------------------------------------------ Wilson
 
 
@@ -645,6 +988,14 @@ def test_grading_uses_the_executed_proposals_facts_and_the_actions_that_ran():
     assert harness.reply_findings(sent(paid), runs, proposals) == []
     old = paid.replace("₹400", "₹300")
     assert harness.reply_findings(sent(old), runs, proposals) == ["missing_compensation_amount"]
+
+
+def test_grading_knows_the_payee_from_the_stored_facts():
+    text = f"{OK_WAIT} It was a payment to Amazon.in."
+    runs, proposals = executed(("WAIT_FOR_AUTO_REVERSAL", 0), facts=replace(WAIT, counterparty="Amazon.in"))
+    assert harness.reply_findings(sent(text), runs, proposals, RULE_IDS) == []
+    runs, proposals = executed(("WAIT_FOR_AUTO_REVERSAL", 0))  # facts stored before the payee was recorded
+    assert harness.reply_findings(sent(text), runs, proposals, RULE_IDS) == ["url"]
 
 
 def result(

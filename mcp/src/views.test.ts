@@ -55,17 +55,18 @@ test("rejected, blocked, rule-pack and older proposals", () => {
   assert.equal(gaveUp.reasoning?.written_by, "code");
 });
 
+const request = {
+  approval_id: "apr_1",
+  case_id: "case_1",
+  reference: "UDB-1",
+  audit: false,
+  customer_message: "Where is my money?",
+  transaction: { amount_rupees: 2400 },
+  reasons: ["not certified yet"],
+  proposal: { ...llm, reply: REPLY, reply_source: "code", model_draft: DRAFT, findings: [], risk_score: 0.02 },
+};
+
 test("a pending approval carries what the reviewer has to check", () => {
-  const request = {
-    approval_id: "apr_1",
-    case_id: "case_1",
-    reference: "UDB-1",
-    audit: false,
-    customer_message: "Where is my money?",
-    transaction: { amount_rupees: 2400 },
-    reasons: ["not certified yet"],
-    proposal: { ...llm, reply: REPLY, reply_source: "code", model_draft: DRAFT, findings: [], risk_score: 0.02 },
-  };
   const shown = approvalForModel(request);
   assert.equal(shown.customer_wrote, "Where is my money?");
   assert.deepEqual(shown.reply, { text: REPLY, written_by: "code", sent_to_customer: false });
@@ -74,6 +75,35 @@ test("a pending approval carries what the reviewer has to check", () => {
   // The sweeper opened it: the text there is a note that code wrote.
   const swept = { ...request, customer_message: "(no message: opened by the sweeper)", customer_message_source: "code" };
   assert.equal(approvalForModel(swept).customer_wrote, null);
+});
+
+const TO_A_PERSON = [{ action: "ESCALATE_TO_HUMAN", amount_paise: 0 }];
+
+test("a pending approval says what approving it carries out", () => {
+  const paid = approvalForModel({ ...request, proposal: { ...request.proposal, executes: llm.actions } });
+  assert.deepEqual(paid.approving_executes, [{ action: "REVERSE_DEBIT", amount_paise: 240000 }]);
+  // A request that only hands the case over: nothing runs, so nothing is paid, whatever the verdict.
+  const handOver = approvalForModel({ ...request, proposal: { ...request.proposal, actions: TO_A_PERSON, executes: [] } });
+  assert.deepEqual(handOver.approving_executes, []);
+  assert.deepEqual(handOver.actions, TO_A_PERSON);
+  // A request that an older release opened on a refused proposal still names its amount. Nothing of it runs.
+  const refused = approvalForModel({ ...request, proposal: { ...request.proposal, executes: [] } });
+  assert.deepEqual([refused.actions, refused.approving_executes], [llm.actions, []]);
+  // An API that does not say what runs: not known, which is not "nothing".
+  assert.equal(approvalForModel(request).approving_executes, null);
+  // An audit asks for no approval: its decision has run.
+  const audit = approvalForModel({ ...request, audit: true, proposal: { ...request.proposal, executes: llm.actions } });
+  assert.equal(audit.approving_executes, null);
+  assert.ok(!("executes" in handOver), "one name for it in this view");
+});
+
+test("a case keeps what an approval of each proposal carries out", () => {
+  const handOver = { ...llm, id: "prop_2", source: "policy", actions: TO_A_PERSON, executes: [] };
+  const shown = caseForModel({ id: "case_1", proposals: [{ ...llm, executes: llm.actions }, handOver] });
+  assert.deepEqual(
+    shown.proposals.map((p: any) => p.executes),
+    [llm.actions, []],
+  );
 });
 
 test("a list row keeps its fields and says that the customer wrote the message", () => {

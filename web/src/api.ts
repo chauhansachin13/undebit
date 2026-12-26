@@ -51,6 +51,8 @@ export interface ProposalView {
   /** "llm": the agent's proposal; "policy": the rule pack's own fix, written by code. */
   source?: string;
   actions: Action[];
+  /** What an approval of this proposal carries out (absent on answers of an older API). See handsOver. */
+  executes?: Action[];
   /** The agent's own wording for "llm" proposals (model text, never sent); the code's text for "policy" ones. */
   customer_message: string | null;
   /** The reply the customer gets if this proposal runs, written by code (absent on rows made before it existed). */
@@ -127,6 +129,8 @@ export interface ApprovalPayload {
   transaction: TxnSummary | null;
   proposal: {
     actions: Action[];
+    /** What an approval carries out (absent on answers of an older API). See handsOver. */
+    executes?: Action[];
     /** The reply the customer gets if this is approved (for an audit: the reply that was sent). */
     reply: string | null;
     /** "code": written by code from the executed facts; "model": a row made before replies were (unverified). */
@@ -250,6 +254,16 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const post = <T>(path: string, body: unknown) => api<T>(path, { method: "POST", body: JSON.stringify(body) });
+
+/**
+ * Whether approving this proposal carries out nothing: the agent asked for a person, or its proposal was refused and
+ * the rule pack has no fix. Nothing is paid then and a person takes the case, whatever is clicked. False where the
+ * API does not say what an approval carries out, so that an older answer is shown as it always was.
+ */
+export function handsOver(p: { executes?: Action[] | null } | null | undefined): boolean {
+  const runs = p?.executes;
+  return Array.isArray(runs) && runs.length === 0;
+}
 
 /** A case answer without the payment (the decision endpoint used to leave it out) keeps the payment already shown. */
 export function keepTransaction(next: CaseDetail, prev: CaseDetail | null): CaseDetail {

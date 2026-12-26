@@ -1,8 +1,9 @@
 # Public sandbox on Azure
 
 The live demo runs on one small Azure virtual machine with Docker Compose. It is a **sandbox**: customers,
-payments and the clock are simulated, the model is the scripted stand-in (it plants mistakes in 3% of
-proposals so the checks have something to catch), anyone can use it, and it resets every night at 03:30 IST.
+payments and the clock are simulated, the model is the scripted stand-in (for 3% of cases it draws a planted
+mistake, which takes effect only when its kind fits the case, so the checks have something to catch), anyone
+can use it, and it resets every night at 03:30 IST.
 For a production layout (managed PostgreSQL, Redis, several API tasks behind a load balancer, secrets in a
 vault) see the AWS Terraform in `infra/terraform/aws`.
 
@@ -21,13 +22,14 @@ Internet ── 443 ──▶ Caddy (HTTPS certificate, console files) ──▶
 runs every 5 minutes rather than every minute: that leaves the burstable vCPU idle enough to earn back its
 CPU credits.
 
-**Caddy:** every path that looks like the API's (`/v1...`, `/health...`, `/docs...`, `/openapi...`, `/redoc...`)
-goes to the API, so a wrong one (`/healthz`, `/health/`) gets the API's 404, never the console with a 200. An
-uptime check should ask for exactly `/health` and look for `"ok": true`. Request bodies over 64 KB are refused
-with 413 before they reach the API. API responses are compressed, except the live event stream (`/v1/stream`).
-Console files under `/assets/` have a content hash in their names: they are cached for a year, and a missing
-one is a 404, not the console page. `index.html` is sent with `Cache-Control: no-cache`, so a browser picks up
-a new console at once. HTTP/3 is off, because only TCP 443 is open.
+**Caddy:** every path that looks like the API's (`/v1...`, `/health...`, `/docs...`, `/openapi...`,
+`/redoc...`) goes to the API, so a wrong one (`/healthz`, `/health/`) gets the API's 404, never the console
+with a 200. An uptime check should ask for exactly `/health` and look for `"ok":true`, written without a
+space, as the API sends it. Request bodies over 64 KB are refused with 413 before they reach the API. API
+responses are compressed, except the live event stream (`/v1/stream`). Console files under `/assets/` have a
+content hash in their names: they are cached for a year, and a missing one is a 404, not the console page.
+`index.html` is sent with `Cache-Control: no-cache`, so a browser picks up a new console at once. HTTP/3 is
+off, because only TCP 443 is open.
 
 **Sandbox mode** (`UNDEBIT_SANDBOX=true`; the numbers are settings in `backend/src/undebit/config.py`): the
 customer endpoint needs no channel token, and every visitor (by client address, as Caddy reports it) gets a
@@ -59,15 +61,26 @@ prints a warning, and `deploy.sh status` warns while the rule (`ssh-seed`) is st
 ## Commands
 
 ```bash
-infra/azure/deploy.sh create          # resource group, network, VM; the first boot builds the images
-infra/azure/deploy.sh seed undebit_eval_final   # required next: copies the models and the reset point in
-infra/azure/deploy.sh seed "https://..."        # or: the VM downloads a dump as the reset point
-infra/azure/deploy.sh status          # VM state, /health, and a warning if seed's SSH rule is still open
-infra/azure/deploy.sh update          # move the VM to main: fresh base images, rebuild, check, restart
+infra/azure/deploy.sh create
+infra/azure/deploy.sh seed undebit_eval_final
+infra/azure/deploy.sh seed "https://..."
+infra/azure/deploy.sh status
+infra/azure/deploy.sh update
 infra/azure/deploy.sh logs
-infra/azure/deploy.sh reset           # reset the sandbox now (it also resets every night)
-infra/azure/deploy.sh destroy         # deletes the resource group; read "Taking it down" first
+infra/azure/deploy.sh reset
+infra/azure/deploy.sh destroy
 ```
+
+Run them one at a time, from the top folder of the repository:
+
+- `create` makes the resource group, the network and the VM. The first boot builds the images.
+- `seed` with the name of a local database is required next: it copies the models and the reset point in.
+- `seed` with an `https://` address makes the VM download a dump as the reset point instead.
+- `status` shows the VM state and `/health`, and warns if the SSH rule that `seed` opened is still there.
+- `update` moves the VM to main: fresh base images, rebuild, check, restart.
+- `logs` lists the containers and the last lines of their logs.
+- `reset` resets the sandbox now (it also resets every night).
+- `destroy` deletes the resource group. Read "Taking it down" first.
 
 Settings can be changed with environment variables: `UNDEBIT_AZ_RG` (default `undebit-rg`),
 `UNDEBIT_AZ_LOCATION` (`indiasouthcentral`), `UNDEBIT_AZ_VM` (`undebit-vm`), `UNDEBIT_AZ_SIZE`

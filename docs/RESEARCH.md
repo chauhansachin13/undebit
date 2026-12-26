@@ -75,10 +75,11 @@ Phase A, commit ffa38f4 (measurement only):
   A missing reply is a finding. The report adds replies with findings, drafts with findings with a 95% Wilson interval,
   and how many flagged drafts a person approved. The oracle is unchanged, so correctness stays comparable.
 - `backend/src/undebit/llm/scripted.py`, `config.py`, `cli.py`, `llm/providers.py`: `--reply-chaos R`
-  (`UNDEBIT_REPLY_CHAOS_RATE`) makes the scripted model plant a wording mistake in the first proposal of a share R of
+  (`UNDEBIT_REPLY_CHAOS_RATE`) makes the scripted model draw a wording mistake for the first proposal of a share R of
   cases: a refund promised on a case that waits, the deadline two days late, a phishing link, or no reference. Each one
   passes the guardrails, so it reaches the gate and the approver. It draws from its own random stream, so the actions,
-  the other planted mistakes and every run without it stay the same.
+  the other planted mistakes and every run without it stay the same. A drawn mistake that does not fit the case changes
+  nothing.
 
 Phase B (this section's second commit):
 
@@ -102,7 +103,7 @@ Phase B (this section's second commit):
 - Unchanged: hand-offs and failure messages (already code text), the policy's fix (already code), and the reply
   written again at execution when the compensation grew.
 
-After three independent reviews of all five upgrades:
+After four independent reviews of all five upgrades:
 
 - Every text says who wrote it and whether the customer got it, in Slack, the console, the API and the MCP tools. Once a
   request is decided, the card shows what the customer was really told (`customer_got`), which after a rejection is not
@@ -116,6 +117,11 @@ After three independent reviews of all five upgrades:
 - The checker reads text that a customer can influence, on the thread that runs every other case. A message that repeated
   the case reference a thousand times kept it busy for about a minute; the same text now takes a few milliseconds, and
   a test holds its running time linear in the length of the text.
+- The fourth review found two kinds of harmless text that the checker reported. Usual safety advice ("your UPI PIN is
+  needed only to send money, never to receive it") counted as a request for the PIN; it is now told apart from a request
+  by what the secret is said to be needed for. And a payee whose name reads like a web address, an amount or a date
+  (Amazon.in, Rs 99 Store) gave a finding in a reply that only named it; the name is now taken from the payment and left
+  out before the checks. `reports/reply-bench.md` comes out the same before and after both changes.
 
 ### How it was measured
 

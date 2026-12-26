@@ -68,6 +68,15 @@ def _parse_pack(raw: dict[str, Any]) -> RulePack:
     rules = []
     for r in raw["rules"]:
         match = r["match"]
+        # A pack that names another receiver would be read and then ignored: the sender would still be paid,
+        # and told so. Refusing it here says so before any case runs.
+        receiver = r.get("compensation_to", "remitter")
+        if receiver != "remitter":
+            raise ValueError(
+                f"rule {r['id']}: compensation_to is {receiver!r}, but only 'remitter' can be paid. "
+                "The ledger always credits the customer who was debited (ledger.pay_compensation); "
+                "paying anyone else needs a change to the code, not only to the pack."
+            )
         rules.append(
             Rule(
                 id=r["id"],
@@ -78,7 +87,7 @@ def _parse_pack(raw: dict[str, Any]) -> RulePack:
                 remedy=r["remedy"],
                 compensation_text=r.get("compensation", ""),
                 tat_days=int(r.get("tat_days", 0)),
-                compensation_to=r.get("compensation_to", "remitter"),
+                compensation_to=receiver,
                 credit_push=bool(r.get("credit_push", False)),
                 applies_when_successful=bool(r.get("applies_when_successful", False)),
                 mandate_revoked=match.get("mandate_revoked"),

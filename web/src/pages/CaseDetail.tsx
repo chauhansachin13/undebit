@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, keepTransaction, post, type CaseDetail as Detail, type ProposalView } from "../api";
+import { api, handsOver, keepTransaction, post, type CaseDetail as Detail, type ProposalView } from "../api";
 import { actionName, rupees, statusName, statusTone, when } from "../format";
 import { EVENT_KINDS, reloadOn } from "../live";
 import StratumLabel from "../Stratum";
@@ -10,6 +10,8 @@ import StratumLabel from "../Stratum";
  * by code from the facts that run; the model's wording and reasoning are shown as unverified text and are never sent.
  * A proposal the guardrails stopped sends nothing, so only the model's wording is shown. Other rows without an
  * outgoing_reply were made before replies were written by code: their text is labelled as the agent's.
+ * A proposal that carries out nothing (see handsOver) sends its reply whatever the person answers, so its heading
+ * does not say "if you approve".
  */
 export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolean }) {
   const byAgent = (p.source ?? "llm") === "llm";
@@ -20,7 +22,9 @@ export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolea
   const what = p.reply_sent
     ? "Reply the customer got"
     : pending
-      ? "Reply the customer gets if you approve"
+      ? handsOver(p)
+        ? "Reply the customer gets"
+        : "Reply the customer gets if you approve"
       : "Reply prepared for this proposal, not sent";
   const writer = byCode ? "written by code" : "the agent's wording: model text, unverified";
   return (
@@ -62,6 +66,43 @@ export function ProposalReply({ p, pending }: { p: ProposalView; pending: boolea
   );
 }
 
+type Verdict = "approve" | "reject" | "take_over";
+
+/**
+ * What the toast says after a decision, read from the case that the answer brought back. An approval is carried out
+ * only if there was something to carry out and the facts still stood: a request that hands the case over pays
+ * nothing, and when the facts changed after the request was made, a person is asked again.
+ */
+export function decisionToast(verdict: Verdict, after: Detail): string {
+  if (verdict !== "approve") return verdict === "reject" ? "Rejected" : "You own this case now";
+  if (after.status === "RESOLVED" || after.status === "WAITING_ON_RAIL") return "Approved and executed";
+  if (after.status === "ESCALATED") return "Approved. Nothing was paid: a person has the case now";
+  const askedAgain = after.status === "AWAITING_APPROVAL" && after.approvals.some((a) => a.status === "PENDING" && !a.audit);
+  return askedAgain ? "Approved, but not executed: the facts changed and a person is asked again" : "Approved";
+}
+
+const TOAST_MS = 4000; // long enough to read the longest of them
+
+/** What the guardrails found in the proposals that they stopped (nothing: no heading either). */
+function Stopped({ heading, proposals }: { heading: string; proposals: ProposalView[] }) {
+  const found = proposals.flatMap((p) =>
+    p.findings.filter((f) => f.severity === "block").map((f, i) => ({ key: `${p.id}-${i}`, message: f.message })),
+  );
+  if (found.length === 0) return null;
+  return (
+    <>
+      <p style={{ marginBottom: 4 }}>{heading}</p>
+      <ul className="list">
+        {found.map((f) => (
+          <li key={f.key} className="finding">
+            {f.message}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 export default function CaseDetail() {
   const { id } = useParams();
   const [c, setCase] = useState<Detail | null>(null);
@@ -88,7 +129,7 @@ export default function CaseDetail() {
     return reloadOn(EVENT_KINDS, load, { caseId: id, waitMs: 300 });
   }, [id, load]);
 
-  async function decide(verdict: "approve" | "reject" | "take_over") {
+  async function decide(verdict: Verdict, approvalId: string) {
     if (verdict === "reject" && note.trim().length < 10) {
       setError("Please write what is wrong (at least 10 characters) before rejecting.");
       return;
@@ -99,12 +140,12 @@ export default function CaseDetail() {
         verdict,
         by: reviewer,
         note: note || null,
-        approval_id: pending?.id ?? null, // the request on screen; a newer one is not decided by this click
+        approval_id: approvalId, // the request on screen; a newer one is not decided by this click
       });
       setCase((prev) => keepTransaction(d, prev)); // the answer may come without the payment
       setNote("");
-      setToast(verdict === "approve" ? "Approved and executed" : verdict === "reject" ? "Rejected" : "You own this case now");
-      window.setTimeout(() => setToast(null), 2500);
+      setToast(decisionToast(verdict, d));
+      window.setTimeout(() => setToast(null), TOAST_MS);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -125,11 +166,29 @@ export default function CaseDetail() {
   }
 
   if (!c) return <div className="page">{error ? <div className="banner bad">{error}</div> : <p className="muted">Loading…</p>}</div>;
+  return <CaseView c={c} error={error} note={note} busy={busy} toast={toast} onNote={setNote} onDecide={decide} onAudit={audit} />;
+}
 
+interface ViewProps {
+  c: Detail;
+  error: string | null;
+  note: string;
+  busy: boolean;
+  toast: string | null;
+  onNote: (text: string) => void;
+  /** A click on one of the three buttons, with the request that was on screen. */
+  onDecide: (verdict: Verdict, approvalId: string) => void;
+  onAudit: (approvalId: string, correct: boolean) => void;
+}
+
+/** The page of a loaded case. It keeps no state of its own, so a test can render it from a case as the API returns it. */
+export function CaseView({ c, error, note, busy, toast, onNote, onDecide, onAudit }: ViewProps) {
   const pending = c.approvals.find((a) => a.status === "PENDING" && !a.audit);
   const pendingAudit = c.approvals.find((a) => a.status === "PENDING" && a.audit);
   // The one a person has to decide on, else the newest.
   const last = c.proposals.find((p) => p.id === (pending ?? pendingAudit)?.proposal_id) ?? c.proposals[c.proposals.length - 1];
+  // The request on screen carries out nothing: every button then ends the same way, and the page says so.
+  const handOver = pending != null && last?.id === pending.proposal_id && handsOver(last);
 
   return (
     <div className="page">
@@ -174,7 +233,7 @@ export default function CaseDetail() {
           {last && (
             <div className="card">
               <h2>
-                {last.source === "policy" ? "The rule pack's own fix" : "Agent's proposal"}{" "}
+                {last.source !== "policy" ? "Agent's proposal" : handsOver(last) ? "The rule pack has no fix" : "The rule pack's own fix"}{" "}
                 {last.source !== "policy" && c.proposals.length > 1 && <span className="muted">(attempt {last.attempt})</span>}
               </h2>
               <table>
@@ -188,21 +247,12 @@ export default function CaseDetail() {
                 </tbody>
               </table>
               <ProposalReply p={last} pending={pending?.proposal_id === last.id} />
-              {c.proposals.some((p) => p.findings.some((f) => f.severity === "block")) && (
-                <>
-                  <p style={{ marginBottom: 4 }}>Guardrails stopped earlier attempts:</p>
-                  <ul className="list">
-                    {c.proposals.flatMap((p) => p.findings.filter((f) => f.severity === "block").map((f, i) => (
-                      <li key={`${p.id}-${i}`} className="finding">
-                        {f.message}
-                      </li>
-                    )))}
-                  </ul>
-                </>
-              )}
+              <Stopped heading="Guardrails stopped this proposal:" proposals={[last]} />
+              <Stopped heading="Guardrails stopped earlier attempts:" proposals={c.proposals.filter((p) => p.id !== last.id)} />
               {last.gate_reasons.length > 0 && (
                 <>
-                  <p style={{ marginBottom: 4 }}>Why a person decides:</p>
+                  {/* The gate gives its reasons for every decision, also for letting the agent act alone. */}
+                  <p style={{ marginBottom: 4 }}>{last.decision === "AUTO" ? "Why the agent decided alone:" : "Why a person decides:"}</p>
                   <ul className="list">
                     {last.gate_reasons.map((r) => (
                       <li key={r}>{r}</li>
@@ -218,26 +268,31 @@ export default function CaseDetail() {
             <div className="card" style={{ borderColor: "#f0c36d" }}>
               <h2>{pending ? "Your decision" : "Audit this autonomous decision"}</h2>
               <label htmlFor="note">Note (required to reject)</label>
-              <textarea id="note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="What you checked, or what is wrong" />
+              <textarea id="note" value={note} onChange={(e) => onNote(e.target.value)} placeholder="What you checked, or what is wrong" />
+              {handOver && (
+                <p className="muted" style={{ margin: "10px 0 0" }}>
+                  Nothing is paid whichever button you choose: the case goes to a person.
+                </p>
+              )}
               <div className="row" style={{ marginTop: 10 }}>
                 {pending ? (
                   <>
-                    <button className="primary" disabled={busy} onClick={() => decide("approve")}>
-                      Approve and execute
+                    <button className="primary" disabled={busy} onClick={() => onDecide("approve", pending.id)}>
+                      {handOver ? "Approve" : "Approve and execute"}
                     </button>
-                    <button className="danger" disabled={busy} onClick={() => decide("reject")}>
+                    <button className="danger" disabled={busy} onClick={() => onDecide("reject", pending.id)}>
                       Reject
                     </button>
-                    <button disabled={busy} onClick={() => decide("take_over")}>
+                    <button disabled={busy} onClick={() => onDecide("take_over", pending.id)}>
                       Take over
                     </button>
                   </>
                 ) : (
                   <>
-                    <button className="primary" disabled={busy} onClick={() => audit(pendingAudit!.id, true)}>
+                    <button className="primary" disabled={busy} onClick={() => onAudit(pendingAudit!.id, true)}>
                       Correct
                     </button>
-                    <button className="danger" disabled={busy} onClick={() => audit(pendingAudit!.id, false)}>
+                    <button className="danger" disabled={busy} onClick={() => onAudit(pendingAudit!.id, false)}>
                       Wrong
                     </button>
                   </>

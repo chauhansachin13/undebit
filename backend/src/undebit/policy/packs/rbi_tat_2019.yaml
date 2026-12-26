@@ -2,10 +2,11 @@
 #
 # Source: Reserve Bank of India circular RBI/2019-20/67, DPSS.CO.PD No.629/02.01.014/2019-20,
 # 20 September 2019, effective 15 October 2019. Annex transcribed row by row from
-# https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0 (checked 2026-12-21; the page is
-# listed under RBI Master Directions and was last updated 2026-12-19).
+# https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=11693&Mode=0 (checked 2026-12-21 and again
+# 2026-12-26; the page is listed under RBI Master Directions and was last updated 2026-12-19).
 #
-# Quoted text is the circular's wording. Everything under `engine:` is how Undebit applies it.
+# Quoted text is the circular's wording. `interpretations`, and the fields `match`, `tat_days`,
+# `compensation_to` and `credit_push` of each rule, are how Undebit applies it.
 
 pack: rbi_tat_2019
 title: Harmonisation of Turn Around Time (TAT) and customer compensation for failed transactions using authorised Payment Systems
@@ -28,10 +29,14 @@ interpretations:
   - id: credit_push_compensation_to_remitter
     text: >-
       For credit-push transfers (UPI P2P, IMPS, card-to-card, NACH credit) the annex rows do not say who
-      receives the Rs 100 per day. General instruction 1 links the penalty to the beneficiary when a credit
-      is delayed and to the originator when the reversal is delayed. Undebit resolves the remitter's
-      complaint about a delayed reversal, so it credits the remitter. Change `compensation_to` per rule
-      if your reading differs.
+      receives the Rs 100 per day. General instruction 1 says that when such a transfer has debited the
+      originator and the beneficiary is not credited within the prescribed time, the penalty is paid to
+      the beneficiary. It names the originator only when the originator's bank starts a transaction late.
+      The annex rows ask for the transfer to be reversed by the deadline, and Undebit resolves the
+      remitter's complaint about a delayed reversal, so it credits the remitter. This is Undebit's
+      reading, and a bank must check it against its own. The ledger always credits the customer who was
+      debited, so a rule whose `compensation_to` is not `remitter` is refused when the pack is read:
+      another reading needs a change to the code, not only to the pack.
   - id: within_tat_waits_for_rail
     text: >-
       Inside the TAT the rail is expected to reverse on its own, so Undebit tells the customer the

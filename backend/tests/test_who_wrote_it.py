@@ -177,8 +177,12 @@ async def test_an_answer_about_a_refused_proposal_is_no_evidence_about_the_agent
     deps.llm = refund_on(sc, "again")
     case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
     async with db() as s:
-        refused = (await s.scalars(select(Proposal))).all()
-    assert refused and not any(p.guardrail_ok for p in refused)
+        stored = (await s.scalars(select(Proposal))).all()
+    refused = [p for p in stored if p.source == "llm"]
+    assert len(refused) == 2 and not any(p.guardrail_ok for p in refused)
+    # What the person is asked about is the hand-over, which is code's and has no stratum.
+    (asked,) = [p for p in stored if p.source == "policy"]
+    assert asked.actions == [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}] and asked.stratum is None
     await runner.resume(case.id, verdict=verdict, by="ops")
     async with db() as s:
         assert (await s.scalars(select(Label))).all() == (await s.scalars(select(Stratum))).all() == []

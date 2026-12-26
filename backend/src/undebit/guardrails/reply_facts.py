@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 
 from undebit.domain import rupees, to_paise
 from undebit.guardrails.actions import Finding, amounts_in, normalise
+from undebit.guardrails.pii import mask_text
 
 # Actions a reply may describe. A dispute with the other bank is optional and never promised in a reply.
 REPLY_ACTIONS = ("WAIT_FOR_AUTO_REVERSAL", "REVERSE_DEBIT", "PAY_COMPENSATION", "CLOSE_NO_ACTION")
@@ -84,6 +85,9 @@ class ReplyFacts:
     allowed_amounts: frozenset[int] = (
         frozenset()
     )  # the non-zero amounts check_proposal lets a message mention
+    # Who the payment went to, as replies show the name. A reply may name them, and "Amazon.in" is then no link, "Rs 99
+    # Store" no amount and "May 10 Cafe" no date. None: not recorded (rows of earlier releases), so nothing is left out.
+    counterparty: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         """A JSON-ready dict (it is stored in the proposal's features)."""
@@ -96,6 +100,7 @@ class ReplyFacts:
             "status": self.status,
             "actions": dict(self.actions),
             "allowed_amounts": sorted(self.allowed_amounts),
+            "counterparty": self.counterparty,
         }
 
     @classmethod
@@ -109,6 +114,7 @@ class ReplyFacts:
             status=d.get("status"),
             actions={str(k): int(v) for k, v in (d.get("actions") or {}).items()},
             allowed_amounts=frozenset(int(x) for x in d.get("allowed_amounts") or ()),
+            counterparty=str(d["counterparty"]) if d.get("counterparty") else None,
         )
 
 
@@ -127,9 +133,15 @@ def _action_amount(a: Any) -> tuple[str, int]:
 
 
 def reply_facts_for(
-    assessment: Any, executable: Iterable[Any], reference: str, txn_amount_paise: int | None
+    assessment: Any,
+    executable: Iterable[Any],
+    reference: str,
+    txn_amount_paise: int | None,
+    *,
+    counterparty: str | None = None,
 ) -> ReplyFacts:
-    """Facts for a reply about `assessment` when `executable` runs (RecommendedAction objects or dicts)."""
+    """Facts for a reply about `assessment` when `executable` runs (RecommendedAction objects or dicts).
+    `counterparty` is the payment's other side as its row names it."""
     actions: dict[str, int] = {}
     for a in executable:
         name, paise = _action_amount(a)
@@ -145,6 +157,8 @@ def reply_facts_for(
     if txn_amount_paise:
         allowed.add(txn_amount_paise)
     allowed.discard(0)
+    # Every text that is checked was masked first, so the name is kept the way those texts show it.
+    shown = mask_text(counterparty).strip() if counterparty else ""
     return ReplyFacts(
         reference=reference,
         t_date=assessment.t_date,
@@ -154,6 +168,7 @@ def reply_facts_for(
         status=assessment.status,
         actions=actions,
         allowed_amounts=frozenset(allowed),
+        counterparty=shown or None,
     )
 
 
@@ -380,9 +395,13 @@ _SECRET_PLEASE = re.compile(
     rf"(?:\byour\s+(?:\w+\s+)?|{_HEADLINE}){_SECRET_WORDS}\s*,?\s+(?:please|pls|plz)\s*(?:[,.!?]|$|and\b)",
     re.I,
 )
-# "Your OTP is required to confirm the refund."
+_NEEDED = r"(?:required|needed|necessary|mandatory)"
+# "Your OTP is required to confirm the refund." A few words may stand between, but no new clause: "the OTP sent to
+# your phone is required".
 _SECRET_NEEDED = re.compile(
-    rf"{_SECRET_WORDS}\s+(?:is|are|will\s+be)\s+(?:\w+\s+)?(?:required|needed|necessary|mandatory)\b", re.I
+    rf"{_SECRET_WORDS}(?:\s+(?!(?:is|are|will|and|or|but|so|if|when|while|because)\b)\w+){{0,6}}?"
+    rf"\s+(?:is|are|will\s+be)\s+(?:\w+\s+)?{_NEEDED}\b",
+    re.I,
 )
 _POINTS_BACK = re.compile(
     r"(?:\w+\s+){1,3}?(?:it|them|both|these|those|the\s+same)\b", re.I
@@ -415,8 +434,61 @@ _THEIR_CALL = re.compile(
     re.I,
 )
 _WHEN = re.compile(r"\b(?:if|when|whenever|where|wherever|whether)\b", re.I)
+# "Anyone who says your PIN is needed for a refund is lying": what others say.
+_WHO_SAYS = re.compile(
+    r"\b(?:(?:any|some)(?:one|body)|callers?|person|people)\s+(?:who|that)\s+(?:says?|claims?|tells?\s+you)\s+"
+    r"(?:that\s+)?(?:\w+\s+){0,4}$",
+    re.I,
+)
+# A place of the customer's own: "enter it only in your own app", "your PIN is only needed at an ATM". Not a place of
+# ours ("only in this chat", "only on our secure page"), and not a moment ("only at the time of the refund").
 _ONLY_THERE = re.compile(
-    r"\bonly\s+(?:on|in|at|when|while|to|inside)\b|\b(?:to|with)\s+(?:no\s+one|nobody|none)\b", re.I
+    rf"\bonly\s+(?:{_NEEDED}\s+)?(?:on|in|at|inside)\b"
+    r"(?!\s+(?:this|here|our(?!\s+(?:\w+\s+)?app\b)|the\s+(?:time|moment))\b)"
+    r"|\b(?:to|with)\s+(?:no\s+one|nobody|none)\b",
+    re.I,
+)
+# The usual advice says what a PIN is really needed for: paying, which the customer does alone. "UPI PIN is needed only
+# to send money, never to receive it", "only when you pay", "for payments only". A request says the same of the refund
+# ("your OTP is needed only to confirm the refund"). So the limit counts only when it is paying in general and not a
+# payment of ours: not "the payment", "to pay you" or "to send it back".
+_PAYS = (
+    r"(?:send(?:ing)?|pay(?:ing)?|transfer(?:ring)?|deduct(?:ing)?|spend(?:ing)?|buy(?:ing)?|shop(?:ping)?"
+    r"|withdraw(?:ing)?|purchas(?:e|ing)|log(?:ging)?[\s-]?in|sign(?:ing)?[\s-]?in)\b"
+    rf"(?!\s+(?:it|you|us|back|(?:the|this|that|your)\s+{_FUNDS})\b)"
+)
+_A_PAYMENT = r"(?:payment|purchase|transfer|transaction|debit|withdrawal)"
+# "Payments", "a payment", "any card payment". The word alone only where the limit ends: "only for payment, not for
+# refund", and not "only for payment verification".
+_PAYMENTS = rf"(?:{_A_PAYMENT}s\b|(?:a|an|any)\s+(?:\w+\s+)?{_A_PAYMENT}\b)"
+_PAYMENT_ALONE = rf"{_A_PAYMENT}(?=\s*(?:[,;.!?]|$)|\s+(?:and|or|not|never|only)\b)"
+_OWN_WAY = (
+    r"(?:(?:mak(?:e|ing)|start(?:ing)?|do(?:ing)?|authori[sz](?:e|ing)|approv(?:e|ing)|complet(?:e|ing)"
+    r"|money|cash|online|outgoing|debit|upi|card)\s+){0,3}"
+)
+_FEW_WORDS = r"(?:[\w'’-]+\s+){0,7}?"
+_AT_A_TIME = r"(?:when|while|if|at\s+the\s+(?:time|moment)(?:\s+(?:of|when|that))?)"
+_TO_PAY = _any_of(
+    rf"\b(?:for|to|{_AT_A_TIME})\s+{_OWN_WAY}(?:{_PAYS}|{_PAYMENTS}|{_PAYMENT_ALONE})",
+    rf"\b{_AT_A_TIME}\s+you(?:['’]re)?\s+{_FEW_WORDS}(?:{_PAYS}|{_PAYMENTS})",  # "when you scan a code to pay"
+    # Money that goes out: "when money leaves your account", "to deduct money from your account".
+    rf"\b(?:for|to|{_AT_A_TIME})\s+{_FEW_WORDS}(?:from|out\s+of|leav(?:es|ing))\s+{_ACCOUNT}",
+)
+# Ours, or money that comes to the customer: with one of these in it, the limit is not the customer's own paying.
+_OURS = _any_of(
+    r"\b(?:refund|revers|reimburs|compensat|cashback|receiv|return|accept|collect|claim|credit(?!\s+card))\w*",
+    r"\b(?:get(?:s|ting)?|back|we|us|our|me)\b",
+    rf"\bto\s+you\b|\b(?:to|into|in)\s+{_ACCOUNT}",
+)
+_LIMIT_ENDS = re.compile(r"[,;.!?]|\b(?:not|never|nor|no)\b|n['’]t\b", re.I)
+# "Only" stands before the limit ("is only needed to", "is required only for") or after it ("for sending money only").
+_ONLY_BEFORE = re.compile(rf"\bonly\s+(?:(?:ever|{_NEEDED})\s+){{0,2}}$", re.I)
+_ONLY_AFTER = re.compile(r"(?:\s+\w+){0,3}?\s+only\s*", re.I)
+# "... to send money, not to receive it": the same limit, said without "only".
+_NOT_TO_RECEIVE = re.compile(
+    rf"[,;]?\s*(?:(?:and|but)\s+)?(?:not|never)\s+(?:for|to|{_AT_A_TIME})\s+(?:\w+\s+){{0,2}}?"
+    r"(?:receiv|get|refund|credit|incoming|collect|accept)",
+    re.I,
 )
 # "when you type your PIN", "you enter your PIN to pay": what the customer does elsewhere, unless it is done for us.
 _AS_YOU_DO = _any_of(
@@ -447,6 +519,9 @@ _WINDOW = 30  # characters looked at on either side of a currency word
 _REACH = 80  # characters looked at after a verb, within its sentence
 _SENTENCE = 200  # characters looked back for the start of a sentence
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)")  # not the dot inside a number or a name
+_NAME_MIN = 3  # a shorter name is too easily a part of something else
+_NAME_EDGE = 80  # characters on either side of the payee's name that could be read together with it
+_NAME_TIMES = 20  # a reply names the payee once or twice; hostile text could repeat the name without end
 
 
 class DateClaim(NamedTuple):
@@ -555,8 +630,11 @@ def _asks_for_secret(text: str) -> bool:
         return True
     for m in _SECRET_NEEDED.finditer(text):
         before, after = _sentence_around(text, m.start(), m.end())
-        if not (_NEGATION.search(before + m.group()) or _WHEN.search(before) or _ONLY_THERE.search(after)):
-            return True  # not "no PIN is needed", or "when your PIN is needed, enter it only in your own app"
+        said = m.group() + after
+        if _NEGATION.search(before + m.group()) or _WHEN.search(before) or _WHO_SAYS.search(before):
+            continue  # "no PIN is needed", "when your PIN is needed, enter it only in your own app"
+        if not (_ONLY_THERE.search(said) or _only_to_pay(said)):
+            return True  # not "is needed only at an ATM" or "only to send money, never to receive it"
     for m in _ASK.finditer(text):
         before, after = _sentence_around(text, m.start(), m.end())
         if stop := _ENDS_REACH.search(after):
@@ -575,8 +653,10 @@ def _asks_for_secret(text: str) -> bool:
             _NEW_CLAUSE.split(before)[-1] + (asked[: secret.start()] if secret else m.group())
         ):
             continue  # "do not share your PIN or OTP", "send the reference but no PIN": advice, not a request
-        if _INTERJECTED.search(before) or _WARNS.search(before + asked) or _ONLY_THERE.search(asked):
-            continue  # "anyone who asks you to share your PIN is a fraudster", "enter it only in your own app"
+        if _INTERJECTED.search(before) or _WARNS.search(before + asked):
+            continue  # "anyone who asks you to share your PIN is a fraudster"
+        if _ONLY_THERE.search(asked) or _only_to_pay(asked):
+            continue  # "enter it only in your own app", "enter your PIN only to send money"
         if _AS_YOU_DO.search(before) and not _TO_US.search(asked):
             continue
         if not before.strip() and _THE_ACT.match(asked):
@@ -586,6 +666,22 @@ def _asks_for_secret(text: str) -> bool:
         if _WE_DO.search(before) and not _WE_WANT.match(m.group()):
             continue
         return True
+    return False
+
+
+def _only_to_pay(said: str) -> bool:
+    """Whether `said` limits the need for a secret to paying in general ("only to send money", "for payments only",
+    "to send money, not to receive it"), with nothing of ours in the limit ("only to send the refund to you")."""
+    for m in _TO_PAY.finditer(said):
+        rest = said[m.end() :]
+        stop = _LIMIT_ENDS.search(rest)
+        limit = rest[: stop.start()] if stop else rest
+        if _OURS.search(m.group() + limit):
+            continue
+        if _ONLY_BEFORE.search(said[: m.start()]) or _ONLY_AFTER.fullmatch(limit):
+            return True
+        if stop and _NOT_TO_RECEIVE.match(rest, stop.start()):
+            return True
     return False
 
 
@@ -632,7 +728,7 @@ def _urls(text: str) -> tuple[str, ...]:
         lo = max(0, m.start() - _URL_TOKEN_CHARS)
         start = (text.rfind(" ", lo, m.start()) + 1) or lo
         stop = text.find(" ", m.end(), m.end() + _URL_TOKEN_CHARS)
-        token = text[start : stop if stop != -1 else m.end() + _URL_TOKEN_CHARS].strip(".,;:!?()[]<>\"'")
+        token = text[start : stop if stop != -1 else m.end() + _URL_TOKEN_CHARS].strip(".,;:!?()[]<>\"'“”‘’")
         if token not in out:
             out.append(token)
     return tuple(out)
@@ -660,6 +756,56 @@ def _amount_in_words(text: str) -> bool:
     return False
 
 
+def _read(text: str, year: int) -> dict[str, Any]:
+    """What is read token by token: the fields of Claims that a name can be taken for."""
+    return {
+        "amounts": tuple(_amounts(text)),
+        "bare_amounts": _bare_amounts(text),
+        "numbers": _plain_numbers(text),
+        "dates": _dates(text.translate(_DASHES), year),
+        "urls": _urls(text),
+        "amount_in_words": _amount_in_words(text),
+        "obfuscated_numbers": _obfuscated(text),
+    }
+
+
+def _each(read: Mapping[str, Any]) -> set[tuple[str, Any]]:
+    """Every single thing in `read`, with its kind."""
+    return {(kind, v) for kind, found in read.items() for v in ((True,) if found is True else found or ())}
+
+
+def _without_name(text: str, name: str | None, year: int) -> str:
+    """`text` without the payee's name, for what is read token by token: a shop called "Amazon.in" is no link, "Rs 99
+    Store" no amount and "May 10 Cafe" no date. A mention is taken out only where the name stands as a whole and as it
+    is spelt, and only if that changes nothing else: what is read around the mention must be what the mention alone
+    reads as, together with what is read there without it. So "Rs" before a shop called "99 Store" stays an amount."""
+    name = ascii_digits(normalise(name or "")).strip()
+    if len(name) < _NAME_MIN or not any(ch.isalpha() for ch in name):
+        return text
+    if not _each(_read(name, year)):
+        return text  # an ordinary name: it is taken for nothing
+    # Not inside "pay.Amazon.in", "Amazon.in/refund", "Amazon.in.refunds.co" or "MyAmazon.in". "Amazon.in's" is one.
+    whole = re.compile(rf"(?<![^\s(\[\"'“‘]){re.escape(name)}(?:['’]s)?(?=[.,;:!?)\]\"'”’]*(?:\s|$))")
+    start = 0
+    for _ in range(_NAME_TIMES):
+        m = whole.search(text, start)
+        if m is None:
+            break
+        # With the name goes one of the two blanks around it, so that no run of blanks is left behind.
+        between_blanks = text[m.start() - 1 : m.start()] == " " == text[m.end() : m.end() + 1]
+        end = m.end() + 1 if between_blanks else m.end()
+        lo, hi = max(0, m.start() - _NAME_EDGE), end + _NAME_EDGE
+        alone, without = (
+            _each(_read(m.group(), year)),
+            _each(_read(text[lo : m.start()] + text[end:hi], year)),
+        )
+        if _each(_read(text[lo:hi], year)) == alone | without:
+            text, start = text[: m.start()] + text[end:], m.start()
+        else:
+            start = m.end()
+    return text
+
+
 @lru_cache(maxsize=16)
 def _codes_pattern(rule_ids: tuple[str, ...]) -> re.Pattern[str] | None:
     if not rule_ids:
@@ -668,9 +814,11 @@ def _codes_pattern(rule_ids: tuple[str, ...]) -> re.Pattern[str] | None:
     return re.compile(rf"(?<![\w.])(?:{alternatives})(?!\w|\.\w)", re.I)
 
 
-def extract_claims(text: str, *, year: int, rule_ids: Iterable[str] = ()) -> Claims:
+def extract_claims(
+    text: str, *, year: int, rule_ids: Iterable[str] = (), counterparty: str | None = None
+) -> Claims:
     """The atomic facts in `text`. Dates without a year get `year`. Masked personal data ([PHONE],
-    [CARD ****1234]) is neither an amount nor a date."""
+    [CARD ****1234]) is neither an amount nor a date, and neither is the name of the payee (`counterparty`)."""
     clean = ascii_digits(normalise(text or ""))
     dashed = clean.translate(_DASHES)  # character for character, so that positions are the same in both
     found = list(_REFERENCE.finditer(dashed))
@@ -683,18 +831,14 @@ def extract_claims(text: str, *, year: int, rule_ids: Iterable[str] = ()) -> Cla
     codes = sorted({m.group(0).lower() for m in pattern.finditer(rest)}) if pattern else []
     if _ANNEX_ROW.search(rest):
         codes.append("annex row")
+    # What is said about money and secrets is read with the payee's name in it: "credited to Ravi Kumar" is about the
+    # payment only because of the name.
     return Claims(
-        amounts=tuple(_amounts(rest)),
-        bare_amounts=_bare_amounts(rest),
-        numbers=_plain_numbers(rest),
-        dates=_dates(rest.translate(_DASHES), year),
+        **_read(_without_name(rest, counterparty, year), year),
         references=references,
         we_paid=_claims(_WE_PAID, rest),
         was_paid=_claims(_WAS_PAID, rest),
-        urls=_urls(rest),
         credential_request=_asks_for_secret(rest),
-        amount_in_words=_amount_in_words(rest),
-        obfuscated_numbers=_obfuscated(rest),
         internal_codes=tuple(codes),
     )
 
@@ -762,4 +906,5 @@ def check_claims(claims: Claims, facts: ReplyFacts) -> list[Finding]:
 
 def finding_codes(text: str, facts: ReplyFacts, *, year: int, rule_ids: Iterable[str] = ()) -> list[str]:
     """The codes check_claims finds in `text`, sorted (what the review step and the eval store)."""
-    return sorted({f.code for f in check_claims(extract_claims(text, year=year, rule_ids=rule_ids), facts)})
+    claims = extract_claims(text, year=year, rule_ids=rule_ids, counterparty=facts.counterparty)
+    return sorted({f.code for f in check_claims(claims, facts)})

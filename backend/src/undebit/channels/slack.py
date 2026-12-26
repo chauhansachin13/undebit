@@ -67,6 +67,13 @@ def _actions_text(actions: list[dict[str, Any]]) -> str:
     return ", ".join(parts) or "none"
 
 
+def hands_over(p: dict[str, Any]) -> bool:
+    """Whether an approval of this request carries out nothing: the agent asked for a person, or its proposal was
+    refused and the rule pack has no fix. Nothing is paid then and a person takes the case, whatever is clicked.
+    A payload made before `executes` existed does not say, and is shown as it always was."""
+    return not p.get("audit") and p["proposal"].get("executes") == []
+
+
 def fallback_text(p: dict[str, Any]) -> str:
     kind = "Audit" if p.get("audit") else "Approval needed"
     return f"{kind}: case {p['reference']}: {_actions_text(p['proposal']['actions'])}"
@@ -143,6 +150,9 @@ def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
         heading = "*Reply to the customer* (older record: the agent's wording, model text, unverified)"
         text = quoted(prop.get("reply") or "")
         return [{"type": "context", "elements": [{"type": "mrkdwn", "text": heading}, text]}]
+    elif hands_over(p):
+        # Nothing runs, so the customer gets this reply whatever the answer, and no amount stands behind it.
+        blocks = [_said("*Reply the customer gets* (written by code)", prop.get("reply") or "")]
     else:
         money = any(a.get("amount_paise") for a in prop.get("actions", []))
         heading = "*Reply the customer got*" if p.get("audit") else "*Reply the customer gets if you approve*"
@@ -160,6 +170,25 @@ def reply_blocks(p: dict[str, Any]) -> list[dict[str, Any]]:
             elements.append({"type": "mrkdwn", "text": notes})
         blocks.append({"type": "context", "elements": elements})
     return blocks
+
+
+def approve_confirm(p: dict[str, Any]) -> dict[str, Any]:
+    """What Slack asks before a click on Approve counts: what the approval carries out, read from `executes`. A payload
+    without it (an older one) lists the proposed actions, as before."""
+    prop = p["proposal"]
+    if hands_over(p):
+        title, text = "Hand the case to a person?", "Nothing is paid. The case goes to a person"
+        # A record from before replies were written by code shows the agent's wording, which is not what is sent.
+        text += " and the customer gets the reply shown." if prop.get("reply_source") == "code" else "."
+    else:
+        runs = prop.get("executes")
+        title, text = "Approve and execute?", _actions_text(prop["actions"] if runs is None else runs)[:300]
+    return {
+        "title": {"type": "plain_text", "text": title},
+        "text": {"type": "plain_text", "text": text},
+        "confirm": {"type": "plain_text", "text": "Approve"},
+        "deny": {"type": "plain_text", "text": "Cancel"},
+    }
 
 
 def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]:
@@ -236,12 +265,7 @@ def approval_blocks(p: dict[str, Any], console_url: str) -> list[dict[str, Any]]
                 "style": "primary",
                 "text": {"type": "plain_text", "text": "Approve"},
                 "value": p["approval_id"],
-                "confirm": {
-                    "title": {"type": "plain_text", "text": "Approve and execute?"},
-                    "text": {"type": "plain_text", "text": _actions_text(prop["actions"])[:300]},
-                    "confirm": {"type": "plain_text", "text": "Approve"},
-                    "deny": {"type": "plain_text", "text": "Cancel"},
-                },
+                "confirm": approve_confirm(p),
             },
             {
                 "type": "button",

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type ApprovalPayload } from "../api";
+import { api, handsOver, type ApprovalPayload } from "../api";
 import { actionName, rupees, when } from "../format";
 import { reloadOn, type EventKind } from "../live";
 
@@ -41,6 +41,20 @@ export default function Approvals() {
   );
 }
 
+/** What a request proposes, with a note where approving it carries out nothing: the list has no button that says so. */
+export function Proposed({ a }: { a: ApprovalPayload }) {
+  return (
+    <>
+      {a.proposal.actions.map((x) => (
+        <div key={x.action}>
+          {actionName(x.action)} {x.amount_paise ? <strong>{rupees(x.amount_paise)}</strong> : null}
+        </div>
+      ))}
+      {!a.audit && handsOver(a.proposal) && <div className="muted">Approving pays nothing: a person takes the case</div>}
+    </>
+  );
+}
+
 function Section({ title, items }: { title: string; items: ApprovalPayload[] }) {
   return (
     <div className="card" style={{ padding: 0 }}>
@@ -73,11 +87,7 @@ function Section({ title, items }: { title: string; items: ApprovalPayload[] }) 
                   )}
                 </td>
                 <td>
-                  {a.proposal.actions.map((x) => (
-                    <div key={x.action}>
-                      {actionName(x.action)} {x.amount_paise ? <strong>{rupees(x.amount_paise)}</strong> : null}
-                    </div>
-                  ))}
+                  <Proposed a={a} />
                 </td>
                 <td>
                   <ul className="list">

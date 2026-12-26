@@ -34,7 +34,8 @@ function proposal(p: any) {
   };
 }
 
-/** GET /v1/cases/{id}, and what a decision returns. */
+/** GET /v1/cases/{id}, and what a decision returns. Each proposal keeps `executes`: what an approval of it carries out
+ *  (empty: nothing is paid and a person takes the case). */
 export function caseForModel(c: any) {
   const { message, reply, proposals, ...rest } = c;
   return { ...rest, customer_wrote: message, last_reply_sent: reply, proposals: (proposals ?? []).map(proposal) };
@@ -58,10 +59,14 @@ export function approvalForModel(a: any) {
     customer_wrote: a.customer_message_source === "code" ? null : a.customer_message, // else a note that nobody complained
     payment: a.transaction,
     actions: p.actions,
+    // What an approval carries out. Empty: nothing is paid and a person takes the case, whatever the verdict. Null: not
+    // known (an API that does not say), or nothing to approve (an audit: its decision has run).
+    approving_executes: a.audit ? null : (p.executes ?? null),
     why_a_person: a.reasons,
     guardrail_findings: (p.findings ?? []).map((f: any) => f.message),
     risk_score: p.risk_score,
-    // For an audit the reply was sent; otherwise the customer gets it if the proposal is approved.
+    // For an audit the reply was sent; otherwise the customer gets it if the proposal is approved (whatever the
+    // verdict, when approving executes nothing).
     reply: p.reply ? { text: p.reply, written_by: byCode ? "code" : MODEL, sent_to_customer: Boolean(a.audit) } : null,
     agent_wording: byCode ? wording(p.model_draft, false, p.draft_findings) : null,
     reasoning: reasoning(p.rationale, p.rationale_source),

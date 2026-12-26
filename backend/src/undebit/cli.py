@@ -226,7 +226,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("eval", help="run scenarios through the real graph and grade them")
     p.add_argument("--cases", type=int, default=300)
     p.add_argument(
-        "--chaos", type=float, default=0.0, help="scripted model only: share of cases with a planted mistake"
+        "--chaos",
+        type=float,
+        default=0.0,
+        help="scripted model only: share of cases for which a mistake is drawn (it changes the proposal only where its kind fits the case)",
     )
     p.add_argument(
         "--reply-chaos",
@@ -249,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="scripted model only: swap the agent before case N+1 (see harness.Switch)",
     )
-    p.add_argument("--switch-chaos", type=float, default=0.03, help="planted-mistake rate of the new agent")
+    p.add_argument("--switch-chaos", type=float, default=0.03, help="the --chaos setting of the new agent")
     p.add_argument(
         "--switch-chaos-kinds", help="comma-separated planted mistakes of the new agent (default all)"
     )

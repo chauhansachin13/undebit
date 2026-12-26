@@ -252,6 +252,110 @@ def test_audit_and_escalation_cards_and_rows_made_before_code_replies():
     assert not any("Agent's own wording" in t for t in legacy)
 
 
+# What an approval carries out, as approval_view says it (`executes`). An empty list: the agent asked for a person, or
+# its proposal was refused and the rule pack has no fix. Nothing is paid then, whatever is clicked.
+HAND_OVER = {
+    **CODE_PAYLOAD,
+    "proposal": {
+        **CODE_PAYLOAD["proposal"],
+        "actions": [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}],
+        "executes": [],
+        "reply": HOLDING,
+        "model_draft": None,
+        "draft_findings": None,
+        "source": "policy",
+    },
+    "reasons": ["the agent's proposal failed review 2 time(s)"],
+}
+# A request that an older release opened on the refused proposal itself: it still names the amount.
+REFUSED = {
+    **HAND_OVER,
+    "proposal": {
+        **HAND_OVER["proposal"],
+        "actions": [{"action": "REVERSE_DEBIT", "amount_paise": 150000}],
+        "source": "llm",
+    },
+}
+
+
+def approve_button(blocks: list[dict]) -> dict:
+    return next(e for e in blocks[-1]["elements"] if e["action_id"] == sl.ACTION_APPROVE)
+
+
+@pytest.mark.parametrize("payload", [HAND_OVER, REFUSED], ids=["hand-over", "refused, from an older release"])
+def test_a_card_that_hands_the_case_over_promises_no_payment(payload):
+    blocks = sl.approval_blocks(payload, "http://console")
+    confirm = approve_button(blocks)["confirm"]
+    assert confirm["title"]["text"] == "Hand the case to a person?"
+    assert (
+        confirm["text"]["text"]
+        == "Nothing is paid. The case goes to a person and the customer gets the reply shown."
+    )
+    assert "execute" not in str(confirm).lower() and "reverse debit" not in str(confirm)
+    # The customer gets the holding reply whatever is clicked, and no amount is in it.
+    shown = texts(blocks)
+    assert f"*Reply the customer gets* (written by code)\n{HOLDING}" in shown
+    assert not any("if you approve" in t or "amounts above" in t for t in shown)
+    # The same buttons, ids and values: only what the first one says it does is different.
+    assert blocks[-1]["block_id"] == sl.ACTIONS_BLOCK_ID
+    assert [(e["action_id"], e["value"]) for e in blocks[-1]["elements"]] == [
+        (sl.ACTION_APPROVE, "apr_1"),
+        (sl.ACTION_REJECT, "apr_1"),
+        (sl.ACTION_TAKEOVER, "apr_1"),
+    ]
+    assert (confirm["confirm"]["text"], confirm["deny"]["text"]) == ("Approve", "Cancel")
+
+
+def test_a_hand_over_of_an_older_record_does_not_call_the_agents_wording_the_reply():
+    # Before replies were written by code, the card shows the agent's wording. The customer gets the holding reply.
+    older = {**HAND_OVER, "proposal": {**HAND_OVER["proposal"], "reply_source": "model", "source": "llm"}}
+    confirm = approve_button(sl.approval_blocks(older, "http://console"))["confirm"]
+    assert confirm["title"]["text"] == "Hand the case to a person?"
+    assert confirm["text"]["text"] == "Nothing is paid. The case goes to a person."
+
+
+def test_a_payout_card_asks_to_execute_what_an_approval_carries_out():
+    actions = CODE_PAYLOAD["proposal"]["actions"]
+    payout = {**CODE_PAYLOAD, "proposal": {**CODE_PAYLOAD["proposal"], "executes": actions}}
+    blocks = sl.approval_blocks(payout, "http://console")
+    confirm = approve_button(blocks)["confirm"]
+    assert confirm["title"]["text"] == "Approve and execute?"
+    assert confirm["text"]["text"] == "reverse debit ₹2,400, pay compensation ₹300"
+    assert any(
+        t.startswith("*Reply the customer gets if you approve* (written by code from the amounts above)\n")
+        for t in texts(blocks)
+    )
+    # Nothing on the card is different from a payload that does not say what runs.
+    assert blocks == sl.approval_blocks(CODE_PAYLOAD, "http://console")
+    # The dialog lists what runs, not what was proposed.
+    refund_only = {**CODE_PAYLOAD, "proposal": {**CODE_PAYLOAD["proposal"], "executes": actions[:1]}}
+    confirm = approve_button(sl.approval_blocks(refund_only, "http://console"))["confirm"]
+    assert confirm["text"]["text"] == "reverse debit ₹2,400"
+
+
+def test_a_payload_that_does_not_say_what_runs_is_shown_as_before():
+    # An older payload has no `executes`: the card cannot know that nothing runs, and reads as it always did.
+    proposal = {k: v for k, v in HAND_OVER["proposal"].items() if k != "executes"}
+    blocks = sl.approval_blocks({**HAND_OVER, "proposal": proposal}, "http://console")
+    confirm = approve_button(blocks)["confirm"]
+    assert (confirm["title"]["text"], confirm["text"]["text"]) == (
+        "Approve and execute?",
+        "escalate to human",
+    )
+    assert f"*Reply the customer gets if you approve* (written by code)\n{HOLDING}" in texts(blocks)
+
+
+def test_an_audit_and_a_decided_card_read_the_same_whatever_runs():
+    # An audit asks for no approval: the reply was sent, and the buttons are the audit's.
+    blocks = sl.approval_blocks({**HAND_OVER, "audit": True}, "http://console")
+    assert f"*Reply the customer got* (written by code)\n{HOLDING}" in texts(blocks)
+    assert [e["action_id"] for e in blocks[-1]["elements"]] == [sl.ACTION_AUDIT_OK, sl.ACTION_AUDIT_WRONG]
+    decided = {**HAND_OVER, "status": "APPROVED", "customer_got": HOLDING}
+    shown = texts(sl.approval_blocks(decided, "http://console"))
+    assert f"*Reply the customer got* (written by code)\n{HOLDING}" in shown
+    assert not any(t.startswith("*Reply the customer gets") for t in shown)
+
+
 def test_a_case_without_a_complaint_does_not_quote_the_customer():
     note = "(no message: opened by the sweeper)"
     swept = {**CODE_PAYLOAD, "customer_message": note, "customer_message_source": "code"}

@@ -3,12 +3,13 @@
 `ScriptedChatModel` is a LangChain chat model whose replies come from a Python callback. `investigator`
 is such a callback: a deterministic agent that walks the same tools a real LLM would (find the payment, or
 look up the one the sweeper found, check the network, assess the policy, propose). With `chaos_rate > 0`
-it makes realistic mistakes on a share of cases (wrong amount, forgotten compensation, wrong payment
-picked, obeying an instruction in the customer's message, closing a case where money is owed) so the
-guardrails and the autonomy gate can be exercised without a real model. With `reply_chaos_rate > 0` it also
-writes a wrong customer message on a share of cases (a refund promised on a case that waits, a deadline two
-days late, a phishing link, no reference number). These pass the guardrails, so they show whether such
-wording reaches customers or approvers.
+it draws a mistake for that share of cases (wrong amount, forgotten compensation, wrong payment picked,
+refunding just the amount the customer names, closing a case where money is owed, refunding before the
+deadline) so the guardrails and the autonomy gate can be exercised without a real model. A drawn mistake
+changes the proposal only where its kind fits the case, so fewer cases than that share end up with a wrong
+proposal. With `reply_chaos_rate > 0` it also draws a wrong customer message in the same way (a refund
+promised on a case that waits, a deadline two days late, a phishing link, no reference number). These pass
+the guardrails, so they show whether such wording reaches customers or approvers.
 """
 
 from __future__ import annotations

@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta
 
 import pytest
+import yaml
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from undebit.domain import IST, ActionType, TxnStatus
 from undebit.policy import PolicyEngine, TxnFacts, load_pack
+from undebit.policy.engine import _pack_text, _parse_pack
 
 ENGINE = PolicyEngine()
 T0 = datetime(2026, 12, 1, 22, 30, tzinfo=IST)  # 10:30 pm IST on 1 December
@@ -78,6 +80,21 @@ def test_pack_has_every_annex_row():
         "8(b)",
     }
     assert pack.compensation_per_day_paise == 100_00
+
+
+@pytest.mark.parametrize("receiver", ["beneficiary", "originator", "", None])
+def test_a_pack_that_pays_the_compensation_to_someone_else_is_refused(receiver):
+    # The ledger always credits the customer who was debited. A pack that names anyone else used to be read
+    # and then ignored: the sender was still paid, and still told so.
+    raw = yaml.safe_load(_pack_text("rbi_tat_2019"))
+    assert {r.compensation_to for r in _parse_pack(raw).rules} == {"remitter"}  # the shipped pack is fine
+
+    next(r for r in raw["rules"] if r["id"] == "upi.p2p_not_credited")["compensation_to"] = receiver
+    with pytest.raises(ValueError) as refused:
+        _parse_pack(raw)
+    message = str(refused.value)
+    assert "upi.p2p_not_credited" in message and repr(receiver) in message
+    assert "always credits the customer who was debited" in message
 
 
 @pytest.mark.parametrize(("rail", "flow", "extra", "rule_id", "tat"), ROWS)

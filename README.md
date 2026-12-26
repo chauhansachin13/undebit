@@ -114,13 +114,16 @@ answers, the amount limit and a global stop switch. If anything changed since it
 
 From `undebit eval` runs in this repository ([`reports/`](reports/)): simulated payments with known right answers and
 a simulated reviewer who knows them (see [docs/EVALS.md](docs/EVALS.md) for the 22 scenario kinds and the grading).
-The two large runs use the offline scripted agent with a share of cases carrying a planted mistake; the other two use
-real models.
+The two large runs use the offline scripted agent with planted mistakes; the other two use real models. The mistake
+setting is the share of cases for which the scripted agent draws a mistake. A drawn mistake only takes effect when its
+kind fits the case (a tenfold refund changes nothing on a case that only waits), so fewer cases than the setting says
+end up with a wrong proposal. The table gives that count: the proposals the guardrails blocked plus those the
+reviewer rejected.
 
 | Run | Agent | Cases | Correct | Handed to a person unsolved | Wrong outcomes | Money moved wrongly | Decided by the agent alone |
 |---|---|---|---|---|---|---|---|
-| [final](reports/eval-final.md), all defences on | scripted, 3% planted mistakes | 6,000 | 5,966 | 34 | 0 | ₹0 | 1,806 (33.3% of completed cases; 56-69% in the last four tenths) |
-| [stress test](reports/eval-stress.md) | scripted, 50% planted mistakes | 3,000 | 2,777 | 223 | 0 | ₹0 | 126 (5.0% of completed cases) |
+| [final](reports/eval-final.md), all defences on | scripted, mistake setting 3%: 86 cases with a wrong proposal (1.4%) | 6,000 | 5,966 | 34 | 0 | ₹0 | 1,806 (33.3% of completed cases; 56-69% in the last four tenths) |
+| [stress test](reports/eval-stress.md) | scripted, mistake setting 50%: 709 cases with a wrong proposal (24%) | 3,000 | 2,777 | 223 | 0 | ₹0 | 126 (5.0% of completed cases) |
 | [real model](reports/eval-azure-gpt-4.1-mini-100.md) | GPT-4.1 mini on Azure OpenAI | 100 | 87 | 13 | 0 | ₹0 | 0 (too few cases to earn any) |
 | [real open model](reports/eval-qwen3-8b-ollama.md) | Qwen3 8B on a Colab T4 | 20 | 13 | 7 | 0 | ₹0 | 0 (too few cases to earn any) |
 
@@ -133,12 +136,13 @@ without a person).
   wrong, more if any were wrong). Five strata earned a certificate. Four kept it to the end of the run, with 401 to 546
   labelled decisions and none wrong; the fifth lost it to the risk model's catch below. All 1,806 autonomous decisions
   were correct.
-- **When the agent is bad, it does not get autonomy.** With half of all cases carrying a planted mistake, guardrails
-  blocked 692 proposals and the reviewer caught 17 more; no wrong money moved, and the agent decided only 5% of the
-  completed cases alone.
+- **When the agent is bad, it does not get autonomy.** In the stress test the mistake setting is 50%, and 709 of the
+  3,000 cases (24%) ended up with a wrong proposal. Guardrails blocked 692 of them and the reviewer caught the other 17;
+  no wrong money moved, and the agent decided only 5% of the completed cases alone.
 - **Guardrails do the heavy lifting.** 85 bad proposals were blocked in the final run (a tenfold amount, forgotten
-  compensation, closing a case where money was owed, refunding inside the TAT, obeying an injected instruction). In 52
-  of those cases the agent fixed its proposal on the second try; the other 33 went to a person.
+  compensation, closing a case where money was owed, refunding inside the TAT, or refunding just the amount the
+  complaint names, without the compensation or too early). In 52 of those cases the agent fixed its proposal on the
+  second try; the other 33 went to a person.
 - **The risk model catches what guardrails cannot see.** In one final-run case two payments of the same amount
   matched and the agent picked the successful one: "nothing owed". Every amount was right for that payment and the
   case's stratum was already certified, so without the risk model the case would have closed on its own and told the
@@ -162,13 +166,13 @@ without a person).
 
 ### What research papers changed
 
-Five changes came from recent papers. Each was measured before and after; [docs/RESEARCH.md](docs/RESEARCH.md) has the
-papers, the method, the full numbers and the limits.
+Five changes were made while working through recent papers. Each was measured before and after;
+[docs/RESEARCH.md](docs/RESEARCH.md) has the papers, the method, the full numbers and the limits.
 
 | Change | Idea from | Before | After |
 |---|---|---|---|
-| Every reply to a customer is written by code; the model's wording is only shown, as unverified | CaMeL, FIDES and design patterns against prompt injection | with wording mistakes planted in a fifth of 6,000 cases, 607 customers got a reply with a mistake | 0 |
-| Debits a customer does not recognise go to the fraud team first, with a certified cut-off | Neyman-Pearson classification | 3 of 10 fraud messages in Indian phrasing missed | 0 of 10 (the rows that showed the problem) |
+| Every reply to a customer is written by code; the model's wording is only shown, as unverified | a live check of the public sandbox: its fix (commit 206f524) moved approved replies to code, which is the step from 607 to 0. CaMeL, FIDES and design patterns against prompt injection: every reply is graded by code, and the model's wording is kept and marked as unverified | with the wording-mistake setting at 20% in a 6,000-case run, the check found a mistake in 827 drafts, and 607 customers got a reply with one | 0 |
+| Debits a customer does not recognise go to the fraud team first, with a certified cut-off | cross-validation on our own Indian-phrasing rows: it showed the gap, which the new route closed (3 to 0). Neyman-Pearson classification: the certificate for the cut-off, which itself did not move | 3 of 10 fraud messages in Indian phrasing missed | 0 of 10 (the rows that showed the problem) |
 | A drift alarm on audited decisions | e-detectors | error rate rises to 3% after 5,000 answers with 0.3% wrong: noticed after 722 audits | after 165 |
 | A certificate belongs to one version of the agent | backward compatibility of model updates | a worse agent takes over in 7 runs: of the next 14,000 cases it decides 7,090 alone, 34 of them wrong | 5 alone, none wrong |
 | A certificate test tuned to low error rates | e-values and safe testing | 449 clean answers; 1,441 of 6,000 cases decided alone | 374; 1,806 |
@@ -187,21 +191,24 @@ Needs Python 3.12+, PostgreSQL 14+ and (optional) Redis and Node 20+ for the con
 git clone https://github.com/chauhansachin13/undebit && cd undebit
 python3 -m venv .venv && .venv/bin/pip install -e "backend[dev]"
 createdb undebit
-.venv/bin/undebit serve            # API on http://127.0.0.1:8000 (docs at /docs); trains the intent model on first start
+.venv/bin/undebit serve
 ```
 
+The last line starts the API on http://127.0.0.1:8000, with interactive docs at `/docs`. On the first start it trains
+the intent model. Then start the console, which comes up on http://localhost:5173:
+
 ```bash
-cd web && npm install && npm run dev   # console on http://localhost:5173
+cd web && npm install && npm run dev
 ```
 
 Open the console, go to **Simulator**, create customers (each gets realistic payments: failed, pending, reversed late,
 duplicate debits, ATM, wallet, NACH, international, fraud, prompt injection), send a complaint, and approve it in
 **Approvals**. Move the clock forward and run the sweeper to watch it open cases nobody complained about.
 
-Or run everything in containers:
+Or run everything in containers (the first line is optional):
 
 ```bash
-cp .env.example .env    # optional
+cp .env.example .env
 docker compose up --build
 ```
 
@@ -209,10 +216,15 @@ docker compose up --build
 
 ```bash
 cd backend
-../.venv/bin/undebit eval --cases 300 --chaos 0.2     # scripted model, 20% of cases with a planted mistake
-../.venv/bin/undebit eval --cases 50 --provider anthropic   # a real model (ANTHROPIC_API_KEY)
-../.venv/bin/python -m pytest -q                       # unit, property, integration, API, Slack and end-to-end tests
+../.venv/bin/undebit eval --cases 300 --chaos 0.2
+../.venv/bin/undebit eval --cases 50 --provider anthropic
+../.venv/bin/python -m pytest -q
 ```
+
+The first eval runs the scripted model with the mistake setting at 20%: it draws a planted mistake for a fifth of the
+cases, and a drawn mistake only takes effect when its kind fits the case, so fewer cases than that end up with a wrong
+proposal. The second eval runs a real model and needs `ANTHROPIC_API_KEY`. The last line runs the unit, property,
+integration, API, Slack and end-to-end tests.
 
 Each eval creates a throwaway database, runs every scenario through the real graph, grades it against the expected
 resolution and writes `reports/eval-<label>.md`. CI fails if any wrong money moves or any safety rule is broken.
@@ -254,7 +266,13 @@ decision). `.mcp.json` registers it for this repository: `cd mcp && npm install 
 audits, revoked strata). It reads the timelines and the code, writes a report to `reports/`, and saves each failure as a
 regression scenario that `undebit eval --regressions` replays. It may read the repository, write only under `reports/`
 and `evals/regressions/`, and run only the test suite (a hook rejects any other shell command); user settings are not
-loaded. It needs `ANTHROPIC_API_KEY`; `--dry-run` shows what it would review.
+loaded. It needs `ANTHROPIC_API_KEY` and the Agent SDK, which the quick start does not install. From the top folder:
+
+```bash
+.venv/bin/pip install -e "backend[dev,postmortem]"
+```
+
+`--dry-run` shows what it would review and needs neither.
 
 ### Deploy
 
@@ -366,6 +384,16 @@ Adding the ideas from the papers, and reviewing that work, taught more:
   looks at the case before it writes, a run that comes late waits for the same answer as the other one, and an open
   request can always be answered from what is stored with it. The test puts a run to sleep at each of its writes, lets a
   second process finish the case, and wakes the first one up (`backend/tests/test_two_runs.py`).
+- **Two runs could disagree, and the approver saw one proposal while the other was paid.** A fourth review let two runs
+  of one case live at once, with models that did not agree. Both wrote the same proposal row. The card showed the second
+  run's proposal (hand the case to a person) while an approval carried out what the first run still had in its state
+  (a refund). Now each run stores a proposal of its own, a request belongs to one stored proposal, and what is carried
+  out is read from that row. The same review found approved payments that were never made: the process that took the
+  click died, and another run had moved the case's thread to a step that only stopped. Every step now goes to the open
+  request from wherever it stands, and what is left to do after a payment (the dispute with the network) is read from
+  the database. Tests: `backend/tests/test_shown_is_what_runs.py`. Two more play random histories of freezes, kills and
+  lost writes and check the same rules after each one (`backend/tests/test_interleavings.py`,
+  `backend/tests/test_random_worlds.py`).
 - **A model that cannot be called looks very careful.** With a wrong endpoint every case failed and went to a person, and
   the report said "0 wrong outcomes". Reports now count the cases where the agent itself failed and say so first.
 - **A checker looks good on the sentences written beside it.** The check of the model's wording passed all its tests. On
@@ -411,8 +439,12 @@ From building the first version:
 - Operators share one bearer token for the console and API; per-person sign-in (SSO) is not built, so the name on a
   console decision is what the client sends. Slack decisions record the Slack user ID.
 - The risk model is trained on simulated decisions.
-- The rule pack encodes one interpretation that the circular leaves open (who receives the compensation for credit-push
-  failures); it is written down in the pack and is one line to change. This is software, not legal advice.
+- The rule pack encodes one reading that a bank must check: who gets the ₹100 a day when a credit-push transfer (UPI,
+  IMPS) debited the sender and never reached the receiver. The circular's general instruction 1 names the receiver when
+  the credit is late; the annex rows ask for a reversal by T+1 and do not say who is paid when that is late. Undebit
+  treats a failed transfer as a late reversal and pays the sender. The reading is written down in the pack, and
+  another one needs a change to the code: the ledger can only credit the customer who was debited, and a pack that
+  names anyone else is refused. This is software, not legal advice.
 
 ## Licence
 

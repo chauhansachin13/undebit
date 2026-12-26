@@ -2,6 +2,7 @@
 to one agent version."""
 
 import asyncio
+from dataclasses import replace as dataclass_replace
 from datetime import timedelta
 
 import httpx
@@ -13,10 +14,18 @@ from undebit.agent.version import agent_version
 from undebit.api.app import create_app
 from undebit.autonomy import strata
 from undebit.autonomy.certify import DRIFT_MULTIPLIERS, decisions_needed, esr_statistic, esr_update
-from undebit.autonomy.gate import GateInput, StratumState, decide, split_version, stratum_key
+from undebit.autonomy.gate import (
+    GateInput,
+    StratumState,
+    decide,
+    held_back,
+    least_amount,
+    split_version,
+    stratum_key,
+)
 from undebit.config import Settings
 from undebit.db.models import Approval, Case, Stratum
-from undebit.domain import Decision
+from undebit.domain import Decision, rupees
 from undebit.evals import harness, scenarios
 from undebit.llm.scripted import make_scripted_model
 from undebit.policy import engine
@@ -238,6 +247,37 @@ def test_overdue_answers_pause_a_certified_stratum(t0):
 
 
 @pytest.mark.db
+@pytest.mark.parametrize(
+    "limit, kind, paused",
+    [
+        (0, "CLOSE_NO_ACTION|<=2k", False),  # pays nothing, so no limit is too low for it
+        (0, "REVERSE_DEBIT|<=2k", True),  # a refund is never ₹0
+        (1, "REVERSE_DEBIT|<=2k", False),
+        (100_00, "PAY_COMPENSATION|<=2k", False),  # one day's compensation is ₹100
+        (99_99, "PAY_COMPENSATION|<=2k", True),
+        (100_00, "PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=2k", True),  # ₹100 and a refund
+        (100_01, "PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT|<=2k", False),
+        (2_000_00, "PAY_COMPENSATION+REVERSE_DEBIT|<=10k", True),
+        (2_000_01, "PAY_COMPENSATION+REVERSE_DEBIT|<=10k", False),
+    ],
+)
+def test_a_kind_whose_least_payment_is_above_the_limit_is_shown_as_paused(t0, limit, kind, paused):
+    """With a limit of ₹0 or ₹50 the Autonomy page called kinds of case "Autonomous" of which the gate sent every single
+    case to a person: the lowest amount band starts at nothing, but a kind that pays cannot pay nothing."""
+    state = StratumState(f"upi.p2p_not_credited|{kind}|v=abc", 500, 0, certified=True)
+    limits = {"max_amount_paise": limit, "max_pending_audits": 25, "max_answer_age_hours": 72.0}
+    why = held_back(
+        state, t0, kill_switch=False, risk_model_missing=False, compensation_per_day_paise=100_00, **limits
+    )
+    expected = f"every amount of this kind is above the autonomy limit of {rupees(limit)}" if paused else None
+    assert why == expected
+    # And the gate says the same of the least amount that such a case can pay.
+    least = dataclass_replace(gate_input(state), money_total_paise=least_amount(state.key, 100_00))
+    rules = {"eps": 0.01, "alpha": 0.05, "prior": (1.0, 300.0), "risk_threshold": 0.25, "audit_rate": 0.0}
+    alone = decide(least, now=t0, **rules, **limits).decision == Decision.AUTO
+    assert alone is not paused
+
+
 async def test_the_state_knows_its_open_audits_and_longest_wait(db, t0):
     async with db() as s:
         await ask(s, 0, KEY, t0, audit=True)

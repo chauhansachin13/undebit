@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from undebit.autonomy.certify import decisions_needed
-from undebit.domain import BAND_FLOOR, IN_SCOPE_ROUTES, Decision, amount_band, rupees
+from undebit.domain import BAND_FLOOR, IN_SCOPE_ROUTES, ActionType, Decision, amount_band, rupees
 
 KILL_SWITCH = "the global kill switch is on"
 NO_RISK_MODEL = "no risk model is loaded, so nothing runs without a person"
@@ -71,6 +71,19 @@ def split_version(key: str) -> tuple[str, str | None]:
     return (base, version) if sep else (key, None)
 
 
+def least_amount(key: str, compensation_per_day_paise: int = 0) -> int:
+    """The least that a case of this kind pays, in paise: above the floor of its amount band, and more than nothing if
+    its actions pay at all (a refund is never ₹0, and compensation is at least one day's)."""
+    _rule, _, rest = split_version(key)[0].partition("|")
+    actions, _, band = rest.rpartition("|")
+    names = set(actions.split("+"))
+    least = BAND_FLOOR.get(band, -1) + 1
+    refund = ActionType.REVERSE_DEBIT.value in names
+    if ActionType.PAY_COMPENSATION.value in names:
+        return max(least, compensation_per_day_paise + int(refund), 1)
+    return max(least, 1) if refund else least
+
+
 def overdue_answers(
     state: StratumState, now: datetime | None, *, max_pending_audits: int, max_answer_age_hours: float
 ) -> str | None:
@@ -94,14 +107,14 @@ def held_back(
     max_amount_paise: int,
     max_pending_audits: int,
     max_answer_age_hours: float,
+    compensation_per_day_paise: int = 0,
 ) -> str | None:
     """Why the gate sends every case of a certified stratum to a person at the moment, or None if some run alone."""
     if kill_switch:
         return KILL_SWITCH
     if risk_model_missing:
         return NO_RISK_MODEL
-    band = split_version(state.key)[0].rpartition("|")[2]
-    if BAND_FLOOR.get(band, -1) >= max_amount_paise:
+    if least_amount(state.key, compensation_per_day_paise) > max_amount_paise:
         return f"every amount of this kind is above the autonomy limit of {rupees(max_amount_paise)}"
     overdue = overdue_answers(
         state, now, max_pending_audits=max_pending_audits, max_answer_age_hours=max_answer_age_hours

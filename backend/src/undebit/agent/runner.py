@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -15,7 +16,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from sqlalchemy import select, update
 
-from undebit.agent.graph import RunTakenOver, rationale_source, state_at
+from undebit.agent.graph import RunTakenOver, executes, rationale_source, settle_up, state_at
 from undebit.agent.messages import holding_reply
 from undebit.autonomy import strata
 from undebit.autonomy.audits import VERDICT_STATUS, apply_verdict
@@ -30,6 +31,7 @@ HEARTBEAT_S = (
     60.0  # how often a run refreshes its marker (the sweeper takes one of half an hour ago for dead)
 )
 UNSETTLED = (CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value, CaseStatus.AWAITING_APPROVAL.value)
+CARRIED_OUT = (CaseStatus.RESOLVED.value, CaseStatus.WAITING_ON_RAIL.value)
 
 
 class CaseNotWaiting(Exception):
@@ -179,8 +181,14 @@ class CaseRunner:
                 run.cancel()
                 await asyncio.gather(run, return_exceptions=True)
 
+    def _stamp(self) -> datetime:
+        """The time, with a random fraction of a second in the place of its own. A run knows its marker by its value,
+        so no two runs may write the same one, also where the clock stands still (the sandbox's does, until somebody
+        moves it)."""
+        return self.deps.now().replace(microsecond=secrets.randbelow(1_000_000))
+
     async def _mark_run(self, case_id: str) -> _Marker:
-        marker = _Marker(self.deps.now())
+        marker = _Marker(self._stamp())
         async with self.deps.sessions() as s:
             await s.execute(update(Case).where(Case.id == case_id).values(run_started_at=marker.at))
             await s.commit()
@@ -189,7 +197,7 @@ class CaseRunner:
     async def _take_over(self, case_id: str, seen: datetime | None) -> _Marker | None:
         """Mark a case whose run looks dead as ours, unless its marker is no longer the one that looked dead: then that
         run is alive after all (or another has begun), and it keeps the case."""
-        marker = _Marker(self.deps.now())
+        marker = _Marker(self._stamp())
         async with self.deps.sessions() as s:
             done = await s.execute(
                 update(Case)
@@ -201,7 +209,7 @@ class CaseRunner:
 
     async def _still_mine(self, case_id: str, marker: _Marker) -> bool:
         """Refresh the marker. False if it is not the one this run wrote last: another process has the case now."""
-        now = self.deps.now()
+        now = self._stamp()
         try:
             async with self.deps.sessions() as s:
                 done = await s.execute(
@@ -236,7 +244,9 @@ class CaseRunner:
         now = self.deps.now()
         needs_person = False
         async with self.deps.sessions() as s:
-            row = await s.get(Case, case.id)
+            # Locked first, as every step of a run does: a payment of this case that is being stored at this moment is
+            # waited for and then seen, not overwritten.
+            row = await s.get(Case, case.id, with_for_update=True)
             await add_event(
                 s,
                 case.id,
@@ -307,6 +317,10 @@ class CaseRunner:
                 return False
             async with self.deps.sessions() as s:
                 case = await s.get(Case, case_id)
+            if case.status in CARRIED_OUT:
+                # Paid, and the run that paid is gone. What it still had to do is read from the database: the thread can
+                # be somewhere else by now (another run of the case wrote there last), and then nothing below does it.
+                await settle_up(self.deps, case_id)
             snap = await self.graph.aget_state({"configurable": {"thread_id": case_id}})
             pending = await self.pending_interrupt(case_id)
             if pending:
@@ -419,6 +433,10 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
             await s.scalars(select(Execution).where(Execution.case_id == case_id).order_by(Execution.id))
         ).all()
         told = set((await s.scalars(select(Notification.body).where(Notification.case_id == case_id))).all())
+    # The last one is the one that counts: what a person was asked about last, or what ran. A second run of the case (see
+    # CaseRunner) may have stored a proposal after it, which nobody was asked about and which never ran.
+    counts = [a.proposal_id for a in approvals] + [x.proposal_id for x in executions]
+    proposals = sorted(proposals, key=lambda p: bool(counts) and p.id == counts[-1])
     return {
         "id": case.id,
         "reference": case.reference,
@@ -447,6 +465,7 @@ async def case_view(deps: Deps, case_id: str) -> dict[str, Any] | None:
                 "attempt": p.attempt,
                 "source": p.source,
                 "actions": p.actions,
+                "executes": executes(p),  # what an approval carries out; empty: a person takes the case
                 # source llm: the model's own wording, never sent; the reply is outgoing_reply, written by code.
                 "customer_message": p.customer_message,
                 "outgoing_reply": p.outgoing_reply,

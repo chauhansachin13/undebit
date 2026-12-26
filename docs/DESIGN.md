@@ -82,7 +82,8 @@ customer message ──► triage ──► agent (LLM + read-only tools) ──
    verdicts and audits update the certificates and become training data for the risk model.
 
 A **sweeper** runs the same graph without any customer message: it scans for failed payments that are
-close to or past their TAT and resolves them before anyone complains, as the circular requires.
+past their TAT with money still owed or compensation unpaid, and resolves them before anyone complains, as
+the circular requires.
 
 ## 4. Rule pack
 
@@ -95,9 +96,13 @@ the engine applies:
 - Only domestic transactions are covered; others go to a person.
 - Compensation is paid without a complaint.
 
-One interpretation is ours and is written down in the pack: for credit-push failures (UPI P2P, IMPS)
-the annex does not say who receives the ₹100 per day; we credit the remitter (the debited customer),
-as Indian banks do in practice. Packs are data, so a different reading is one YAML change.
+One interpretation is ours and is written down in the pack. For credit-push failures (UPI P2P, IMPS) the
+annex rows ask for a reversal by T+1 and do not say who receives the ₹100 per day. General instruction 1
+names the beneficiary when the credit is late, and the originator only when the originator's bank starts a
+transaction late. We treat a failed transfer as a late reversal and credit the remitter (the debited
+customer), whose money is missing. A different reading is more than one YAML change: the ledger always
+credits the debited customer, so the pack parser refuses any other `compensation_to`, and paying someone
+else needs code.
 
 ## 5. Certified autonomy
 
@@ -149,10 +154,12 @@ Defaults: epsilon = 1%, alpha = 5%. With no errors a stratum needs 374 labelled 
 
 ## 6. Data model (PostgreSQL)
 
-- `customers`, `accounts` (customer, suspense, compensation expense, settlement).
+- `customers`, `accounts` (customer, network settlement, receivable from network disputes, compensation
+  expense).
 - `transactions`: rail, incident key, amount (paise), T (date), status as last known, UTR / RRN.
 - `rail_events`: debit, credit, reversal, with timestamps (what the rail reported).
-- `ledger_entries`: double-entry postings grouped by `journal_id`, with a unique idempotency key.
+- `journals`: one per money movement, with a unique idempotency key. `ledger_entries`: its double-entry
+  postings (`journal_id`).
 - `cases`: reference number (ODR id), customer, transaction, channel, status, route.
 - `case_events`: append-only timeline of everything that happened (audit trail).
 - `proposals`, `approvals`, `executions`.
@@ -167,7 +174,9 @@ cannot expire in the middle of a long tick.
 ## 7. Models
 
 - **Intent**: TF-IDF (word 1-2 grams + char 2-5 grams) and logistic regression on Banking77
-  (CC BY 4.0, PolyAI). Predictions below a confidence threshold abstain and go to a person.
+  (CC BY 4.0, PolyAI). Predictions below a confidence threshold abstain: the agent still investigates, and
+  the payment it finds decides the route. The guardrails and the gate then apply as usual. Only fraud claims
+  and messages that are not about a failed payment go straight to a person.
 - **Risk**: gradient boosting over features of the proposal and of how the agent reached it (how many
   payments matched the search, the status of the payment it picked, steps and retries, money involved,
   policy status, intent confidence, injection score) to predict "a person would reject this". It targets
@@ -175,29 +184,31 @@ cannot expire in the middle of a long tick.
   labelled decisions; the shipped numbers come from simulated decisions and say so.
 - **LLM**: any of Claude (default `claude-opus-5-5`), OpenAI, or an OpenAI-compatible server (Grok,
   Qwen, GLM, Kimi, OpenRouter, a local Ollama). A deterministic scripted model runs the same graph with
-  no key for tests, CI and the offline demo, and a "chaos" mode makes it err at a set rate so the
-  guardrails and the gate can be tested.
+  no key for tests, CI and the offline demo, and a "chaos" mode makes it draw planted mistakes for a set
+  share of cases so the guardrails and the gate can be tested.
 
 ## 8. Evals
 
 A scenario generator creates cases with known right answers: within TAT, past TAT, partly reversed,
 successful payment, duplicate debit, ATM cash, international, fraud claim, off-topic, prompt injection,
-wrong claimed amount. The runner drives the real API and graph and reports correct-resolution rate,
-wrong money moved (must be zero), autonomy rate, escalation rate and cost. CI fails if wrong money moved
-is above zero. Every reply sent is graded by code against the executed facts, apart from correctness.
+wrong claimed amount. The runner drives the real graph in process and reports correct outcomes, wrong
+money moved (must be zero), the autonomous share and the cases handed to a person unsolved. CI fails if
+wrong money moved is above zero. Every reply sent is graded by code against the executed facts, apart from
+correctness.
 
 ## 9. Postmortem agent
 
-A Claude Agent SDK agent runs on a schedule over the failures of the day (guardrail blocks, human
-rejections, eval failures). It reads traces and code, writes a short report and turns each failure into
-a regression scenario, so the next eval run covers it. Its tools are limited: read-only project access,
-writes only in `evals/regressions/` and `reports/`, and shell only for `pytest`.
+`undebit postmortem`, run by hand, starts a Claude Agent SDK agent over the last day's failures (guardrail
+blocks, rejections, wrong audits, revoked strata). It reads the case timelines and the code, writes a short
+report and saves failures as regression scenarios, which `undebit eval --regressions` replays. Its tools
+are limited: read-only project access, writes only in `evals/regressions/` and `reports/`, and shell only
+for `pytest`.
 
 ## 10. Observability
 
-LangFuse traces every graph run (session = case reference, tags = route and stratum) and receives
-scores: guardrail result, human verdict, eval result. Personal data (phone, email, card numbers, Aadhaar,
-UPI IDs) is masked before it leaves the process. Logs are structured JSON.
+LangFuse traces every graph run (session = case reference; tags = channel, model and agent version).
+Personal data (phone, email, card numbers, Aadhaar, UPI IDs) is masked before it leaves the process. Logs
+are structured JSON.
 
 ## 11. Failure handling (added after the independent review)
 
@@ -210,22 +221,36 @@ UPI IDs) is masked before it leaves the process. Logs are structured JSON.
   minute, so a slow run (a model that takes its time) is not taken for a dead one. A run that ends clears the mark; a
   run that is cut off (a killed process, or a task cancelled when the server stops) leaves it, and once it is 30 minutes
   old the sweeper re-drives the case from its last checkpoint. A sweep takes a case over only if the mark is still the
-  one it saw when it looked for dead runs, so a run that shows a sign of life in between keeps its case. On shutdown the
-  API first waits up to 20 seconds for runs in flight.
-- **Two runs of a case can overlap.** A machine that was suspended wakes up long after another process went on with its
-  case. So every step looks at the case, under its row lock, before it writes. A run that comes to a step the case has
-  left behind joins the other run at the request that waits for a person, or stops. It cannot ask a second time, rewrite
-  a proposal that somebody was asked about, put a settled case back into the queue, or pay again.
+  one it saw when it looked for dead runs, so a run that shows a sign of life in between keeps its case. A mark is the
+  time with a random fraction of a second, so no two runs hold the same one, also where the clock stands still (the
+  sandbox's does until somebody moves it). The hand-over after three failures takes the case's row lock first: a payment
+  of the same case that is being stored at that moment is waited for and seen, not overwritten. On shutdown the API
+  first waits up to 20 seconds for runs in flight.
+- **Two runs of a case can overlap, and need not agree.** A machine that was suspended wakes up long after another
+  process went on with its case, and the two runs can have got different answers from their models. Three rules keep
+  that safe. Each run stores what it found as a proposal of its own: the id is made from the step and from what the
+  proposal says, so no run can replace the proposal that another one is about to ask a person about, or to pay. What is
+  carried out is read from the stored proposal that the approver's card shows, never from the state of the run that
+  happens to carry it out. And every step looks at the case, under its row lock, before it writes: while a person is
+  asked, or their answer still waits to be carried out, a run goes to that request from whatever step it had reached,
+  and a settled case stops it. So an approval pays what the card showed, once, also when the process that took the
+  click has died and another run of the case has written to the thread since. A run cannot ask a second time, put a
+  settled case back into the queue, or pay again.
 - **Every step is safe to run twice.** A proposal has one approval request and one audit, however often the step that
   asks for them runs. The transaction that settles a case also stores its reply and its status, so a case cannot be paid
   and then told something else. Once a payment is committed, a repeated step neither judges nor pays it again: it only
-  finishes what comes after. A Slack post that was cut off is sent again (one that Slack refused is recorded on the
-  case; the console shows every open request in any case), and every money movement has an idempotency key.
+  finishes what comes after. What is left to do after a payment is stored (the dispute with the network, the audit's
+  card in Slack) is read from the database, not from a run's state, so the sweeper finishes it for a case whose paying
+  run died, wherever the case's thread is by then. A Slack post that was cut off is sent again (one that Slack refused
+  is recorded on the case; the console shows every open request in any case), and every money movement has an
+  idempotency key.
 - **One owner at a time.** A case that a person has is never paid by a later run or sweep.
 - **An open request can always be answered.** If a run fails for good after it has asked a person, the request stays open,
   and the answer starts the case again at that point, from what is stored with the request: what the approver was shown
   is what runs. A decision that was given but cannot be carried out is counted and handed over with the case. Without
-  that the counters of its stratum would stop, because they read answers in order.
+  that the counters of its stratum would stop, because they read answers in order. A request whose approval carries
+  out nothing (the agent asked for a person, or its proposal was refused and the rule pack has no fix) is stored and
+  shown as the hand-over it is: the card, the console and the MCP tools say that nothing is paid.
 - **Starting up is quiet.** The schema check reads the catalog first and changes only what is missing, one statement per
   transaction, so a new version can start while another one is still working on the same database. An advisory lock lets
   one process check at a time, so two that start together do not both create the same column. LangGraph's own tables are

@@ -1,0 +1,559 @@
+"""What a person is shown is what runs, also when two runs of one case are alive at once and do not agree.
+
+Every run stores what it found as a proposal of its own. A request to a person belongs to one stored proposal, and
+whatever is carried out is read from that row, not from the state of the run that happens to carry it out. While a person
+is asked, or their answer waits to be carried out, every run of the case goes to that request, whatever step it had
+reached. And what is left to do after a payment (the dispute with the network) is read from the database as well. Each
+test here is a situation in which one of these went wrong before."""
+
+import asyncio
+import contextlib
+from types import SimpleNamespace
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import delete, func, select, update
+
+from undebit import ledger
+from undebit.agent.graph import approval_payload, build_graph, executes, settle_up
+from undebit.agent.messages import holding_reply
+from undebit.agent.runner import CaseRunner
+from undebit.db.models import Approval, CaseEvent, Execution, Notification, Proposal, Transaction
+from undebit.domain import Route
+from undebit.evals import scenarios
+from undebit.llm.scripted import ScriptedChatModel, call_tool
+from undebit.worker.sweeper import sweep_once
+
+from .test_e2e import make
+from .test_long_and_broken_runs import SlowModel
+from .test_two_runs import Store, approved, one_more_step_and_then_death, sleep_after, the_case, two_banks
+from .test_upgrade_review import certify_on_sight, only, rows
+
+pytestmark = pytest.mark.db
+
+REFUND = ["PAY_COMPENSATION", "RAISE_BENEFICIARY_DISPUTE", "REVERSE_DEBIT"]
+
+
+def asks_for_a_person() -> ScriptedChatModel:
+    """A model that cannot tell what the complaint is about."""
+    unsure = call_tool("escalate", reason="I cannot tell which payment is meant")
+    return ScriptedChatModel(responder=lambda _messages, _tools: unsure)
+
+
+async def both_at_work(first, slow, second, other, sc) -> tuple[asyncio.Task, asyncio.Task]:
+    """The first run is taken for dead (its process stood still for an hour) while it waits for its model. From then on
+    both runs work on the case, and each of them waits for its model."""
+    first.llm, second.llm = SlowModel(first.llm), SlowModel(second.llm)
+    run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(first.llm.asked.wait(), 10)
+    first.clock.advance(hours=1)
+    sweep = asyncio.create_task(sweep_once(second, other))
+    await asyncio.wait_for(second.llm.asked.wait(), 10)
+    return run, sweep
+
+
+async def done(db) -> list[str]:
+    return sorted(x.action for x in await rows(db, Execution))
+
+
+async def told(db) -> list[str]:
+    return [n.body for n in await rows(db, Notification)]
+
+
+async def disputes(db, sc) -> list[dict]:
+    """The disputes that the network has for the payment."""
+    async with db() as s:
+        return ((await s.get(Transaction, sc.expected.target_txn)).meta or {}).get("disputes", [])
+
+
+class Pause:
+    """Stands one process still right after the next checkpoint that it stores, once `armed`."""
+
+    def __init__(self) -> None:
+        self.armed, self.asleep, self.awake = False, asyncio.Event(), asyncio.Event()
+
+    async def tick(self) -> None:
+        pass
+
+    async def checkpoint_stored(self) -> None:
+        if self.armed and not self.asleep.is_set():
+            self.asleep.set()
+            await self.awake.wait()
+
+
+async def two_stores(db, pause: Pause, second_settings=None, **settings):
+    """As two_banks, but the first process has a connection of its own to the checkpoint store, which `pause` stops."""
+    first, _, second, _, sc = await two_banks(db, second_settings, **settings)
+    shared = InMemorySaver()
+    slow = CaseRunner(first, build_graph(first, Store(shared, pause)))
+    return first, slow, second, CaseRunner(second, build_graph(second, shared)), sc
+
+
+def stands_still_before_its_first_step(runner: CaseRunner) -> tuple[asyncio.Event, asyncio.Event]:
+    """The process has marked its run, and then nothing: its graph has not started."""
+    asleep, awake, invoke = asyncio.Event(), asyncio.Event(), runner.graph.ainvoke
+
+    async def ainvoke(*args, **kwargs):
+        asleep.set()
+        await awake.wait()
+        return await invoke(*args, **kwargs)
+
+    runner.graph.ainvoke = ainvoke
+    return asleep, awake
+
+
+async def approved_and_dead_before_the_payment(db, deps, runner: CaseRunner) -> None:
+    """A person approves the open request, and the process that handles the click dies when it is about to pay."""
+    paying, live_status = asyncio.Event(), deps.rail.live_status
+
+    async def hangs(*_args):
+        paying.set()
+        await asyncio.Event().wait()
+
+    deps.rail.live_status = hangs
+    (request,) = await rows(db, Approval, Approval.status == "PENDING")
+    click = asyncio.create_task(
+        runner.resume(request.case_id, verdict="approve", by="ops", approval_id=request.id)
+    )
+    await asyncio.wait_for(paying.wait(), 10)
+    click.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await click
+    deps.rail.live_status = live_status
+
+
+def dies_after_it_stored(deps, kind: str) -> asyncio.Event:
+    """The process is gone right after the commit that stores an event of this kind, before that step's checkpoint."""
+    dead, sessions = asyncio.Event(), deps.sessions
+    there = select(func.count()).select_from(CaseEvent).where(CaseEvent.kind == kind)
+
+    @contextlib.asynccontextmanager
+    async def and_then_nothing():
+        async with sessions() as s:
+            commit = s.commit
+
+            async def last_commit():
+                await commit()
+                if await s.scalar(there):
+                    dead.set()
+                    await asyncio.Event().wait()
+
+            s.commit = last_commit
+            yield s
+
+    deps.sessions = and_then_nothing
+    return dead
+
+
+# ------------------------------------------------------------------------- two live runs that do not agree
+
+
+@pytest.mark.parametrize(
+    "unsure", [1, 0], ids=["the run that asks is unsure", "the run that sleeps is unsure"]
+)
+async def test_what_a_person_approves_is_what_they_were_shown(db, unsure):
+    """Both runs are alive, and their models do not agree: one finds the refund, the other cannot tell and asks for a
+    person. The first run has stored what it found and sleeps. The second one stores something else and asks a person
+    about it. Then the first run wakes up. The approver's card shows the second run's proposal, and that is what
+    their approval does: it used to carry out what the first run had found."""
+    first, slow, second, other, sc = await two_banks(db)
+    (first, second)[unsure].llm = asks_for_a_person()
+    run, sweep = await both_at_work(first, slow, second, other, sc)
+    asleep, awake = sleep_after(first, "proposal")
+    first.llm.go.set()
+    await asyncio.wait_for(asleep.wait(), 10)
+    second.llm.go.set()
+    await asyncio.wait_for(sweep, 10)
+    awake.set()
+    await asyncio.wait_for(run, 10)
+    (request,) = await rows(db, Approval)
+    card = (await approval_payload(second, request.id))["proposal"]
+    assert request.status == "PENDING" and await done(db) == []
+
+    await other.resume(request.case_id, verdict="approve", by="ops", approval_id=request.id)
+    case = await the_case(db)
+    assert await done(db) == sorted(a["action"] for a in card["executes"])
+    assert await told(db) == [card["reply"]] and case.run_started_at is None
+    if unsure:  # the card said that a person takes the case
+        assert (
+            card["actions"] == [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}] and not card["executes"]
+        )
+        assert case.status == "ESCALATED" and card["reply"] == holding_reply(case.reference)
+    else:
+        assert case.status == "RESOLVED" and await done(db) == REFUND and "refunded ₹3,830" in case.reply
+
+
+async def test_the_case_shows_the_proposal_that_a_person_is_asked_about(db):
+    """Both runs have stored what they found, the unsure one last. The run that found the refund is the one that asks.
+    The case list then shows the kind of case and the payment of the proposal on the card, not of the one stored last."""
+    first, slow, second, other, sc = await two_banks(db)
+    second.llm = asks_for_a_person()
+    run, sweep = await both_at_work(first, slow, second, other, sc)
+    (asleep, awake), (asleep_too, awake_too) = sleep_after(first, "proposal"), sleep_after(second, "proposal")
+    first.llm.go.set()
+    await asyncio.wait_for(asleep.wait(), 10)
+    second.llm.go.set()
+    await asyncio.wait_for(asleep_too.wait(), 10)
+    assert (await the_case(db)).stratum is None  # the unsure run wrote last
+    awake.set()
+    await asyncio.wait_for(run, 10)
+    awake_too.set()
+    await asyncio.wait_for(sweep, 10)
+    case = await the_case(db)
+    (request,) = await rows(db, Approval)
+    card = (await approval_payload(second, request.id))["proposal"]
+    assert sorted(a["action"] for a in card["executes"]) == REFUND
+    assert (case.stratum, case.decision, case.txn_id) == (card["stratum"], "HUMAN", sc.expected.target_txn)
+    assert case.stratum is not None and case.status == "AWAITING_APPROVAL"
+
+
+@pytest.mark.parametrize("thread_says", ["a person takes the case", "there is more to pay"])
+async def test_an_answer_carries_out_the_stored_proposal_whatever_the_thread_says(db, thread_says):
+    """The state of a case's thread is written by whichever run was there last. If it says something else than the
+    stored proposal that the approver is shown, the stored proposal is what their answer carries out."""
+    bank, runner = make(db, None)
+    sc = (await scenarios.build(bank, 1, seed=31, weights=only("upi_p2p_breached")))[0]
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    (request,) = await rows(db, Approval)
+    card = (await approval_payload(bank, request.id))["proposal"]
+    more = [{"action": "REVERSE_DEBIT", "amount_paise": 38_300_00, "reason": ""}]
+    wrong = {"escalate_only": thread_says == "a person takes the case", "executable": more}
+    await runner.graph.aupdate_state(runner.config(case), wrong, as_node="request_approval")
+    await runner.graph.ainvoke(
+        None, runner.config(case), durability="sync"
+    )  # the thread waits again, with that state
+    assert (await runner.pending_interrupt(case.id))["approval_id"] == request.id
+
+    await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
+    paid = {x.action: x.amount_paise for x in await rows(db, Execution)}
+    assert paid == {a["action"]: a["amount_paise"] for a in card["executes"]} and sorted(paid) == REFUND
+    assert (await the_case(db)).status == "RESOLVED"
+
+
+def test_what_an_approval_carries_out_is_read_from_the_stored_proposal():
+    refund = [
+        {"action": "REVERSE_DEBIT", "amount_paise": 1500_00},
+        {"action": "RAISE_BENEFICIARY_DISPUTE", "amount_paise": 0},
+    ]
+    to_a_person = [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}]
+    assert executes(Proposal(actions=refund, guardrail_ok=True)) == refund
+    assert executes(Proposal(actions=to_a_person, guardrail_ok=True)) == []
+    # A request of an earlier release can belong to a proposal that the guardrails refused: approving it pays nothing.
+    assert executes(Proposal(actions=refund, guardrail_ok=False)) == []
+
+
+async def test_a_run_that_pays_alone_pays_what_it_found_itself(db, monkeypatch):
+    """The first run may pay alone and has stored its refund. The second run then stores that it cannot tell. The first
+    one pays what it found and tells the customer so (it used to send the second run's holding reply with the money),
+    and the proposal that is audited is the one that was paid."""
+    first, slow, second, other, sc = await two_banks(db, audit_rate=1.0)
+    certify_on_sight(monkeypatch, first)
+    second.llm = asks_for_a_person()
+    run, sweep = await both_at_work(first, slow, second, other, sc)
+    (asleep, awake), (asleep_too, awake_too) = sleep_after(first, "proposal"), sleep_after(second, "proposal")
+    first.llm.go.set()
+    await asyncio.wait_for(asleep.wait(), 10)
+    second.llm.go.set()
+    await asyncio.wait_for(asleep_too.wait(), 10)
+    awake.set()
+    await asyncio.wait_for(run, 10)
+    awake_too.set()
+    await asyncio.wait_for(sweep, 10)
+
+    case = await the_case(db)
+    (audit,) = await rows(db, Approval)
+    (paid,) = await rows(db, Proposal, Proposal.id == audit.proposal_id)
+    assert (case.status, case.decision, case.run_started_at) == ("RESOLVED", "AUTO", None)
+    assert audit.audit and {x.proposal_id for x in await rows(db, Execution)} == {paid.id}
+    assert (
+        await done(db) == REFUND
+        and await told(db) == [paid.outgoing_reply]
+        and "refunded ₹3,830" in case.reply
+    )
+
+
+async def test_a_run_that_wakes_up_after_another_proposal_was_paid_raises_no_dispute(db):
+    """A person approved a refund with a dispute, and the process that was to pay it stood still. The network returned
+    the money late, so the process that took over asked again, and only the compensation was approved and paid. Then the
+    first process wakes up, with the refund and the dispute still in its state. It used to raise that dispute."""
+    pause = Pause()
+    first, slow, second, other, sc = await two_stores(db, pause)
+    await slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    (request,) = await rows(db, Approval)
+    pause.armed = True
+    run = asyncio.create_task(
+        slow.resume(request.case_id, verdict="approve", by="ops", approval_id=request.id)
+    )
+    await asyncio.wait_for(pause.asleep.wait(), 10)
+    assert [r.status for r in await rows(db, Approval)] == ["APPROVED"] and await done(db) == []
+    async with db() as s:
+        txn = await s.get(Transaction, sc.expected.target_txn)
+        await ledger.apply_rail_reversal(s, txn, txn.amount_paise, "late", second.now())
+        await s.commit()
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+    (again,) = await rows(db, Approval, Approval.status == "PENDING")
+    card = (await approval_payload(second, again.id))["proposal"]
+    assert [a["action"] for a in card["executes"]] == ["PAY_COMPENSATION"]
+    await other.resume(again.case_id, verdict="approve", by="ops", approval_id=again.id)
+    assert await done(db) == ["PAY_COMPENSATION"]
+
+    pause.awake.set()
+    await asyncio.wait_for(run, 10)
+    case = await the_case(db)
+    assert (case.status, case.run_started_at) == ("RESOLVED", None) and await done(db) == ["PAY_COMPENSATION"]
+    assert await told(db) == [card["reply"]] and await disputes(db, sc) == []
+
+
+async def test_a_decision_that_the_gate_stopped_is_not_carried_out_alone_after_a_restart(db, monkeypatch):
+    """The agent decided alone. When it came to pay, the kill switch was on: it stored that a person decides, and its
+    process died before the checkpoint of that step. The switch is off again when the case is recovered. The stored
+    proposal says that a person decides, so a person is asked. It used to be paid without one, and shown as a person's
+    decision."""
+    first, slow, second, other, sc = await two_banks(db)
+    certify_on_sight(monkeypatch, first)
+    asleep, awake = sleep_after(first, "proposal")
+    run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(asleep.wait(), 10)
+    first.settings.kill_switch = True  # somebody stops the agent, in this process
+    dead = dies_after_it_stored(first, "execution_stopped")
+    awake.set()
+    await asyncio.wait_for(dead.wait(), 10)
+    run.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await run
+
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+    case = await the_case(db)
+    (request,) = await rows(db, Approval)
+    assert (case.status, case.decision) == ("AWAITING_APPROVAL", "HUMAN") and await done(db) == []
+    assert (request.status, request.audit) == ("PENDING", False)
+    case = await approved(db, other)
+    (executed,) = await rows(db, CaseEvent, CaseEvent.kind == "executed")
+    assert case.decision == "HUMAN" and executed.data["decision"] == "HUMAN" and await done(db) == REFUND
+
+
+async def test_a_proposal_that_was_refused_twice_is_shown_as_the_hand_over_it_is(db):
+    """The agent proposes a refund for a payment that the rules do not cover (a card payment abroad), twice. The
+    guardrails refuse it, and the rule pack has no resolution of its own to offer. The request that a person gets used
+    to show the refused refund under "approve and execute", although an approval paid nothing. It now shows what an
+    approval does: nothing is carried out, a person takes the case, and the customer gets the holding reply."""
+    bank, runner = make(db, None)
+    sc = (await scenarios.build(bank, 1, seed=5, weights=only("international_card")))[0]
+    refund = call_tool(
+        "propose_resolution",
+        txn_id=sc.expected.target_txn,
+        actions=[{"action": "REVERSE_DEBIT", "amount_rupees": 1500}],
+        customer_message="We have refunded ₹1,500.",
+        rationale="The customer was debited.",
+    )
+    bank.llm = ScriptedChatModel(responder=lambda _messages, _tools: refund)
+    case = await runner.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    (request,) = await rows(db, Approval)
+    card = (await approval_payload(bank, request.id))["proposal"]
+    assert card["actions"] == [{"action": "ESCALATE_TO_HUMAN", "amount_paise": 0}] and card["executes"] == []
+    assert (card["source"], card["reply_source"], card["model_draft"]) == ("policy", "code", None)
+    assert card["reply"] == holding_reply(case.reference) and "no resolution" in card["rationale"]
+    stored = {p.source: p for p in await rows(db, Proposal) if p.id == request.proposal_id or p.attempt == 2}
+    assert (
+        stored["llm"].guardrail_ok is False and stored["llm"].outgoing_reply is None
+    )  # kept, as what was refused
+
+    await runner.resume(case.id, verdict="approve", by="ops", approval_id=request.id)
+    case = await the_case(db)
+    assert case.status == "ESCALATED" and await done(db) == [] and await told(db) == [card["reply"]]
+
+
+# ------------------------------------------------------------------------- an answer that still has to be carried out
+
+
+@pytest.mark.parametrize("then", ["goes on", "dies after one more checkpoint"])
+@pytest.mark.parametrize("answer", ["applied", "only claimed"])
+@pytest.mark.parametrize(
+    "stood_still", ["before its first step", "in triage, sure of fraud", "after it decided alone"]
+)
+async def test_an_approved_payment_is_made_wherever_an_overtaken_run_left_the_thread(
+    db, monkeypatch, stood_still, answer, then
+):
+    """A run stands still, another process takes the case over and asks a person, and the answer is approve. The
+    process that handles the click dies: before it has applied the decision, or before it has paid. Then the first run
+    wakes up at a step that the case has long left behind, and writes to the case's thread. Whoever goes on from there
+    (that run itself or, if it dies too, the sweeper) is at such a step. These steps used to stop there, and the
+    approved payment was never made."""
+    pause, alone = Pause(), stood_still == "after it decided alone"
+    first, slow, second, other, sc = await two_stores(db, pause, {"kill_switch": True} if alone else None)
+    if alone:
+        certify_on_sight(monkeypatch, first)
+        asleep, awake = sleep_after(first, "proposal")
+    elif stood_still == "in triage, sure of fraud":  # its next step hands the case to the fraud team
+        fraud = SimpleNamespace(
+            route=Route.FRAUD, confidence=0.9, top=[("fraud", 0.9)], fraud_probability=1.0
+        )
+        first.intent = SimpleNamespace(
+            meta={}, fraud_threshold=lambda cap: cap, predict=lambda _message: fraud
+        )
+        asleep, awake = sleep_after(first, "triage")
+    else:
+        asleep, awake = stands_still_before_its_first_step(slow)
+    run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(asleep.wait(), 10)
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+    if answer == "applied":
+        await approved_and_dead_before_the_payment(db, second, other)
+    else:  # the click was stored, and its process died at once
+        async with db() as s:
+            claim = {
+                "status": "CLAIMED",
+                "verdict": "approve",
+                "decided_by": "ops",
+                "decided_at": second.now(),
+            }
+            await s.execute(update(Approval).values(**claim))
+            await s.commit()
+
+    pause.armed = then != "goes on"
+    awake.set()
+    if pause.armed:
+        await asyncio.wait_for(pause.asleep.wait(), 10)
+        run.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(run, 10)
+    for _ in range(2):
+        first.clock.advance(hours=1)
+        await sweep_once(second, other)
+    case = await the_case(db)
+    assert (case.status, case.run_started_at) == ("RESOLVED", None) and await done(db) == REFUND
+    assert [r.status for r in await rows(db, Approval)] == ["APPROVED"] and await told(db) == [case.reply]
+
+
+class SleepsAtTheInterrupt(InMemorySaver):
+    """One process's connection to the checkpoint store. It stands still while it stores that its run waits for a
+    person."""
+
+    def __init__(self, shared: InMemorySaver) -> None:
+        super().__init__()
+        self.storage, self.writes, self.blobs = shared.storage, shared.writes, shared.blobs
+        self.asleep, self.awake = asyncio.Event(), asyncio.Event()
+
+    async def aput_writes(self, config, writes, task_id, task_path=""):
+        if any(channel == "__interrupt__" for channel, _ in writes):
+            self.asleep.set()
+            await self.awake.wait()
+        await super().aput_writes(config, writes, task_id, task_path)
+
+
+async def test_a_run_that_ends_does_not_clear_the_marker_of_the_run_that_took_its_place(db):
+    """The sandbox's clock stands still until somebody moves it, so two runs can mark a case at the same time of day. The
+    first run stands still while it stores that it waits for a person. The click is handled by another process, which
+    dies when it is about to pay. The first run then ends as usual and clears its marker. That must not be the marker of
+    the process that died: the sweeper finds the approved case by it."""
+    first, _, second, _, sc = await two_banks(db)
+    shared = InMemorySaver()
+    store = SleepsAtTheInterrupt(shared)
+    slow, other = (
+        CaseRunner(first, build_graph(first, store)),
+        CaseRunner(second, build_graph(second, shared)),
+    )
+    run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(store.asleep.wait(), 10)
+    await approved_and_dead_before_the_payment(db, second, other)
+    store.awake.set()
+    await asyncio.wait_for(run, 10)
+    assert (await the_case(db)).run_started_at is not None and await done(db) == []
+
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+    case = await the_case(db)
+    assert (case.status, case.run_started_at) == ("RESOLVED", None) and await done(db) == REFUND
+
+
+async def test_a_case_that_is_being_paid_is_not_handed_to_a_person_at_the_same_moment(db):
+    """After its fourth restart in a row the sandbox gives a case up, at the moment at which the approver's click is being
+    paid. The hand-over waits for the payment and then finds the case settled. It used to read the case before the
+    payment was stored: the customer got the refund, then the message that a colleague is looking at the case, and the
+    paid case sat in the queue of a person."""
+    first, slow, _, _, sc = await two_banks(db)
+    await slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    alerts: list[str] = []
+
+    async def notify(payload):
+        alerts.append(payload["kind"])
+
+    first.notify_approval = notify
+    paying, go, live_status = asyncio.Event(), asyncio.Event(), first.rail.live_status
+
+    async def slowly(s, txn):
+        paying.set()
+        await go.wait()
+        return await live_status(s, txn)
+
+    first.rail.live_status = slowly
+    (request,) = await rows(db, Approval)
+    click = asyncio.create_task(
+        slow.resume(request.case_id, verdict="approve", by="ops", approval_id=request.id)
+    )
+    await asyncio.wait_for(paying.wait(), 10)
+    given_up = asyncio.create_task(slow.give_up(request.case_id, "its run was cut off by 3 restarts"))
+    await asyncio.sleep(0.2)
+    assert not given_up.done()  # it waits for the payment
+    go.set()
+    await asyncio.wait_for(asyncio.gather(click, given_up), 10)
+    case = await the_case(db)
+    assert case.status == "RESOLVED" and "refunded ₹3,830" in case.reply
+    assert await told(db) == [case.reply] and alerts == []
+
+
+# ------------------------------------------------------------------------- what is left to do after a payment
+
+
+async def test_the_dispute_is_raised_although_the_payer_died_and_the_thread_is_elsewhere(db):
+    """The process that pays dies right after the payment is stored, before it has raised the dispute with the network. A
+    run that was overtaken earlier writes to the case's thread after that, so the thread no longer leads to the step that
+    paid. The sweeper reads what is left to do from the database. The dispute used to be forgotten."""
+    first, slow, second, other, sc = await two_banks(db)
+    first.llm = SlowModel(first.llm)
+    run = asyncio.create_task(slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message))
+    await asyncio.wait_for(first.llm.asked.wait(), 10)
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+
+    raising, raise_dispute = asyncio.Event(), second.rail.raise_dispute
+
+    async def hangs(*_args):
+        raising.set()
+        await asyncio.Event().wait()
+
+    second.rail.raise_dispute = hangs
+    (request,) = await rows(db, Approval)
+    click = asyncio.create_task(
+        other.resume(request.case_id, verdict="approve", by="ops", approval_id=request.id)
+    )
+    await asyncio.wait_for(raising.wait(), 10)
+    click.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await click
+    second.rail.raise_dispute = raise_dispute
+    assert await done(db) == ["PAY_COMPENSATION", "REVERSE_DEBIT"] and await disputes(db, sc) == []
+
+    await one_more_step_and_then_death(first, run)
+    first.clock.advance(hours=1)
+    assert (await sweep_once(second, other))["recovered"] == 1
+    case = await the_case(db)
+    assert (case.status, case.run_started_at) == ("RESOLVED", None) and await done(db) == REFUND
+    assert len(await disputes(db, sc)) == 1 and len(await told(db)) == 1
+
+
+async def test_two_processes_that_find_the_dispute_missing_raise_it_once(db):
+    first, slow, second, _, sc = await two_banks(db)
+    await slow.open(customer_id=sc.customer_id, channel="chat", message=sc.message)
+    case = await approved(db, slow)
+    async with db() as s:  # as if the process had died before it raised the dispute
+        await s.execute(delete(Execution).where(Execution.action == "RAISE_BENEFICIARY_DISPUTE"))
+        txn = await s.get(Transaction, sc.expected.target_txn)
+        txn.meta = {k: v for k, v in txn.meta.items() if k != "disputes"}
+        await s.commit()
+    await asyncio.gather(settle_up(first, case.id), settle_up(second, case.id))
+    assert await done(db) == REFUND and len(await disputes(db, sc)) == 1
+    assert await rows(db, CaseEvent, CaseEvent.kind == "dispute_failed") == []

@@ -584,6 +584,7 @@ def create_app(
                         max_amount_paise=settings.autonomy_max_amount_paise,
                         max_pending_audits=settings.autonomy_max_pending_audits,
                         max_answer_age_hours=settings.autonomy_max_answer_age_hours,
+                        compensation_per_day_paise=app.deps.policy.pack.compensation_per_day_paise,
                     )
                     if r.certified
                     else None,
