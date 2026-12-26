@@ -310,8 +310,7 @@ class CaseRunner:
     async def recover(self, case_id: str, seen: datetime | None) -> bool:
         """Re-drive a case whose run stopped half way (process restart, crash, a task cancelled at
         shutdown). `seen` is the run marker with which it was found. Every step is safe to run again: approvals are
-        reused and every money movement has an idempotency key. Returns True if there was a run
-        to finish."""
+        reused and every money movement has an idempotency key. Returns True if there was a run to finish."""
         async with self.lock(case_id):
             marker = await self._take_over(case_id, seen)
             if marker is None:

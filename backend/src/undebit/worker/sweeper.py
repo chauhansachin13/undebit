@@ -1,10 +1,11 @@
 """The sweeper: the always-on part of Undebit.
 
 Every tick it (1) pulls what the network reported (status changes, reversal files), (2) closes cases that
-were waiting on the network once the money is back on time, (3) re-drives cases whose run stopped half way and raises
-disputes that a payment left undone, and (4) opens a case for every payment whose TAT has passed with money still owed or compensation unpaid,
-whether or not the customer complained (RBI: compensation is paid "suo moto, without waiting for a
-complaint"). Only unsettled payments are scanned, so the work does not grow with history.
+were waiting on the network once the money is back on time, (3) re-drives cases whose run stopped half way
+and raises the disputes that a payment left undone, and (4) opens a case for every payment whose TAT has passed
+with money still owed or compensation unpaid, whether or not the customer complained (RBI: compensation is paid
+"suo moto, without waiting for a complaint"). Only unsettled payments are scanned, so the work does not grow
+with history.
 A PostgreSQL advisory lock makes sure only one sweeper runs at a time across processes.
 """
 
@@ -16,7 +17,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, or_, select, text
+from sqlalchemy import Text, and_, cast, exists, func, or_, select, text
 from sqlalchemy.orm import aliased
 
 from undebit import ledger
@@ -36,7 +37,7 @@ BLOCKING_STATES = [
     CaseStatus.ESCALATED.value,
 ]
 STALE_AFTER = timedelta(minutes=30)
-CLAIM_STALE_AFTER = timedelta(minutes=5)  # a claimed decision is applied within seconds
+CLAIM_STALE_AFTER = timedelta(minutes=5)  # an answer is applied and carried out within seconds
 DISPUTE_WITHIN = timedelta(days=30)  # how long after a payment a missing dispute is still looked for
 DISPUTE_RETRY = timedelta(hours=6)  # after the network refused one
 PAGE = 500
@@ -84,11 +85,15 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
                 stats["closed_waiting"] += 1
         await s.commit()
 
-    # (3) runs that stopped half way (a crashed process, a task cancelled at shutdown) or decisions
-    # claimed but never applied
+    # (3) runs that stopped half way (a crashed process, a task cancelled at shutdown), answers that nobody carried
+    # out, and disputes that were not raised
     stats["recovered"] = await recover_cases(runner, await cut_off_cases(deps, now=now))
     for case_id in await missing_disputes(deps, now):
-        await settle_up(deps, case_id)
+        try:
+            await settle_up(deps, case_id)
+        except Exception as exc:  # one broken case must not stop the others
+            stats["errors"] += 1
+            log.warning("sweeper.settle_up_failed", case_id=case_id, error=str(exc))
 
     # (4) unsettled payments past their deadline with something still owed
     due: list[tuple[str, str]] = []
@@ -178,18 +183,26 @@ async def sweep_once(deps: Deps, runner: CaseRunner, *, limit: int = 50) -> dict
 
 
 async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> dict[str, datetime | None]:
-    """Cases whose run stopped half way, and cases with a decision that was claimed but never applied, each with the run
-    marker it has.
+    """Cases whose run stopped half way, and cases where a person has answered and nobody carries the answer out, each
+    with the run marker it has.
 
     With `now`, only those that have looked stuck for a while: another process may still be running them (it
     refreshes the case's marker every minute). Without it, all of them, which is right only where no other
     process runs cases and none has started yet (the one-process sandbox, at startup)."""
     unfinished: Any = Case.status.in_([CaseStatus.OPEN.value, CaseStatus.INVESTIGATING.value])
     marked: Any = Case.run_started_at.is_not(None)  # the run marker was never cleared
-    claimed = (
+    # A person has answered, and the case still waits for them: the answer is not applied yet, or whoever applied it went
+    # no further. No marker is needed for this, since that may have been a run that was taken for dead.
+    asked = aliased(Approval)
+    newest = select(func.max(asked.seq)).where(asked.case_id == Case.id, asked.audit.is_(False))
+    answered = (
         select(Case.id, Case.run_started_at)
         .join(Approval, Case.id == Approval.case_id)
-        .where(Approval.status == "CLAIMED")
+        .where(
+            Case.status == CaseStatus.AWAITING_APPROVAL.value,
+            Approval.seq == newest.scalar_subquery(),
+            Approval.status != "PENDING",
+        )
     )
     if now is not None:
         unfinished = and_(
@@ -197,10 +210,10 @@ async def cut_off_cases(deps: Deps, *, now: datetime | None = None) -> dict[str,
         )
         marked = Case.run_started_at < now - STALE_AFTER
         since = now - CLAIM_STALE_AFTER
-        claimed = claimed.where(Approval.decided_at < since, _no_sign_of_life(since))
+        answered = answered.where(Approval.decided_at < since, _no_sign_of_life(since))
     async with deps.sessions() as s:
         stale = (await s.execute(select(Case.id, Case.run_started_at).where(or_(unfinished, marked)))).all()
-        decided = (await s.execute(claimed)).all()
+        decided = (await s.execute(answered)).all()
     return {case_id: marker for case_id, marker in (*stale, *decided)}
 
 
@@ -208,29 +221,28 @@ async def missing_disputes(deps: Deps, now: datetime) -> list[str]:
     """Cases that were paid by a proposal which names a dispute with the network, where that dispute was not raised: the
     run that paid died right after the payment, or the network refused. This is read from what was carried out and not
     from a run or its marker, so it does not matter how that run went away. A run that has only just paid is given time
-    to raise it itself, and money that the network has returned since needs no dispute."""
+    to raise it itself. Whether the network still owes the money is looked at where the dispute is raised."""
     dispute, other = ActionType.RAISE_BENEFICIARY_DISPUTE.value, aliased(Execution)
-    of_the_case = other.case_id == Execution.case_id
-    raised = exists().where(of_the_case, other.proposal_id == Execution.proposal_id, other.action == dispute)
+    raised = exists().where(other.proposal_id == Execution.proposal_id, other.action == dispute)
     refused = exists().where(
         CaseEvent.case_id == Execution.case_id,
         CaseEvent.kind == "dispute_failed",
         CaseEvent.at > now - DISPUTE_RETRY,
     )
     async with deps.sessions() as s:
-        paid = await s.execute(
-            select(Execution.case_id, Proposal.actions)
+        found = await s.scalars(
+            select(Execution.case_id)
             .join(Proposal, Proposal.id == Execution.proposal_id)
             .where(
                 Execution.executed_at.between(now - DISPUTE_WITHIN, now - STALE_AFTER),
                 Execution.action == ActionType.REVERSE_DEBIT.value,
-                ledger.network_owes(Execution.txn_id) > 0,
+                cast(Proposal.actions, Text).contains(dispute),
                 ~raised,
                 ~refused,
             )
             .order_by(Execution.id)
         )
-        return [case_id for case_id, actions in paid if any(a["action"] == dispute for a in actions)]
+        return list(found.all())
 
 
 def _no_sign_of_life(since: datetime) -> Any:

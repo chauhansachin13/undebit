@@ -226,10 +226,12 @@ are structured JSON.
   one it saw when it looked for dead runs, so a run that shows a sign of life in between keeps its case. A mark is the
   time with a random fraction of a second, so no two runs hold the same one, also where the clock stands still (the
   sandbox's does until somebody moves it). The hand-over after three failures takes the case's row lock first: a payment
-  of the same case that is being stored at that moment is waited for and seen, not overwritten. A decision that the
-  gate stopped at the moment of payment is stored as a person's on its proposal, so no later run of the case carries it
-  out alone, also if the gate would allow it by then. On shutdown the API
-  first waits up to 20 seconds for runs in flight.
+  of the same case that is being stored at that moment is waited for and seen, not overwritten. A decision that the gate
+  stopped at the moment of payment is stored as a person's on its proposal, so no later run of the case carries it out
+  alone, also if the gate would allow it by then. Work that must not be lost does not hang on the mark, because a run
+  that was taken for dead has none: a case that still waits for a person who has answered is found by that alone after
+  five minutes, whoever applied the answer and went no further. On shutdown the API first waits up to 20 seconds for
+  runs in flight.
 - **Two runs of a case can overlap, and need not agree.** A machine that was suspended wakes up long after another
   process went on with its case, and the two runs can have got different answers from their models. Three rules keep
   that safe. Each run stores what it found as a proposal of its own: the id is made from the step and from what the
@@ -281,6 +283,11 @@ are structured JSON.
 - **The sweeper only scans what can still be owed.** Payments are marked settled when nothing more can be owed, so the
   scan does not grow with history, and a payment that a person owns is never reopened automatically. It also waits
   while a complaint from the same customer has not yet worked out which payment it is about.
+- **Lookups stay cheap as the history grows.** Every step of a case looks up the request and the payments of its
+  proposal, and both columns have an index. To check it, run `undebit eval --cases 2000 --chaos 0.03 --use-risk --seed
+  42` and read `seq_scan` and `seq_tup_read` in `pg_stat_user_tables`: without the two indexes `approvals` and
+  `executions` were read from end to end 8,857 times (8.3 million rows), with them 232 times (47 thousand rows), with
+  the same outcome in every case.
 - **Fail closed.** With no trained risk model, nothing runs autonomously; Slack buttons stay off until an approver list
   is set; the customer endpoint needs a channel token outside development.
 

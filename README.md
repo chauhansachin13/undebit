@@ -394,6 +394,12 @@ Adding the ideas from the papers, and reviewing that work, taught more:
   the database. Tests: `backend/tests/test_shown_is_what_runs.py`. Two more play random histories of freezes, kills and
   lost writes and check the same rules after each one (`backend/tests/test_interleavings.py`,
   `backend/tests/test_random_worlds.py`).
+- **Look for the work that is undone, not for the worker that died.** The sweeper found unfinished cases by the marker
+  of the run that left them. A run that was taken for dead has no marker. When such a run woke up, applied an approval
+  and then really died, the approved payment was never made, and in the same way a dispute with the network was
+  forgotten. The sweeper now asks the database what is undone: a case that still waits although its request is answered,
+  and a refund whose dispute was not raised. Reading the database's own counters for this also showed two missing
+  indexes, so that every case had read two whole tables several times ([docs/DESIGN.md](docs/DESIGN.md), section 11).
 - **A model that cannot be called looks very careful.** With a wrong endpoint every case failed and went to a person, and
   the report said "0 wrong outcomes". Reports now count the cases where the agent itself failed and say so first.
 - **A checker looks good on the sentences written beside it.** The check of the model's wording passed all its tests. On

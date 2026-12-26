@@ -255,7 +255,7 @@ async def _raise_dispute(deps: Deps, case: Case, proposal: Proposal) -> None:
             txn = await s.get(Transaction, proposal.txn_id, with_for_update=True)
             if await s.scalar(select(Execution).where(Execution.idempotency_key == key)) is not None:
                 return
-            if await s.scalar(select(ledger.network_owes(proposal.txn_id))) <= 0:
+            if await ledger.network_owes(s, proposal.txn_id) <= 0:
                 return  # it has returned the money since: there is nothing to dispute
             ref = await deps.rail.raise_dispute(s, txn, f"case {case.reference}")
             s.add(

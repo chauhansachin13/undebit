@@ -45,6 +45,16 @@ _ADDED: tuple[tuple[str, str, str], ...] = (
     ),
     ("approvals", "ix_approvals_seq", "CREATE INDEX IF NOT EXISTS ix_approvals_seq ON approvals (seq)"),
     (
+        "approvals",
+        "ix_approvals_proposal_id",
+        "CREATE INDEX IF NOT EXISTS ix_approvals_proposal_id ON approvals (proposal_id)",
+    ),
+    (
+        "executions",
+        "ix_executions_proposal_id",
+        "CREATE INDEX IF NOT EXISTS ix_executions_proposal_id ON executions (proposal_id)",
+    ),
+    (
         "executions",
         "ix_executions_executed_at",
         "CREATE INDEX IF NOT EXISTS ix_executions_executed_at ON executions (executed_at)",

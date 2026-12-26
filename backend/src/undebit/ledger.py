@@ -17,7 +17,6 @@ import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -234,14 +233,14 @@ async def pay_compensation(
     )
 
 
-def network_owes(txn_id: Any) -> Any:
-    """SQL: what the network still has to return for a payment that we refunded first, in paise."""
-    return (
+async def network_owes(session: AsyncSession, txn_id: str) -> int:
+    """What the network still has to return for a payment that we refunded first, in paise."""
+    owed = await session.scalar(
         select(func.coalesce(func.sum(LedgerEntry.debit_paise - LedgerEntry.credit_paise), 0))
         .join(Journal, Journal.id == LedgerEntry.journal_id)
         .where(Journal.txn_id == txn_id, LedgerEntry.account_id == RECEIVABLE)
-        .scalar_subquery()
     )
+    return int(owed)
 
 
 # ---------------------------------------------------------------------------------------------- facts

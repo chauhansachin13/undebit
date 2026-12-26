@@ -184,7 +184,7 @@ class Approval(Base):
     __tablename__ = "approvals"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
-    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"), index=True)
     # PENDING -> CLAIMED (a person decided; the graph has not applied it yet) -> APPROVED | REJECTED | TAKEN_OVER
     status: Mapped[str] = mapped_column(String(16), index=True)
     verdict: Mapped[str | None] = mapped_column(
@@ -208,7 +208,7 @@ class Execution(Base):
     __tablename__ = "executions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
-    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"), index=True)
     action: Mapped[str] = mapped_column(String(40))
     amount_paise: Mapped[int] = mapped_column(BigInteger, default=0)
     txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))

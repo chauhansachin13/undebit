@@ -58,8 +58,8 @@ MOSTLY_YES = ("approve", "approve", "approve", "approve", "reject", "take_over")
 ALL_MODELS = ("same", "clumsy", "escalates")
 # What a world is drawn from (see World). The first five have a long life with one event after the other; in the others
 # ("d": dense) a run stands still, another takes the case over, a person clicks and processes die, in every order. In
-# the last three ("t": time) more than a day can pass between two sweeps, and in "tswitch" somebody also turns the stop
-# switch on and off while the processes run.
+# the last four ("t": time) more than a day can pass between two sweeps, in "tswitch" somebody also turns the stop switch
+# on and off while the processes run, and in "tearly" most of those who click or go on die soon after.
 SETUPS = {
     "person": {"auto": False},
     "auto": {"auto": True},
@@ -78,6 +78,7 @@ SETUPS = {
     "tperson": {"auto": False, "dense": True, "hours": (1, 1, 30), "verdicts": MOSTLY_YES},
     "tmixed": {"dense": True, "hours": (1, 1, 30), "verdicts": MOSTLY_YES},
     "tswitch": {"dense": True, "hours": (1, 30), "verdicts": MOSTLY_YES, "switch": True},
+    "tearly": {"auto": False, "dense": True, "hours": (1, 30), "verdicts": MOSTLY_YES, "early": True},
 }
 MODELS = {  # "same" is the model that every process has anyway: it is right at once
     "clumsy": lambda: make_scripted_model(1.0, seed=2, kinds=("amount_typo",)),  # right on the second try
@@ -89,7 +90,8 @@ FEW = 6  # seeds 0 to 5 of every setup run by default
 # named was never raised with the network. In "auto" two runs marked the case at the same time of day (the simulated
 # clock stood still), the one that ended cleared the other's marker, and an approved payment was never made. In "tswitch"
 # a run woke up a day after the stop switch had sent its proposal to a person, and asked a second time beside that
-# request, which could then never be answered.
+# request, which could then never be answered. In "tearly" a click died as soon as it was stored, a run that had been
+# taken for dead applied it and died too, and nobody ever made the approved payment.
 HARD = [
     ("dperson", 111),
     ("dperson", 158),
@@ -100,6 +102,7 @@ HARD = [
     ("tmixed", 70),
     ("auto", 101),
     ("tswitch", 391),
+    ("tearly", 312),
 ]
 RANGE = os.environ.get("UNDEBIT_TEST_WORLDS")
 
@@ -331,7 +334,8 @@ class World:
     kill switch were on in some of them). models: what the model of a process can be like (see MODELS). heartbeats: how
     often a run can refresh its marker, in seconds. verdicts: what a person can click. dense: see SETUPS. hours: how long
     after the last event a sweep of a dense world can come (None: always an hour). switch: whether the stop switch is
-    turned in a dense world, in one process at a time (each reads its settings when it starts)."""
+    turned in a dense world, in one process at a time (each reads its settings when it starts). early: in a dense world,
+    most of the processes that take a click or go on die soon after."""
 
     def __init__(
         self,
@@ -348,10 +352,12 @@ class World:
         dense: bool = False,
         hours=None,
         switch: bool = False,
+        early: bool = False,
     ) -> None:
         self.db, self.engine, self.monkeypatch, self.pick = db, engine, monkeypatch, random.Random(seed)
         self.kinds, self.auto, self.models, self.heartbeats = kinds, auto, models, heartbeats
-        self.verdicts, self.dense, self.hours, self.switch = verdicts, dense, hours, switch
+        self.verdicts, self.dense, self.hours = verdicts, dense, hours
+        self.switch, self.early = switch, early
         self.lines: list[str] = []  # everything that happened, in its order
         self.errors: list[str] = []
         self.processes: list[Process] = []
@@ -544,6 +550,13 @@ class World:
                 process.plan(pick.choice(["fail", "lose"]), pick.randint(1, most))
             return will(process)
 
+        clicks, goes_on = {}, {"kill": 0.25, "most": 10}
+        if self.early:
+            clicks, goes_on = (
+                {"kill": 0.8, "freeze": 0.1, "most": 5},
+                {"kill": 0.7, "freeze": 0.1, "most": 16},
+            )
+
         async def sweep(hours: float, **odds) -> None:
             self.clock.advance(hours=hours)
             p = self.new_process()
@@ -562,7 +575,7 @@ class World:
                 r = requests[-1]
                 p = self.new_process()
                 verdict = pick.choice(self.verdicts)
-                self.trace(f"a person clicks {verdict} at {p.name} on {r.id[-4:]}" + how(p))
+                self.trace(f"a person clicks {verdict} at {p.name} on {r.id[-4:]}" + how(p, **clicks))
                 self.start(
                     p, "click", p.runner.resume(r.case_id, verdict=verdict, by="ops", approval_id=r.id)
                 )
@@ -572,7 +585,7 @@ class World:
             frozen = [p for p in self.processes if not p.dead and p.gate is not None]
             if frozen:
                 p = pick.choice(frozen)
-                self.trace(f"{p.name} goes on" + how(p, 0.25, 0.35, 10))
+                self.trace(f"{p.name} goes on" + how(p, **goes_on))
                 p.thaw()
                 await self.quiet()
 
@@ -592,6 +605,8 @@ class World:
             await turn_the_switch()
         await sweep(1, kill=0.15, freeze=0.3, most=50)
         events = [move, move, move, click, click, later_sweep, back]
+        if self.early:
+            events += [move, click, click]
         if self.switch:
             events += [turn_the_switch, turn_the_switch]
         for _ in range(pick.randint(3, 9)):
