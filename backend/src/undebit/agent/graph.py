@@ -255,6 +255,8 @@ async def _raise_dispute(deps: Deps, case: Case, proposal: Proposal) -> None:
             txn = await s.get(Transaction, proposal.txn_id, with_for_update=True)
             if await s.scalar(select(Execution).where(Execution.idempotency_key == key)) is not None:
                 return
+            if await s.scalar(select(ledger.network_owes(proposal.txn_id))) <= 0:
+                return  # it has returned the money since: there is nothing to dispute
             ref = await deps.rail.raise_dispute(s, txn, f"case {case.reference}")
             s.add(
                 Execution(
@@ -269,7 +271,7 @@ async def _raise_dispute(deps: Deps, case: Case, proposal: Proposal) -> None:
                 )
             )
             await s.commit()
-    except Exception as exc:  # the money is already right; the dispute can be raised again later
+    except Exception as exc:  # the money is already right, and the sweeper tries again (missing_disputes)
         async with deps.sessions() as s:
             await add_event(
                 s, case.id, "dispute_failed", "system", now, text=f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -280,8 +282,8 @@ async def _raise_dispute(deps: Deps, case: Case, proposal: Proposal) -> None:
 async def settle_up(deps: Deps, case_id: str) -> None:
     """What is left to do after the commit that carried a proposal out: the dispute with the network, and the audit's
     card in Slack. It is read from the stored rows, not from a run's state, so whoever finds it undone can do it: the
-    run that paid, or the sweeper, for a case whose run died after the payment while another run of the case (see
-    CaseRunner) moved the thread elsewhere. Doing it twice changes nothing."""
+    run that paid, or the sweeper, for a case whose run died after the payment, wherever another run of the case (see
+    CaseRunner) has moved the thread since. Doing it twice changes nothing."""
     async with deps.sessions() as s:
         case = await s.get(Case, case_id)
         ran = (await s.scalars(select(Execution).where(Execution.case_id == case_id))).all()
@@ -386,9 +388,15 @@ def build_graph(deps: Deps, checkpointer: Any = None):
         if case.status != CaseStatus.AWAITING_APPROVAL.value:
             raise RunTakenOver(case.id)
         request = await strata.newest_request(s, case.id)
-        if request is None or request.proposal_id in (state.get("proposal_id"), state.get("instead_of")):
-            return None  # this run's own request, or the one before it, whose facts have changed
-        return await state_at(s, request)
+        if request is None:
+            return None
+        # This run's own request. Not so for a run that decided alone: the request about the same proposal is then
+        # another run's, which the gate stopped.
+        own = request.proposal_id == state.get("proposal_id") and state.get("decision") != Decision.AUTO.value
+        # The request before it: it was answered, and then the facts changed. While it is open nobody asks again, since
+        # only the newest request of a case can be answered.
+        before = request.proposal_id == state.get("instead_of") and request.status not in strata.UNANSWERED
+        return None if own or before else await state_at(s, request)
 
     # ------------------------------------------------------------------------------------ triage
     async def triage(state: CaseState) -> dict[str, Any]:

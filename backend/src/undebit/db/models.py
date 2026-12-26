@@ -214,7 +214,7 @@ class Execution(Base):
     txn_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))
     journal_id: Mapped[str | None] = mapped_column(ForeignKey("journals.id"))
     external_ref: Mapped[str | None] = mapped_column(String(80))
-    executed_at: Mapped[datetime] = mapped_column(TS)
+    executed_at: Mapped[datetime] = mapped_column(TS, index=True)  # the sweeper looks through the recent ones
     idempotency_key: Mapped[str] = mapped_column(String(160), unique=True)
 
 

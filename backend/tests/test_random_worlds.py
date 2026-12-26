@@ -57,8 +57,9 @@ pytestmark = pytest.mark.db
 MOSTLY_YES = ("approve", "approve", "approve", "approve", "reject", "take_over")
 ALL_MODELS = ("same", "clumsy", "escalates")
 # What a world is drawn from (see World). The first five have a long life with one event after the other; in the others
-# ("d": dense) a run stands still, another takes the case over, a person clicks and processes die, in every order, and
-# in the last two ("t": time) more than a day can pass between two sweeps.
+# ("d": dense) a run stands still, another takes the case over, a person clicks and processes die, in every order. In
+# the last three ("t": time) more than a day can pass between two sweeps, and in "tswitch" somebody also turns the stop
+# switch on and off while the processes run.
 SETUPS = {
     "person": {"auto": False},
     "auto": {"auto": True},
@@ -76,16 +77,19 @@ SETUPS = {
     "dbeats": {"dense": True, "heartbeats": (0.01,)},
     "tperson": {"auto": False, "dense": True, "hours": (1, 1, 30), "verdicts": MOSTLY_YES},
     "tmixed": {"dense": True, "hours": (1, 1, 30), "verdicts": MOSTLY_YES},
+    "tswitch": {"dense": True, "hours": (1, 30), "verdicts": MOSTLY_YES, "switch": True},
 }
 MODELS = {  # "same" is the model that every process has anyway: it is right at once
     "clumsy": lambda: make_scripted_model(1.0, seed=2, kinds=("amount_typo",)),  # right on the second try
     "escalates": asks_for_a_person,
 }
 FEW = 6  # seeds 0 to 5 of every setup run by default
-# Worlds that found a defect once, and run by default as well. In all but the last, the process that paid died right
+# Worlds that found a defect once, and run by default as well. In the first seven, the process that paid died right
 # after the payment was stored, another run had written to the case's thread since, and the dispute that the approval
-# named was never raised with the network. In the last one two runs marked the case at the same time of day (the
-# simulated clock stood still), the one that ended cleared the other's marker, and an approved payment was never made.
+# named was never raised with the network. In "auto" two runs marked the case at the same time of day (the simulated
+# clock stood still), the one that ended cleared the other's marker, and an approved payment was never made. In "tswitch"
+# a run woke up a day after the stop switch had sent its proposal to a person, and asked a second time beside that
+# request, which could then never be answered.
 HARD = [
     ("dperson", 111),
     ("dperson", 158),
@@ -95,6 +99,7 @@ HARD = [
     ("tperson", 40),
     ("tmixed", 70),
     ("auto", 101),
+    ("tswitch", 391),
 ]
 RANGE = os.environ.get("UNDEBIT_TEST_WORLDS")
 
@@ -325,7 +330,8 @@ class World:
     kinds: what the complaint can be about. auto: whether a process may pay alone (None: each process draws it, as if the
     kill switch were on in some of them). models: what the model of a process can be like (see MODELS). heartbeats: how
     often a run can refresh its marker, in seconds. verdicts: what a person can click. dense: see SETUPS. hours: how long
-    after the last event a sweep of a dense world can come (None: always an hour)."""
+    after the last event a sweep of a dense world can come (None: always an hour). switch: whether the stop switch is
+    turned in a dense world, in one process at a time (each reads its settings when it starts)."""
 
     def __init__(
         self,
@@ -341,10 +347,11 @@ class World:
         verdicts=("approve", "approve", "approve", "reject", "take_over"),
         dense: bool = False,
         hours=None,
+        switch: bool = False,
     ) -> None:
         self.db, self.engine, self.monkeypatch, self.pick = db, engine, monkeypatch, random.Random(seed)
         self.kinds, self.auto, self.models, self.heartbeats = kinds, auto, models, heartbeats
-        self.verdicts, self.dense, self.hours = verdicts, dense, hours
+        self.verdicts, self.dense, self.hours, self.switch = verdicts, dense, hours, switch
         self.lines: list[str] = []  # everything that happened, in its order
         self.errors: list[str] = []
         self.processes: list[Process] = []
@@ -574,8 +581,19 @@ class World:
                 self.returned = True
                 await self.money_comes_back()
 
+        async def turn_the_switch() -> None:
+            alive = [p for p in self.processes if not p.dead]
+            if alive:
+                settings = (p := pick.choice(alive)).deps.settings
+                settings.kill_switch = not settings.kill_switch
+                self.trace(f"the stop switch of {p.name} is {'on' if settings.kill_switch else 'off'} now")
+
+        if self.switch:
+            await turn_the_switch()
         await sweep(1, kill=0.15, freeze=0.3, most=50)
         events = [move, move, move, click, click, later_sweep, back]
+        if self.switch:
+            events += [turn_the_switch, turn_the_switch]
         for _ in range(pick.randint(3, 9)):
             await pick.choice(events)()
 

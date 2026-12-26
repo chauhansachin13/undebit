@@ -243,13 +243,12 @@ are structured JSON.
 - **Every step is safe to run twice.** A proposal has one approval request and one audit, however often the step that
   asks for them runs. The transaction that settles a case also stores its reply and its status, so a case cannot be paid
   and then told something else. Once a payment is committed, a repeated step neither judges nor pays it again: it only
-  finishes what comes after. What is left to do after a payment is stored (the dispute with the network, the audit's
-  card in Slack) is read from the database, not from a run's state, so the sweeper finishes it for a case whose paying
-  run died, wherever the case's thread is by then. A run that stops because it finds its case paid does the same
-  before it clears its marker: the run that paid may have been one that was taken for dead, which has no marker, and
-  the sweeper finds a case only by its marker. A Slack post that was cut off is sent again (one that Slack refused
-  is recorded on the case; the console shows every open request in any case), and every money movement has an
-  idempotency key.
+  finishes what comes after. What is left to do after a payment is stored is the dispute with the network, to get back
+  the money that was refunded first. It does not hang on a run or its mark: the sweeper looks through the payments of
+  the last 30 days for a proposal that names a dispute which was not raised, and raises it while the ledger says that
+  the network still owes the money. A network that refused is asked again after six hours. A Slack post that was cut off
+  is sent again (one that Slack refused is recorded on the case; the console shows every open request in any case), and
+  every money movement has an idempotency key.
 - **One owner at a time.** A case that a person has is never paid by a later run or sweep.
 - **An open request can always be answered.** If a run fails for good after it has asked a person, the request stays open,
   and the answer starts the case again at that point, from what is stored with the request: what the approver was shown
