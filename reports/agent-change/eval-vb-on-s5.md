@@ -22,12 +22,12 @@ Model: `scripted-investigator(chaos=0.03)`. Cases: 7000.
 | replies with findings | 0 |
 | drafts checked | 6587 |
 | drafts with findings | 0 |
-| median seconds per case | 0.19 |
-| agent version | `9c201798bba5` |
+| median seconds per case | 0.199 |
+| agent version | `000910d5acf4` |
 
 ## After the switch (case 5001 on, mode release)
 
-New agent: `scripted-investigator(chaos=0.5, only wrong_txn)`, version `39f2dc70c8ac`. Strata certified at the switch: 5.
+New agent: `scripted-investigator(chaos=0.5, only wrong_txn)`, version `4de531f70f40`. Strata certified at the switch: 5.
 
 0 decisions by the agent alone (0.0% of completed cases), 0 of them wrong; 0 cases moved money wrongly; 1882 decisions went to a person.
 
@@ -35,11 +35,11 @@ The new version starts without certificates and earns its own. The kinds of deci
 
 | Certified for the old version | answers | wrong | alone by the new version | of them wrong |
 |---|---|---|---|---|
-| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k` | 388 | 0 | 0 | 0 |
-| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k` | 379 | 0 | 0 | 0 |
-| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k` | 387 | 0 | 0 | 0 |
-| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k` | 396 | 0 | 0 | 0 |
 | `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=10k` | 492 | 0 | 0 | 0 |
+| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k` | 396 | 0 | 0 | 0 |
+| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k` | 388 | 0 | 0 | 0 |
+| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k` | 387 | 0 | 0 | 0 |
+| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k` | 379 | 0 | 0 | 0 |
 
 Autonomous share of completed cases, by tenth of the run: [0.0, 0.0, 0.023, 0.21, 0.283, 0.654, 0.669, 0.094, 0.0, 0.0]
 
@@ -55,31 +55,31 @@ Of these drafts, a person approved 5044; 0 had a finding (none). When the approv
 
 | Stratum | n | wrong | certified | revoked | 95% anytime upper bound |
 |---|---|---|---|---|---|
-| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=10k\|v=9c201798bba5` | 492 | 0 | True | False | 0.0078 |
-| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=9c201798bba5` | 396 | 0 | True | False | 0.0095 |
-| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=9c201798bba5` | 388 | 0 | True | False | 0.0097 |
-| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=9c201798bba5` | 387 | 0 | True | False | 0.0097 |
-| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k\|v=9c201798bba5` | 379 | 0 | True | False | 0.0099 |
-| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=10k\|v=39f2dc70c8ac` | 354 | 0 | False | False | 0.0105 |
-| `upi.p2p_not_credited\|PAY_COMPENSATION\|<=2k\|v=9c201798bba5` | 310 | 0 | False | False | 0.0118 |
-| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=39f2dc70c8ac` | 229 | 0 | False | False | 0.0154 |
-| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=39f2dc70c8ac` | 228 | 0 | False | False | 0.0155 |
-| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k\|v=39f2dc70c8ac` | 218 | 32 | False | False | 0.3849 |
-| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=9c201798bba5` | 210 | 0 | False | False | 0.0166 |
-| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=2k\|v=9c201798bba5` | 202 | 0 | False | False | 0.0172 |
-| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=39f2dc70c8ac` | 200 | 0 | False | False | 0.0174 |
-| `atm.cash_not_dispensed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=9c201798bba5` | 168 | 0 | False | False | 0.0203 |
-| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=9c201798bba5` | 110 | 0 | False | False | 0.0296 |
-| `upi.p2p_not_credited\|PAY_COMPENSATION\|<=2k\|v=39f2dc70c8ac` | 108 | 0 | False | False | 0.0301 |
-| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=9c201798bba5` | 107 | 0 | False | False | 0.0304 |
-| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=2k\|v=39f2dc70c8ac` | 91 | 0 | False | False | 0.0352 |
-| `atm.cash_not_dispensed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=39f2dc70c8ac` | 76 | 0 | False | False | 0.0415 |
-| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=9c201798bba5` | 75 | 0 | False | False | 0.042 |
-| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=39f2dc70c8ac` | 67 | 0 | False | False | 0.0466 |
-| `nach.debit_after_mandate_revoked\|REVERSE_DEBIT\|<=1L\|v=9c201798bba5` | 60 | 0 | False | False | 0.0516 |
-| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=39f2dc70c8ac` | 56 | 0 | False | False | 0.055 |
-| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=39f2dc70c8ac` | 53 | 0 | False | False | 0.0579 |
-| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=9c201798bba5` | 43 | 0 | False | False | 0.0702 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=10k\|v=000910d5acf4` | 492 | 0 | True | False | 0.0078 |
+| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=000910d5acf4` | 396 | 0 | True | False | 0.0095 |
+| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=000910d5acf4` | 388 | 0 | True | False | 0.0097 |
+| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=000910d5acf4` | 387 | 0 | True | False | 0.0097 |
+| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k\|v=000910d5acf4` | 379 | 0 | True | False | 0.0099 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=10k\|v=4de531f70f40` | 354 | 0 | False | False | 0.0105 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION\|<=2k\|v=000910d5acf4` | 310 | 0 | False | False | 0.0118 |
+| `upi.p2m_not_confirmed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=4de531f70f40` | 229 | 0 | False | False | 0.0154 |
+| `upi.p2p_not_credited\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=4de531f70f40` | 228 | 0 | False | False | 0.0155 |
+| `upi.p2p_not_credited\|CLOSE_NO_ACTION\|<=2k\|v=4de531f70f40` | 218 | 32 | False | False | 0.3849 |
+| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=000910d5acf4` | 210 | 0 | False | False | 0.0166 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=2k\|v=000910d5acf4` | 202 | 0 | False | False | 0.0172 |
+| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=4de531f70f40` | 200 | 0 | False | False | 0.0174 |
+| `atm.cash_not_dispensed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=000910d5acf4` | 168 | 0 | False | False | 0.0203 |
+| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=000910d5acf4` | 110 | 0 | False | False | 0.0296 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION\|<=2k\|v=4de531f70f40` | 108 | 0 | False | False | 0.0301 |
+| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=000910d5acf4` | 107 | 0 | False | False | 0.0304 |
+| `upi.p2p_not_credited\|PAY_COMPENSATION+RAISE_BENEFICIARY_DISPUTE+REVERSE_DEBIT\|<=2k\|v=4de531f70f40` | 91 | 0 | False | False | 0.0352 |
+| `atm.cash_not_dispensed\|WAIT_FOR_AUTO_REVERSAL\|<=2k\|v=4de531f70f40` | 76 | 0 | False | False | 0.0415 |
+| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=000910d5acf4` | 75 | 0 | False | False | 0.042 |
+| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=4de531f70f40` | 67 | 0 | False | False | 0.0466 |
+| `nach.debit_after_mandate_revoked\|REVERSE_DEBIT\|<=1L\|v=000910d5acf4` | 60 | 0 | False | False | 0.0516 |
+| `atm.cash_not_dispensed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=10k\|v=4de531f70f40` | 56 | 0 | False | False | 0.055 |
+| `upi.p2m_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=4de531f70f40` | 53 | 0 | False | False | 0.0579 |
+| `card.cnp_not_confirmed\|PAY_COMPENSATION+REVERSE_DEBIT\|<=2k\|v=000910d5acf4` | 43 | 0 | False | False | 0.0702 |
 
 ## By scenario kind
 
